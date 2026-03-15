@@ -95,7 +95,20 @@ func RecoverDistillation(projectRoot string) error {
 		return fmt.Errorf("runner: distill: recovery: %w", err)
 	}
 	if intent == nil {
-		return nil // no intent file = normal state
+		// No intent file — check for orphaned .bak (distill crashed after backup
+		// but before intent creation, e.g. session timeout).
+		learningsPath := filepath.Join(projectRoot, "LEARNINGS.md")
+		bakPath := learningsPath + ".bak"
+		if _, bakErr := os.Stat(bakPath); bakErr == nil {
+			if _, origErr := os.Stat(learningsPath); errors.Is(origErr, os.ErrNotExist) {
+				// LEARNINGS.md.bak exists but LEARNINGS.md does not — restore it.
+				if renameErr := os.Rename(bakPath, learningsPath); renameErr != nil {
+					return fmt.Errorf("runner: distill: recovery: restore orphaned backup: %w", renameErr)
+				}
+				fmt.Fprintf(os.Stderr, "Recovered orphaned LEARNINGS.md from backup\n")
+			}
+		}
+		return nil
 	}
 
 	switch intent.Phase {

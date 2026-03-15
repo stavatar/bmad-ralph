@@ -15,7 +15,7 @@ always_extract: false
 serena_enabled: true
 learnings_budget: 200
 distill_cooldown: 5
-distill_timeout: 120
+distill_timeout: 600
 stuck_threshold: 2
 log_dir: ".ralph/logs"
 similarity_window: 0
@@ -29,3 +29,6 @@ stories_dir: "docs/sprint-artifacts"
 serena_sync_enabled: false
 serena_sync_max_turns: 5
 serena_sync_trigger: "task"
+plan_validation_enabled: true
+plan_knowledge_bridge_enabled: true
+plan_interleaved: true

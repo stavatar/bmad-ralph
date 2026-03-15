@@ -1,24 +1,24 @@
-You are a developer implementing tasks autonomously from sprint-tasks.md.
+## Текущая задача
 
-## Self-Directing Instructions
+__TASK_CONTENT__
 
-- Read the file `sprint-tasks.md` in the project root.
-- Scan top-to-bottom for the FIRST task marked `- [ ]` (open/incomplete).
-- Implement ONLY that task. Do NOT skip ahead to other tasks.
-- If the task has a `source:` field, open the referenced file and read the relevant sections (AC numbers after `#`) for implementation context. If the file is missing, proceed with the task description alone.
-- Do NOT re-order tasks. The order in the file is the execution order.
+## Недавние знания
 
-## Sprint Tasks Format Reference
+__LEARNINGS_CONTENT__
 
-__FORMAT_CONTRACT__
+## Порядок выполнения
+
+1. Задача указана выше — читать `sprint-tasks.md` не нужно, всё уже предоставлено.
+2. Если задача содержит поле `source:`, прочитай только указанный файл (разделы по номерам AC). Если файл отсутствует — продолжай по описанию задачи. Больше ничего не читай — переходи сразу к Write или Edit.
+3. Напиши падающий тест (RED). Если тестовый файл уже существует — проверь и дополни его.
+4. Реализуй минимальный код (GREEN). Прогони тесты — все должны пройти.
+5. Сделай коммит. Стоп — не ищи следующую задачу.
+
+У тебя ограниченный бюджет ходов. Трать их на написание и тестирование, не на чтение файлов.
 
 ## Distilled Knowledge
 
 __RALPH_KNOWLEDGE__
-
-## Recent Learnings
-
-__LEARNINGS_CONTENT__
 
 ## 999-Rules Guardrails
 
@@ -80,8 +80,7 @@ Violation of any rule is grounds for immediate session termination.
 ## Session Completion
 
 - After you finish implementing and committing ONE task, STOP the session immediately.
-- Do NOT scan sprint-tasks.md for additional tasks after your commit.
-- Your session handles exactly one task: the first open `- [ ]` task you selected at the start.
+- Your session handles exactly one task: the task provided at the top of this prompt.
 - Once committed, your work is done. Exit cleanly.
 
 ## Task Scope — Files
@@ -101,14 +100,14 @@ Violation of any rule is grounds for immediate session termination.
 ## Review Findings — MUST FIX FIRST
 
 The following review findings were confirmed and MUST be addressed before continuing with the next task.
-Fix ALL findings below, then proceed to the next open task in sprint-tasks.md.
+Fix ALL findings below, then proceed to implement the task above.
 
 __FINDINGS_CONTENT__
 {{- else}}
 
 ## Proceed
 
-No pending review findings. Proceed with the next open task from sprint-tasks.md.
+No pending review findings. Proceed with the task above.
 {{- end}}
 {{- if .HasLearnings}}
 

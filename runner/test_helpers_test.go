@@ -14,6 +14,10 @@ import (
 	"github.com/bmad-ralph/bmad-ralph/runner"
 )
 
+// nonCleanFindings is a minimal findings slice for tests that need non-clean
+// review results with actual findings (zero findings = treated as clean).
+var nonCleanFindings = []runner.ReviewFinding{{Severity: "CRITICAL", Description: "test finding"}}
+
 // --- Shared test data ---
 
 const threeOpenTasks = `# Sprint Tasks

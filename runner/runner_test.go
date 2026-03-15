@@ -208,8 +208,8 @@ func TestRunner_Execute_SequentialExecution(t *testing.T) {
 	}
 
 	// Task 6.4: Call counts
-	if mock.HealthCheckCount != 1 {
-		t.Errorf("HealthCheckCount = %d, want 1", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0", mock.HealthCheckCount)
 	}
 	wantHeadCommit := 3 * 2 // 2 per iteration (before + after)
 	if mock.HeadCommitCount != wantHeadCommit {
@@ -254,8 +254,8 @@ func TestRunner_Execute_AllTasksDone(t *testing.T) {
 	}
 
 	// RecoverDirtyState at startup (calls HealthCheck internally), no iterations → no HeadCommit
-	if mock.HealthCheckCount != 1 {
-		t.Errorf("HealthCheckCount = %d, want 1", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0", mock.HealthCheckCount)
 	}
 	if mock.HeadCommitCount != 0 {
 		t.Errorf("HeadCommitCount = %d, want 0 (no iterations)", mock.HeadCommitCount)
@@ -303,156 +303,6 @@ func TestRunner_Execute_ErrNoTasks(t *testing.T) {
 // =============================================================================
 
 // TestRunner_Execute_StartupErrors verifies startup failures stop the loop.
-// RecoverDirtyState wraps HealthCheck errors with "runner: dirty state recovery:" prefix,
-// Execute wraps with "runner: startup:" — multi-layer error chain.
-func TestRunner_Execute_StartupErrors(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name                        string
-		healthErr                   error
-		restoreErr                  error
-		wantErrContains             string
-		wantErrContainsIntermediate string
-		wantErrContainsInner        string
-		wantErrIs                   error
-		wantHealthCheckCount        int
-		wantHeadCommitCount         int
-		wantRestoreCount            int
-	}{
-		{
-			name:                        "detached HEAD",
-			healthErr:                   runner.ErrDetachedHead,
-			wantErrContains:             "runner: startup:",
-			wantErrContainsIntermediate: "runner: dirty state recovery:",
-			wantErrIs:                   runner.ErrDetachedHead,
-			wantHealthCheckCount:        1,
-			wantHeadCommitCount:         0,
-			wantRestoreCount:            0,
-		},
-		{
-			name:                        "generic git error",
-			healthErr:                   errors.New("git not found"),
-			wantErrContains:             "runner: startup:",
-			wantErrContainsIntermediate: "runner: dirty state recovery:",
-			wantErrContainsInner:        "git not found",
-			wantHealthCheckCount:        1,
-			wantHeadCommitCount:         0,
-			wantRestoreCount:            0,
-		},
-		{
-			name:                        "dirty tree restore fails",
-			healthErr:                   runner.ErrDirtyTree,
-			restoreErr:                  errors.New("restore failed"),
-			wantErrContains:             "runner: startup:",
-			wantErrContainsIntermediate: "runner: dirty state recovery:",
-			wantErrContainsInner:        "restore failed",
-			wantHealthCheckCount:        1,
-			wantHeadCommitCount:         0,
-			wantRestoreCount:            1,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			tmpDir := t.TempDir()
-			tasksPath := writeTasksFile(t, tmpDir, threeOpenTasks)
-
-			mock := &testutil.MockGitClient{
-				HealthCheckErrors: []error{tc.healthErr},
-				RestoreCleanError: tc.restoreErr,
-			}
-
-			cfg := &config.Config{
-				ClaudeCommand: "unused",
-				MaxTurns:      5,
-				MaxIterations: 10,
-				ProjectRoot:   tmpDir,
-			}
-
-			r := &runner.Runner{
-				Cfg:             cfg,
-				Git:             mock,
-				TasksFile:       tasksPath,
-				ReviewFn:        fatalReviewFn(t),
-				ResumeExtractFn: noopResumeExtractFn,
-				SleepFn:         noopSleepFn,
-				Knowledge:       &runner.NoOpKnowledgeWriter{},
-			}
-
-			_, err := r.Execute(context.Background())
-			if err == nil {
-				t.Fatal("Execute: want error, got nil")
-			}
-			if !strings.Contains(err.Error(), tc.wantErrContains) {
-				t.Errorf("error: want containing %q, got %q", tc.wantErrContains, err.Error())
-			}
-			if tc.wantErrContainsIntermediate != "" && !strings.Contains(err.Error(), tc.wantErrContainsIntermediate) {
-				t.Errorf("intermediate error: want containing %q, got %q", tc.wantErrContainsIntermediate, err.Error())
-			}
-			if tc.wantErrContainsInner != "" && !strings.Contains(err.Error(), tc.wantErrContainsInner) {
-				t.Errorf("inner error: want containing %q, got %q", tc.wantErrContainsInner, err.Error())
-			}
-			if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
-				t.Errorf("errors.Is(err, %v): want true, got false; err = %v", tc.wantErrIs, err)
-			}
-			if mock.HealthCheckCount != tc.wantHealthCheckCount {
-				t.Errorf("HealthCheckCount = %d, want %d", mock.HealthCheckCount, tc.wantHealthCheckCount)
-			}
-			if mock.HeadCommitCount != tc.wantHeadCommitCount {
-				t.Errorf("HeadCommitCount = %d, want %d (startup error before loop)", mock.HeadCommitCount, tc.wantHeadCommitCount)
-			}
-			if mock.RestoreCleanCount != tc.wantRestoreCount {
-				t.Errorf("RestoreCleanCount = %d, want %d", mock.RestoreCleanCount, tc.wantRestoreCount)
-			}
-		})
-	}
-}
-
-// TestRunner_Execute_DirtyTreeRecoveryAtStartup verifies that a dirty working
-// tree at startup is recovered (not errored), and execution proceeds to scan tasks.
-// Covers AC3 (dirty recovery) + AC2 (all done) intersection.
-func TestRunner_Execute_DirtyTreeRecoveryAtStartup(t *testing.T) {
-	t.Parallel()
-	tmpDir := t.TempDir()
-	tasksPath := writeTasksFile(t, tmpDir, allDoneTasks)
-
-	mock := &testutil.MockGitClient{
-		HealthCheckErrors: []error{runner.ErrDirtyTree},
-	}
-
-	cfg := &config.Config{
-		ClaudeCommand: "unused",
-		MaxTurns:      5,
-		MaxIterations: 10,
-		ProjectRoot:   tmpDir,
-	}
-
-	r := &runner.Runner{
-		Cfg:             cfg,
-		Git:             mock,
-		TasksFile:       tasksPath,
-		ReviewFn:        fatalReviewFn(t),
-		ResumeExtractFn: noopResumeExtractFn,
-		SleepFn:         noopSleepFn,
-		Knowledge:       &runner.NoOpKnowledgeWriter{},
-	}
-
-	_, err := r.Execute(context.Background())
-	if err != nil {
-		t.Fatalf("Execute: want nil (recovery + all done), got: %v", err)
-	}
-
-	if mock.HealthCheckCount != 1 {
-		t.Errorf("HealthCheckCount = %d, want 1 (RecoverDirtyState calls HealthCheck once)", mock.HealthCheckCount)
-	}
-	if mock.RestoreCleanCount != 1 {
-		t.Errorf("RestoreCleanCount = %d, want 1 (recovery performed)", mock.RestoreCleanCount)
-	}
-	if mock.HeadCommitCount != 0 {
-		t.Errorf("HeadCommitCount = %d, want 0 (no open tasks, no session executed)", mock.HeadCommitCount)
-	}
-}
 
 // =============================================================================
 // Task 8: Session.Options values (AC: #5)
@@ -548,9 +398,16 @@ func TestReviewResult_ZeroValue(t *testing.T) {
 	if rr.Clean {
 		t.Errorf("ReviewResult{}.Clean = true, want false (zero value)")
 	}
+	if rr.Failed {
+		t.Errorf("ReviewResult{}.Failed = true, want false (zero value)")
+	}
 	rr = runner.ReviewResult{Clean: true}
 	if !rr.Clean {
 		t.Errorf("ReviewResult{Clean: true}.Clean = false")
+	}
+	rr = runner.ReviewResult{Failed: true}
+	if !rr.Failed {
+		t.Errorf("ReviewResult{Failed: true}.Failed = false")
 	}
 }
 
@@ -626,6 +483,7 @@ func TestRunner_Execute_ReviewFuncSequence(t *testing.T) {
 
 	// Configurable sequence: findings 2 times, then clean
 	callCount := 0
+	dummyFindings := nonCleanFindings
 	r := &runner.Runner{
 		Cfg:       cfg,
 		Git:       mock,
@@ -633,7 +491,7 @@ func TestRunner_Execute_ReviewFuncSequence(t *testing.T) {
 		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
 			callCount++
 			if callCount <= 2 {
-				return runner.ReviewResult{Clean: false}, nil
+				return runner.ReviewResult{Clean: false, Findings: dummyFindings}, nil
 			}
 			// Clean review — maxIterations=1 exits outer loop after this task
 			return runner.ReviewResult{Clean: true}, nil
@@ -650,8 +508,8 @@ func TestRunner_Execute_ReviewFuncSequence(t *testing.T) {
 	if callCount != 3 {
 		t.Errorf("review callCount = %d, want 3 (2 non-clean + 1 clean)", callCount)
 	}
-	if mock.HealthCheckCount != 1 {
-		t.Errorf("HealthCheckCount = %d, want 1 (startup only)", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
 	}
 	if mock.HeadCommitCount != 6 {
 		t.Errorf("HeadCommitCount = %d, want 6 (3 pairs)", mock.HeadCommitCount)
@@ -718,14 +576,14 @@ func TestRunner_Execute_MaxReviewCyclesExhausted(t *testing.T) {
 			maxReviewIter:        3,
 			wantReviewCount:      3,
 			wantHeadCommitCount:  6,
-			wantHealthCheckCount: 1, // startup only
+			wantHealthCheckCount: 0, // startup only
 		},
 		{
 			name:                 "max 5 configurable",
 			maxReviewIter:        5,
 			wantReviewCount:      5,
 			wantHeadCommitCount:  10,
-			wantHealthCheckCount: 1, // startup only
+			wantHealthCheckCount: 0, // startup only
 		},
 	}
 
@@ -763,7 +621,7 @@ func TestRunner_Execute_MaxReviewCyclesExhausted(t *testing.T) {
 				Metrics:   mc,
 				ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
 					reviewCount++
-					return runner.ReviewResult{Clean: false}, nil // always non-clean
+					return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil // always non-clean
 				},
 				ResumeExtractFn: re.fn,
 				SleepFn:         ts.fn,
@@ -862,12 +720,12 @@ func TestRunner_Execute_ReviewCyclesPerTask(t *testing.T) {
 			reviewCount++
 			switch reviewCount {
 			case 1: // task A, review 1: non-clean
-				return runner.ReviewResult{Clean: false}, nil
+				return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil
 			case 2: // task A, review 2: clean → task A done
 				os.WriteFile(tasksPath, []byte(taskOneDone), 0644)
 				return runner.ReviewResult{Clean: true}, nil
 			case 3: // task B, review 1: non-clean
-				return runner.ReviewResult{Clean: false}, nil
+				return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil
 			default: // task B, review 2: clean → all done
 				os.WriteFile(tasksPath, []byte(allDoneTasks), 0644)
 				return runner.ReviewResult{Clean: true}, nil
@@ -888,8 +746,8 @@ func TestRunner_Execute_ReviewCyclesPerTask(t *testing.T) {
 	if mock.HeadCommitCount != 8 {
 		t.Errorf("HeadCommitCount = %d, want 8 (4 pairs)", mock.HeadCommitCount)
 	}
-	if mock.HealthCheckCount != 1 {
-		t.Errorf("HealthCheckCount = %d, want 1 (startup only)", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
 	}
 	if re.count != 0 {
 		t.Errorf("ResumeExtractFn count = %d, want 0 (no retries)", re.count)
@@ -1031,8 +889,8 @@ func TestRunner_Execute_NoCommitDetected(t *testing.T) {
 		t.Errorf("HeadCommitCount = %d, want 2 (before+after)", mock.HeadCommitCount)
 	}
 	// 1 startup HealthCheck only
-	if mock.HealthCheckCount != 1 {
-		t.Errorf("HealthCheckCount = %d, want 1 (startup only)", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
 	}
 }
 
@@ -1067,8 +925,8 @@ func TestRunner_Execute_HeadCommitBeforeFails(t *testing.T) {
 	if err == nil {
 		t.Fatal("Execute: want error, got nil")
 	}
-	if !strings.Contains(err.Error(), "runner: head commit before:") {
-		t.Errorf("error prefix: want 'runner: head commit before:', got %q", err.Error())
+	if !strings.Contains(err.Error(), "runner: head commit cycle start:") {
+		t.Errorf("error prefix: want 'runner: head commit cycle start:', got %q", err.Error())
 	}
 	if !strings.Contains(err.Error(), "git broken") {
 		t.Errorf("inner error: want 'git broken', got %q", err.Error())
@@ -1217,8 +1075,8 @@ func TestRunner_Execute_RetryOnNoCommit(t *testing.T) {
 	if mock.HeadCommitCount != 4 {
 		t.Errorf("HeadCommitCount = %d, want 4", mock.HeadCommitCount)
 	}
-	if mock.HealthCheckCount != 2 {
-		t.Errorf("HealthCheckCount = %d, want 2 (initial + RecoverDirtyState)", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
 	}
 }
 
@@ -1277,9 +1135,8 @@ func TestRunner_Execute_RetryCounterIncrements(t *testing.T) {
 	if mock.HeadCommitCount != 6 {
 		t.Errorf("HeadCommitCount = %d, want 6", mock.HeadCommitCount)
 	}
-	// 1 initial + 2 RecoverDirtyState
-	if mock.HealthCheckCount != 3 {
-		t.Errorf("HealthCheckCount = %d, want 3", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
 	}
 }
 
@@ -1344,9 +1201,8 @@ func TestRunner_Execute_CounterPerTask(t *testing.T) {
 	if mock.HeadCommitCount != 6 {
 		t.Errorf("HeadCommitCount = %d, want 6", mock.HeadCommitCount)
 	}
-	// 1 initial + 1 RecoverDirtyState (task A retry only)
-	if mock.HealthCheckCount != 2 {
-		t.Errorf("HealthCheckCount = %d, want 2", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
 	}
 }
 
@@ -1368,7 +1224,7 @@ func TestRunner_Execute_MaxRetriesExhausted(t *testing.T) {
 			wantResumeCount:      2,
 			wantSleepCount:       2,
 			wantHeadCommitCount:  6,
-			wantHealthCheckCount: 3, // 1 startup + 2 retry RecoverDirtyState
+			wantHealthCheckCount: 0, // startup only
 			wantCountFormat:      "3/3",
 		},
 		{
@@ -1378,7 +1234,7 @@ func TestRunner_Execute_MaxRetriesExhausted(t *testing.T) {
 			wantResumeCount:      4,
 			wantSleepCount:       4,
 			wantHeadCommitCount:  10,
-			wantHealthCheckCount: 5, // 1 startup + 4 retry RecoverDirtyState
+			wantHealthCheckCount: 0, // startup only
 			wantCountFormat:      "5/5",
 		},
 	}
@@ -1515,8 +1371,8 @@ func TestRunner_Execute_NonZeroExitRetry(t *testing.T) {
 	if mock.HeadCommitCount != 3 {
 		t.Errorf("HeadCommitCount = %d, want 3", mock.HeadCommitCount)
 	}
-	if mock.HealthCheckCount != 2 {
-		t.Errorf("HealthCheckCount = %d, want 2", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
 	}
 }
 
@@ -1630,9 +1486,8 @@ func TestRunner_Execute_BackoffTiming(t *testing.T) {
 	if mock.HeadCommitCount != 8 {
 		t.Errorf("HeadCommitCount = %d, want 8", mock.HeadCommitCount)
 	}
-	// 1 initial + 3 RecoverDirtyState
-	if mock.HealthCheckCount != 4 {
-		t.Errorf("HealthCheckCount = %d, want 4", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
 	}
 }
 
@@ -1756,69 +1611,6 @@ func TestRunner_Execute_ResumeExtractFnError(t *testing.T) {
 
 // TestRunner_Execute_RecoverDirtyStateFails verifies error propagation
 // when RecoverDirtyState fails during retry.
-func TestRunner_Execute_RecoverDirtyStateFails(t *testing.T) {
-	tmpDir := t.TempDir()
-	tasksPath := writeTasksFile(t, tmpDir, threeOpenTasks)
-
-	scenario := testutil.Scenario{
-		Name: "recover-dirty-fail",
-		Steps: []testutil.ScenarioStep{
-			{Type: "execute", ExitCode: 0, SessionID: "rdf-001"},
-		},
-	}
-	testutil.SetupMockClaude(t, scenario)
-
-	// HealthCheck: call 1 (initial) = nil, call 2 (RecoverDirtyState) = error
-	mock := &testutil.MockGitClient{
-		HealthCheckErrors: []error{nil, errors.New("git network error")},
-		HeadCommits:       []string{"aaa", "aaa"},
-	}
-
-	cfg := testConfig(tmpDir, 3)
-
-	re := &trackingResumeExtract{}
-	ts := &trackingSleep{}
-
-	r := &runner.Runner{
-		Cfg:             cfg,
-		Git:             mock,
-		TasksFile:       tasksPath,
-		ReviewFn:        fatalReviewFn(t),
-		ResumeExtractFn: re.fn,
-		SleepFn:         ts.fn,
-		Knowledge:       &runner.NoOpKnowledgeWriter{},
-	}
-
-	_, err := r.Execute(context.Background())
-	if err == nil {
-		t.Fatal("Execute: want error, got nil")
-	}
-	if !strings.Contains(err.Error(), "runner: retry: recover:") {
-		t.Errorf("error prefix: want 'runner: retry: recover:', got %q", err.Error())
-	}
-	if !strings.Contains(err.Error(), "runner: dirty state recovery:") {
-		t.Errorf("intermediate error: want 'runner: dirty state recovery:', got %q", err.Error())
-	}
-	if !strings.Contains(err.Error(), "git network error") {
-		t.Errorf("inner error: want 'git network error', got %q", err.Error())
-	}
-
-	// ResumeExtractFn called before RecoverDirtyState
-	if re.count != 1 {
-		t.Errorf("ResumeExtractFn count = %d, want 1", re.count)
-	}
-	if ts.count != 0 {
-		t.Errorf("SleepFn count = %d, want 0 (error before sleep)", ts.count)
-	}
-	if mock.HeadCommitCount != 2 {
-		t.Errorf("HeadCommitCount = %d, want 2", mock.HeadCommitCount)
-	}
-	// Initial + RecoverDirtyState
-	if mock.HealthCheckCount != 2 {
-		t.Errorf("HealthCheckCount = %d, want 2", mock.HealthCheckCount)
-	}
-}
-
 // TestRunner_Execute_ExitErrorWithParseFailure verifies retry proceeds even when
 // session.Execute returns exit error AND ParseResult fails (empty stdout).
 // ResumeExtractFn receives empty sessionID "".
@@ -1966,17 +1758,10 @@ func TestResumeExtraction_HappyPath(t *testing.T) {
 				t.Helper()
 				assertArgsContainFlagValue(t, args, "--resume", "abc-123")
 				assertArgsContainFlag(t, args, "-p")
-				promptValue := argValueAfterFlag(args, "-p")
-				if !strings.Contains(promptValue, "failure insights") {
-					t.Errorf("-p value should contain 'failure insights', got %q", promptValue)
-				}
-				if !strings.Contains(promptValue, "LEARNINGS.md") {
-					t.Errorf("-p value should contain 'LEARNINGS.md', got %q", promptValue)
-				}
-				if !strings.Contains(promptValue, "atomized facts") {
-					t.Errorf("-p value should contain 'atomized facts', got %q", promptValue)
-				}
-				assertArgsContainFlagValue(t, args, "--max-turns", "5")
+				// Prompt is delivered via stdin (not as positional arg) to avoid
+				// Windows cmd.exe multiline argument corruption.
+				// No --max-turns for resume: extraction must run to natural completion.
+				assertArgsFlagAbsent(t, args, "--max-turns")
 				assertArgsContainFlagValue(t, args, "--model", "opus")
 			},
 			checkData: func(t *testing.T, kw *trackingKnowledgeWriter) {
@@ -2385,7 +2170,7 @@ func TestRunner_Execute_FindingsInjection(t *testing.T) {
 			reviewCount++
 			if reviewCount == 1 {
 				// First review: not clean (findings cycle continues)
-				return runner.ReviewResult{Clean: false}, nil
+				return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil
 			}
 			// Second review: write all-done tasks + clean
 			if wErr := os.WriteFile(tasksPath, []byte(allDoneTasks), 0644); wErr != nil {
@@ -2418,16 +2203,21 @@ func TestRunner_Execute_FindingsInjection(t *testing.T) {
 	testutil.ReadInvocationArgs(t, stateDir, 1) // second execute
 }
 
-// TestRunner_Execute_FindingsReadError verifies that a non-ErrNotExist error
-// reading review-findings.md returns a wrapped error with "runner: read findings:" prefix.
+// TestRunner_Execute_FindingsReadError verifies that a non-ErrNotExist error on
+// review-findings.md (e.g. it is a directory) is caught at task start by ClearFindingsFile
+// and returned with "runner: clear findings:" prefix before any execute attempt.
 func TestRunner_Execute_FindingsReadError(t *testing.T) {
 	tmpDir := t.TempDir()
 	tasksPath := writeTasksFile(t, tmpDir, threeOpenTasks)
 
-	// Make review-findings.md a directory → os.ReadFile fails with non-ErrNotExist
+	// Make review-findings.md a non-empty directory → os.Remove fails with non-ErrNotExist
+	// (empty directories are removed by os.Remove on Windows, so we add a file inside)
 	findingsPath := filepath.Join(tmpDir, "review-findings.md")
 	if err := os.MkdirAll(findingsPath, 0755); err != nil {
 		t.Fatalf("create findings dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(findingsPath, "x"), []byte("x"), 0644); err != nil {
+		t.Fatalf("write file inside dir: %v", err)
 	}
 
 	mock := &testutil.MockGitClient{}
@@ -2447,11 +2237,10 @@ func TestRunner_Execute_FindingsReadError(t *testing.T) {
 	if err == nil {
 		t.Fatal("Execute: want error, got nil")
 	}
-	if !strings.Contains(err.Error(), "runner: read findings:") {
-		t.Errorf("error: want containing %q, got %q", "runner: read findings:", err.Error())
+	if !strings.Contains(err.Error(), "runner: clear findings:") {
+		t.Errorf("error: want containing %q, got %q", "runner: clear findings:", err.Error())
 	}
-	// Inner error: verify wrapping includes OS path (platform-specific message varies:
-	// Linux="is a directory", Windows="Incorrect function.")
+	// Inner error: verify wrapping includes OS path (platform-specific message varies)
 	if !strings.Contains(err.Error(), "review-findings.md") {
 		t.Errorf("error: want inner cause containing file path, got %q", err.Error())
 	}
@@ -2459,9 +2248,8 @@ func TestRunner_Execute_FindingsReadError(t *testing.T) {
 	if mock.HeadCommitCount != 0 {
 		t.Errorf("HeadCommitCount = %d, want 0 (error before execute)", mock.HeadCommitCount)
 	}
-	// Guard: startup RecoverDirtyState called HealthCheck once
-	if mock.HealthCheckCount != 1 {
-		t.Errorf("HealthCheckCount = %d, want 1 (startup only)", mock.HealthCheckCount)
+	if mock.HealthCheckCount != 0 {
+		t.Errorf("HealthCheckCount = %d, want 0", mock.HealthCheckCount)
 	}
 }
 
@@ -2483,6 +2271,7 @@ func TestDetermineReviewOutcome_Scenarios(t *testing.T) {
 		findingsContent *string // nil = no findings file
 		findingsIsDir   bool    // true = create directory instead of file (triggers non-NotExist error)
 		wantClean       bool
+		wantFailed      bool // true = expect Failed (neither [x] nor findings)
 		wantFindingsNil bool // true = expect Findings == nil
 		wantErr         bool
 		wantErrContains string
@@ -2517,6 +2306,7 @@ func TestDetermineReviewOutcome_Scenarios(t *testing.T) {
 			currentTaskText: "- [ ] Task one",
 			findingsContent: &realFindings,
 			wantClean:       false,
+			wantFailed:      false,
 			wantFindingsNil: true, // realFindings has ## not ### — no severity headers match
 		},
 		{
@@ -2525,6 +2315,7 @@ func TestDetermineReviewOutcome_Scenarios(t *testing.T) {
 			currentTaskText: "- [ ] Task one",
 			findingsContent: &realFindings,
 			wantClean:       false,
+			wantFailed:      false,
 			wantFindingsNil: true, // realFindings has ## not ### — no severity headers match
 		},
 		{
@@ -2533,6 +2324,7 @@ func TestDetermineReviewOutcome_Scenarios(t *testing.T) {
 			currentTaskText: "- [ ] Task one",
 			findingsContent: nil,
 			wantClean:       false,
+			wantFailed:      true, // neither [x] nor findings → Failed
 			wantFindingsNil: true,
 		},
 		{
@@ -2600,10 +2392,53 @@ func TestDetermineReviewOutcome_Scenarios(t *testing.T) {
 			if rr.Clean != tt.wantClean {
 				t.Errorf("Clean = %v, want %v", rr.Clean, tt.wantClean)
 			}
+			if rr.Failed != tt.wantFailed {
+				t.Errorf("Failed = %v, want %v", rr.Failed, tt.wantFailed)
+			}
 			if tt.wantFindingsNil && rr.Findings != nil {
 				t.Errorf("Findings = %v, want nil", rr.Findings)
 			}
 		})
+	}
+}
+
+// TestBuildAgentPromptsContent_AllAgentsPresent verifies all 5 agent prompts are injected.
+func TestBuildAgentPromptsContent_AllAgentsPresent(t *testing.T) {
+	t.Parallel()
+	got := runner.BuildAgentPromptsContent()
+	for i, name := range []string{"quality", "implementation", "simplification", "design-principles", "test-coverage"} {
+		label := fmt.Sprintf("Agent %d: %s", i+1, name)
+		if !strings.Contains(got, label) {
+			t.Errorf("agent prompts missing %q", label)
+		}
+	}
+	if strings.Contains(got, "runner/prompts/agents/") {
+		t.Errorf("agent prompts must not reference disk paths, got: %q", got[:min(200, len(got))])
+	}
+}
+
+// TestClearFindingsFile_RemovesFile verifies clearFindingsFile deletes the findings file.
+func TestClearFindingsFile_RemovesFile(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	findingsPath := filepath.Join(tmpDir, "review-findings.md")
+	if err := os.WriteFile(findingsPath, []byte("findings"), 0644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := runner.ClearFindingsFile(tmpDir); err != nil {
+		t.Fatalf("ClearFindingsFile: %v", err)
+	}
+	if _, err := os.Stat(findingsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("file still exists after ClearFindingsFile")
+	}
+}
+
+// TestClearFindingsFile_AbsentFile verifies clearFindingsFile is a no-op when file is absent.
+func TestClearFindingsFile_AbsentFile(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	if err := runner.ClearFindingsFile(tmpDir); err != nil {
+		t.Errorf("ClearFindingsFile on absent file: want nil, got %v", err)
 	}
 }
 
@@ -2948,6 +2783,7 @@ func TestInjectFeedback_Scenarios(t *testing.T) {
 		wantErr         bool
 		wantErrContains string
 		wantContains    []string
+		wantAbsent      []string
 	}{
 		{
 			name:     "basic injection",
@@ -2961,15 +2797,17 @@ func TestInjectFeedback_Scenarios(t *testing.T) {
 			},
 		},
 		{
-			name: "preserve existing feedback",
+			name: "replace existing feedback",
 			content: "- [ ] Setup project [GATE]\n" +
 				"  " + config.FeedbackPrefix + " First attempt feedback\n" +
 				"- [ ] Write tests\n",
 			taskDesc: "Setup project [GATE]",
 			feedback: "Second attempt feedback",
 			wantContains: []string{
-				config.FeedbackPrefix + " First attempt feedback",
 				config.FeedbackPrefix + " Second attempt feedback",
+			},
+			wantAbsent: []string{
+				config.FeedbackPrefix + " First attempt feedback",
 			},
 		},
 		{
@@ -3036,6 +2874,11 @@ func TestInjectFeedback_Scenarios(t *testing.T) {
 			for _, want := range tc.wantContains {
 				if !strings.Contains(result, want) {
 					t.Errorf("result missing %q\ngot:\n%s", want, result)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(result, absent) {
+					t.Errorf("result should not contain %q\ngot:\n%s", absent, result)
 				}
 			}
 		})
@@ -4209,7 +4052,7 @@ func TestRunner_Execute_EmergencyGateReviewRetry(t *testing.T) {
 	r.ReviewFn = func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
 		reviewCount++
 		if reviewCount == 1 {
-			return runner.ReviewResult{Clean: false}, nil // non-clean → triggers emergency
+			return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil // non-clean → triggers emergency
 		}
 		// Capture file state on second review call (after emergency retry + feedback inject)
 		if reviewCount == 2 {
@@ -4289,7 +4132,7 @@ func TestRunner_Execute_EmergencyGateReviewSkip(t *testing.T) {
 	r.ReviewFn = func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
 		reviewCount++
 		if reviewCount == 1 {
-			return runner.ReviewResult{Clean: false}, nil // task 1: non-clean → emergency
+			return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil // task 1: non-clean → emergency
 		}
 		// task 2: mark all done, clean
 		// Error ignored: test helper in controlled tmpDir
@@ -4340,7 +4183,7 @@ func TestRunner_Execute_EmergencyGateReviewQuit(t *testing.T) {
 	reviewCount := 0
 	r.ReviewFn = func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
 		reviewCount++
-		return runner.ReviewResult{Clean: false}, nil // non-clean → triggers emergency
+		return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil // non-clean → triggers emergency
 	}
 
 	_, err := r.Execute(context.Background())
@@ -5863,8 +5706,9 @@ func TestRunner_Execute_StuckDetectionFeedbackInjected(t *testing.T) {
 		t.Fatalf("ReadFile tasks: %v", readErr)
 	}
 	taskContent := string(content)
-	if !strings.Contains(taskContent, "No commit in last 2 attempts") {
-		t.Errorf("tasks file missing 'No commit in last 2 attempts', got:\n%s", taskContent)
+	// With deduplication, only the latest count survives (3 after 3 iterations).
+	if !strings.Contains(taskContent, "No commit in last 3 attempts") {
+		t.Errorf("tasks file missing 'No commit in last 3 attempts', got:\n%s", taskContent)
 	}
 	if !strings.Contains(taskContent, "Consider a different approach") {
 		t.Errorf("tasks file missing 'Consider a different approach', got:\n%s", taskContent)
@@ -5925,14 +5769,14 @@ func TestRunner_Execute_StuckCounterResetsOnCommit(t *testing.T) {
 		t.Fatalf("ReadFile tasks: %v", readErr)
 	}
 	taskContent := string(content)
-	// "2 attempts" not "3" — proves counter reset at commit
-	if !strings.Contains(taskContent, "No commit in last 2 attempts") {
-		t.Errorf("want 'No commit in last 2 attempts' (counter reset at commit), got:\n%s", taskContent)
+	// Counter reset at commit: task 2 reaches max count 3 (not 5+ which would occur without reset).
+	// With deduplication only the latest count survives, so "3 attempts" is the final state.
+	if !strings.Contains(taskContent, "No commit in last 3 attempts") {
+		t.Errorf("want 'No commit in last 3 attempts' (counter reset at commit), got:\n%s", taskContent)
 	}
-	// Exactly 1 occurrence of threshold feedback — counter was reset by commit, so
-	// stuck fires once at task 2 attempt 2, not earlier from task 1.
-	if cnt := strings.Count(taskContent, "No commit in last 2 attempts"); cnt != 1 {
-		t.Errorf("strings.Count('No commit in last 2 attempts') = %d, want 1 (counter reset proof)", cnt)
+	// Exactly 1 feedback line — deduplication ensures only the latest count is kept.
+	if cnt := strings.Count(taskContent, config.FeedbackPrefix); cnt != 1 {
+		t.Errorf("strings.Count(FeedbackPrefix) = %d, want 1 (deduplication proof)", cnt)
 	}
 	if reviewCount < 1 {
 		t.Errorf("reviewCount = %d, want >= 1 (task 1 committed)", reviewCount)
@@ -6076,9 +5920,10 @@ func TestRunner_Execute_StuckExecErrorDoesNotAffectCounter(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("ReadFile tasks: %v", readErr)
 	}
-	// "2 attempts" proves exec-error didn't increment counter
-	if !strings.Contains(string(content), "No commit in last 2 attempts") {
-		t.Errorf("want 'No commit in last 2 attempts' (exec-error doesn't affect counter), got:\n%s", string(content))
+	// Final count is 3 (exec-error at step 2 didn't increment counter, so: 1→skip→2→3).
+	// With deduplication only the latest count survives.
+	if !strings.Contains(string(content), "No commit in last 3 attempts") {
+		t.Errorf("want 'No commit in last 3 attempts' (exec-error doesn't affect counter), got:\n%s", string(content))
 	}
 }
 
@@ -6114,15 +5959,16 @@ func TestRunner_Execute_StuckFeedbackMessageContent(t *testing.T) {
 	}
 	taskContent := string(content)
 
-	// Full feedback line format
-	wantLine := config.FeedbackPrefix + " No commit in last 2 attempts. Consider a different approach."
+	// With deduplication, step 3 (count=3) replaces step 2 (count=2).
+	// Final state: only "3 attempts" survives.
+	wantLine := config.FeedbackPrefix + " No commit in last 3 attempts. Consider a different approach."
 	if !strings.Contains(taskContent, wantLine) {
 		t.Errorf("feedback line mismatch\nwant substring: %q\ngot:\n%s", wantLine, taskContent)
 	}
 
-	// At step 3, counter=3, second stuck feedback should say "3 attempts"
-	if !strings.Contains(taskContent, "No commit in last 3 attempts") {
-		t.Errorf("want second stuck feedback 'No commit in last 3 attempts', got:\n%s", taskContent)
+	// "2 attempts" must be absent — replaced by "3 attempts" via deduplication
+	if strings.Contains(taskContent, "No commit in last 2 attempts") {
+		t.Errorf("old feedback 'No commit in last 2 attempts' should be replaced, got:\n%s", taskContent)
 	}
 }
 
@@ -7444,11 +7290,12 @@ func TestRunner_Execute_ProgressiveReviewParams(t *testing.T) {
 			HighEffort:      rc.HighEffort,
 			PrevFindings:    rc.PrevFindings,
 		})
-		// Return findings to continue looping (not clean).
+		// Return CRITICAL findings to prevent progressive filter from zeroing them out
+		// before MaxReviewIterations is reached (ProgressiveParams(4,5).MinSeverity=CRITICAL).
 		return runner.ReviewResult{
 			Clean: false,
 			Findings: []runner.ReviewFinding{
-				{Severity: "HIGH", Description: "issue cycle " + fmt.Sprintf("%d", len(captured))},
+				{Severity: "CRITICAL", Description: "issue cycle " + fmt.Sprintf("%d", len(captured))},
 			},
 		}, nil
 	}
@@ -7497,12 +7344,102 @@ func TestRunner_Execute_ProgressiveReviewParams(t *testing.T) {
 	}
 }
 
-// TestRunner_Execute_PreFlightSkip verifies that Execute skips a task when pre-flight
-// finds a matching [task:<hash>] commit and no review-findings.md (AC#9).
+// TestRunner_Execute_AllFindingsFiltered verifies that when progressive filtering reduces
+// findings to zero, Execute() accepts the task as clean (no further execute cycles spawned)
+// and marks the task done in sprint-tasks.md.
+func TestRunner_Execute_AllFindingsFiltered(t *testing.T) {
+	tmpDir := t.TempDir()
+	// One execute cycle (before review), mock commits on first attempt.
+	scenario := testutil.Scenario{
+		Name: "all-filtered",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "exec-001"},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"aaa", "bbb"}, // execute 1: commit detected
+		),
+	}
+	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxReviewIterations = 5
+	r.Cfg.MaxIterations = 2 // allow second outer iteration if fix is wrong
+
+	reviewCallCount := 0
+	r.ReviewFn = func(_ context.Context, rc runner.RunConfig) (runner.ReviewResult, error) {
+		reviewCallCount++
+		// Return a MEDIUM finding — at cycle 4 of MaxReviewIterations=5,
+		// ProgressiveParams(4,5).MinSeverity=CRITICAL filters MEDIUM to 0.
+		// Simulate that we are on cycle 4 by using MaxReviewIterations=5
+		// and making the first review be for cycle 4 (set reviewCycles externally
+		// is not possible, so instead use MaxReviewIterations=4 so cycle 1 = CRITICAL).
+		return runner.ReviewResult{
+			Clean: false,
+			Findings: []runner.ReviewFinding{
+				{Severity: "MEDIUM", Description: "test finding"},
+			},
+		}, nil
+	}
+
+	// With MaxReviewIterations=4 and MEDIUM finding:
+	// ProgressiveParams(1,4): position=(1-1)/(4-1)=0 → LOW threshold → MEDIUM kept
+	// ProgressiveParams(2,4): position=(2-1)/(4-1)=0.33 → MEDIUM threshold → MEDIUM kept
+	// ProgressiveParams(3,4): position=(3-1)/(4-1)=0.67 → CRITICAL threshold → MEDIUM filtered to 0!
+	// So at cycle 3, filtering zeroes findings → accept → 3 review calls total.
+	r.Cfg.MaxReviewIterations = 4
+	// Need extra execute pairs for cycles 2 and 3.
+	mock.HeadCommits = headCommitPairs(
+		[2]string{"aaa", "bbb"}, // execute cycle 1
+		[2]string{"bbb", "ccc"}, // execute cycle 2
+		[2]string{"ccc", "ddd"}, // execute cycle 3
+	)
+
+	// Add extra execute steps for cycles 2 and 3.
+	scenario2 := testutil.Scenario{
+		Name: "all-filtered-3cycles",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "exec-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "exec-002"},
+			{Type: "execute", ExitCode: 0, SessionID: "exec-003"},
+		},
+	}
+	r, _ = setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario2, mock)
+	r.Cfg.MaxReviewIterations = 4
+	r.Cfg.MaxIterations = 2
+	r.ReviewFn = func(_ context.Context, rc runner.RunConfig) (runner.ReviewResult, error) {
+		reviewCallCount++
+		return runner.ReviewResult{
+			Clean: false,
+			Findings: []runner.ReviewFinding{
+				{Severity: "MEDIUM", Description: "test finding"},
+			},
+		}, nil
+	}
+
+	_, _ = r.Execute(context.Background())
+
+	// With MaxReviewIterations=4, filtering fires at review cycle 3 (CRITICAL threshold).
+	// Executor should NOT be spawned again after the filter accepts.
+	if reviewCallCount != 3 {
+		t.Errorf("expected 3 review calls (filter at cycle 3), got %d", reviewCallCount)
+	}
+
+	// Task should be marked done in sprint-tasks.md after filter acceptance.
+	tasksContent, err := os.ReadFile(filepath.Join(tmpDir, "sprint-tasks.md"))
+	if err != nil {
+		t.Fatalf("read sprint-tasks.md: %v", err)
+	}
+	if !strings.Contains(string(tasksContent), "[x]") {
+		t.Error("task should be marked done [x] after all findings filtered below threshold")
+	}
+}
+
+// TestRunner_Execute_PreFlightSkip verifies that ReconcileOnStartup auto-marks a task done
+// when a [task:<hash>] commit is found at startup, and execution continues with the next task.
 func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// Two tasks: first will be skipped via pre-flight, second executes normally.
+	// Two tasks: first is reconciled by ReconcileOnStartup, second executes normally.
 	tasks := "# Sprint Tasks\n\n- [ ] Task one\n- [ ] Task two\n"
 	tasksPath := writeTasksFile(t, tmpDir, tasks)
 
@@ -7520,12 +7457,14 @@ func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 	testutil.SetupMockClaude(t, scenario)
 
 	mock := &testutil.MockGitClient{
-		// LogOneline returns commit with marker for "Task one"
+		// LogOneline: [0] for ReconcileOnStartup scan of "Task one" (marker found → skip=true),
+		// [1] for ReconcileOnStartup scan of "Task two" (marker doesn't match task two hash → skip=false).
+		// Main loop PreFlightCheck for "Task two" (idx=2) returns last element [1] — same no-match result.
 		LogOnelineResponses: [][]string{
 			{"abc1234 feat: task one " + marker, "def5678 fix: unrelated"},
 			{"abc1234 feat: task one " + marker, "def5678 fix: unrelated"},
 		},
-		// HeadCommit: before + after for the second task only
+		// HeadCommit: cycleStartSHA + headAfter for task two, plus one for FinishTask metrics SHA.
 		HeadCommits: headCommitPairs([2]string{"aaa", "bbb"}),
 	}
 
@@ -7537,7 +7476,11 @@ func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 		TasksFile: tasksPath,
 		ReviewFn: func(ctx context.Context, rc runner.RunConfig) (runner.ReviewResult, error) {
 			reviewCount++
-			return cleanReviewFn(ctx, rc)
+			// Mark task two as [x] so the outer loop stops (mirrors RealReview behavior).
+			data, _ := os.ReadFile(tasksPath)
+			updated := strings.ReplaceAll(string(data), "- [ ] Task two", "- [x] Task two")
+			_ = os.WriteFile(tasksPath, []byte(updated), 0644)
+			return runner.ReviewResult{Clean: true}, nil
 		},
 		ResumeExtractFn: noopResumeExtractFn,
 		SleepFn:         noopSleepFn,
@@ -7565,18 +7508,75 @@ func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 		t.Errorf("task one should be marked [x], got:\n%s", content)
 	}
 
-	// Verify: metrics recorded "skipped" for first task.
+	// Verify: task one was reconciled before the main loop (bypasses Metrics.StartTask),
+	// so only task two appears in RunMetrics with status "completed".
 	if rm == nil {
 		t.Fatal("RunMetrics is nil")
 	}
-	skippedFound := false
+	completedFound := false
 	for _, tm := range rm.Tasks {
-		if tm.Status == "skipped" {
-			skippedFound = true
+		if tm.Status == "completed" {
+			completedFound = true
 			break
 		}
 	}
-	if !skippedFound {
-		t.Error("expected a task with status 'skipped' in RunMetrics")
+	if !completedFound {
+		t.Error("expected a task with status 'completed' in RunMetrics (task two)")
+	}
+}
+
+// TestRunner_Execute_PreFlightStop verifies that when the main-loop pre-flight check finds
+// a [task:<hash>] commit (ReconcileOnStartup missed it), Execute stops cleanly (nil error)
+// WITHOUT marking the task [x]. The next run's ReconcileOnStartup will handle it.
+func TestRunner_Execute_PreFlightStop(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	tasks := "# Sprint Tasks\n\n- [ ] Task one\n- [ ] Task two\n"
+	tasksPath := writeTasksFile(t, tmpDir, tasks)
+
+	hash := runner.TaskHash("- [ ] Task one")
+	marker := "[task:" + hash + "]"
+
+	// No execute scenario steps — Execute must stop before running any session.
+	testutil.SetupMockClaude(t, testutil.Scenario{Name: "preflight-stop"})
+
+	mock := &testutil.MockGitClient{
+		// [0] ReconcileOnStartup: task one → no commit (startup reconcile misses it)
+		// [1] ReconcileOnStartup: task two → no commit
+		// [2] main loop pre-flight: task one → commit found → return nil
+		LogOnelineResponses: [][]string{
+			nil,
+			nil,
+			{"abc1234 feat: task one " + marker},
+		},
+	}
+
+	cfg := testConfig(tmpDir, 2)
+	r := &runner.Runner{
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ReviewFn:        fatalReviewFn(t), // must not be called
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		Metrics:         runner.NewMetricsCollector("test-preflight-stop", nil),
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want nil (clean stop), got: %v", err)
+	}
+
+	// Task one must remain open — ReconcileOnStartup on next run will mark it [x].
+	data, readErr := os.ReadFile(tasksPath)
+	if readErr != nil {
+		t.Fatalf("read tasks: %v", readErr)
+	}
+	if strings.Contains(string(data), "- [x] Task one") {
+		t.Errorf("task one must NOT be marked [x] by pre-flight stop (leave for next run)")
+	}
+	if !strings.Contains(string(data), "- [ ] Task one") {
+		t.Errorf("task one must remain open, got:\n%s", string(data))
 	}
 }

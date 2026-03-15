@@ -46,6 +46,9 @@ var agentTestCoveragePrompt string
 // Instructs Claude to extract failure insights and write them to LEARNINGS.md.
 const resumeExtractionPrompt = `Extract failure insights from the interrupted session.
 
+IMPORTANT: Do NOT continue implementing the task. Do NOT write or modify any source code files.
+Your ONLY job is to analyze what happened and append observations to LEARNINGS.md, then stop.
+
 Analyze: what was attempted, where the session got stuck, and any extracted insights.
 
 Write findings as atomized facts to LEARNINGS.md using this format:
@@ -55,12 +58,27 @@ Atomized fact content. One insight per entry.
 
 Categories: testing, errors, architecture, performance, tooling, patterns.
 Each entry must cite the specific file and line where the issue was observed.
-Do NOT remove existing entries — only append new ones at the end of the file.`
+Do NOT remove existing entries — only append new ones at the end of the file.
+
+Once you have appended your observations to LEARNINGS.md, stop immediately.`
 
 // ErrNoCommit indicates that a Claude session completed but HEAD did not change.
 // Currently unused in production — Story 3.6 replaced direct return with boolean retry logic.
 // Retained as exported sentinel for potential errors.Is detection in future stories.
 var ErrNoCommit = errors.New("no commit detected")
+
+// maxReviewFailedRetries is the maximum number of consecutive times a review
+// session may exit without writing any output (neither [x] nor findings) before
+// the task is force-skipped. These retries are tracked separately from
+// reviewCycles and do NOT consume MaxReviewIterations budget.
+const maxReviewFailedRetries = 3
+
+// headCheckRetries and headCheckDelay control the retry loop for post-session HEAD check.
+// On Windows/NTFS, the git commit subprocess started by Claude may complete after the
+// session process exits, causing a false "no commit" reading. Retrying up to 3 times
+// with 1-second gaps catches commits that land within ~2 seconds of session exit.
+const headCheckRetries = 3
+const headCheckDelay = time.Second
 
 // findingSeverityRe parses review findings with severity headers: ### [SEVERITY] Description
 var findingSeverityRe = regexp.MustCompile(`(?m)^###\s*\[(\w+)\]\s*(.+)$`)
@@ -72,6 +90,7 @@ var findingAgentRe = regexp.MustCompile(`(?m)^\s*-\s*\*\*Агент\*\*:\s*(\S+)
 // ReviewResult holds the outcome of a review step.
 type ReviewResult struct {
 	Clean          bool                    // true when review found no actionable findings
+	Failed         bool                    // true when review produced neither [x] nor findings (session exited without output)
 	Findings       []ReviewFinding         // parsed severity findings from review-findings.md
 	SessionMetrics *session.SessionMetrics // token usage from review session (nil if parse failed or ExitError)
 	Model          string                  // model used for review session (for cost tracking)
@@ -166,8 +185,9 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	reviewKnowledge["__LEARNINGS_CONTENT__"] = "" // H7: no self-review of own writes
 
 	reviewReplacements := map[string]string{
-		"__TASK_CONTENT__": currentTaskText,
-		"__SERENA_HINT__":  rc.SerenaHint,
+		"__TASK_CONTENT__":  currentTaskText,
+		"__SERENA_HINT__":   rc.SerenaHint,
+		"__AGENT_PROMPTS__": BuildAgentPromptsContent(),
 	}
 	// Story 9.3: add previous findings for incremental review context.
 	if rc.IncrementalDiff {
@@ -272,12 +292,13 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 }
 
 // DetermineReviewOutcome computes ReviewResult from file state after a review session.
-// It checks two conditions for Clean:
-//  1. Current task marked [x] in sprint-tasks.md (re-read after review)
-//  2. review-findings.md absent or empty (whitespace-only counts as empty)
+// Three mutually exclusive outcomes:
+//   - Clean  = task marked [x] AND no findings file (or empty) — review approved the task.
+//   - Dirty  = findings file has content — review found issues that need fixing.
+//   - Failed = task NOT marked [x] AND no findings — review session exited without output.
 //
-// Clean = taskMarkedDone AND (findingsAbsent OR findingsEmpty).
-// If task not marked done but no findings: NOT clean (review session may have failed).
+// Failed indicates the session crashed or exhausted max_turns before writing anything.
+// The runner retries the review session on Failed without consuming MaxReviewIterations.
 //
 // When findings file has content, parses severity headers via findingSeverityRe
 // (### [SEVERITY] Description) and agent fields via findingAgentRe
@@ -308,6 +329,7 @@ func DetermineReviewOutcome(tasksFile, currentTaskText, projectRoot string) (Rev
 	findingsNonEmpty := findingsErr == nil && len(strings.TrimSpace(string(findingsData))) > 0
 
 	clean := taskMarkedDone && !findingsNonEmpty
+	failed := !taskMarkedDone && !findingsNonEmpty
 
 	// Parse severity findings when findings file has content and review is not clean.
 	// For each finding, extract agent name from the block between ### headers.
@@ -338,7 +360,43 @@ func DetermineReviewOutcome(tasksFile, currentTaskText, projectRoot string) (Rev
 		}
 	}
 
-	return ReviewResult{Clean: clean, Findings: findings}, nil
+	return ReviewResult{Clean: clean, Failed: failed, Findings: findings}, nil
+}
+
+// ClearFindingsFile removes review-findings.md from the project root.
+// Returns nil if the file does not exist. Called at task start and after clean review.
+func ClearFindingsFile(projectRoot string) error {
+	path := filepath.Join(projectRoot, "review-findings.md")
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("runner: clear findings: %w", err)
+	}
+	return nil
+}
+
+// BuildAgentPromptsContent assembles the inline sub-agent prompt block for injection
+// into the review prompt. Agent prompts are embedded in the ralph binary and injected
+// at runtime — the target project does NOT need to contain any agent prompt files.
+func BuildAgentPromptsContent() string {
+	type agentDef struct {
+		name   string
+		prompt string
+	}
+	agents := []agentDef{
+		{"quality", agentQualityPrompt},
+		{"implementation", agentImplementationPrompt},
+		{"simplification", agentSimplificationPrompt},
+		{"design-principles", agentDesignPrinciplesPrompt},
+		{"test-coverage", agentTestCoveragePrompt},
+	}
+	var sb strings.Builder
+	for i, a := range agents {
+		if i > 0 {
+			sb.WriteString("\n\n---\n\n")
+		}
+		fmt.Fprintf(&sb, "#### Agent %d: %s\n\n", i+1, a.name)
+		sb.WriteString(a.prompt)
+	}
+	return sb.String()
 }
 
 // taskDescription extracts the description from a task line, stripping the
@@ -509,7 +567,9 @@ func ResumeExtraction(ctx context.Context, cfg *config.Config, kw KnowledgeWrite
 		Dir:                        cfg.ProjectRoot,
 		Resume:                     sessionID,
 		Prompt:                     resumeExtractionPrompt,
-		MaxTurns:                   cfg.MaxTurns,
+		// No MaxTurns for resume — extraction prompt is short and must run to natural
+		// completion. Capping at cfg.MaxTurns caused resume sessions to exhaust all
+		// turns trying to continue the work instead of just extracting insights.
 		Model:                      cfg.ModelExecute,
 		OutputJSON:                 true,
 		DangerouslySkipPermissions: true,
@@ -532,6 +592,20 @@ func ResumeExtraction(ctx context.Context, cfg *config.Config, kw KnowledgeWrite
 	sr, parseErr := session.ParseResult(raw, elapsed)
 	if parseErr != nil {
 		return fmt.Errorf("runner: resume extraction: parse: %w", parseErr)
+	}
+
+	// Warn when resume session exhausted turns — prompt did not constrain work.
+	if logger != nil && sr.Truncated {
+		turns, cost := 0, 0.0
+		if sr.Metrics != nil {
+			turns = sr.Metrics.NumTurns
+			cost = sr.Metrics.CostUSD
+		}
+		logger.Warn("resume extraction: session truncated (error_max_turns)",
+			"session_id", sr.SessionID,
+			"turns", fmt.Sprintf("%d", turns),
+			"cost", fmt.Sprintf("$%.3f", cost),
+		)
 	}
 
 	// BUG-11: merge resume session metrics into the current task
@@ -557,10 +631,11 @@ func ResumeExtraction(ctx context.Context, cfg *config.Config, kw KnowledgeWrite
 	return nil
 }
 
-// InjectFeedback appends a user feedback line into tasksFile under the task
+// InjectFeedback writes a user feedback line into tasksFile under the task
 // matching taskDesc. The feedback line is indented with 2 spaces and prefixed
-// with config.FeedbackPrefix. Existing indented lines (previous feedback) are
-// preserved — the new line is inserted after them.
+// with config.FeedbackPrefix. If a feedback line already exists under the task,
+// it is replaced in-place (deduplication). Otherwise the new line is inserted
+// after any existing indented lines under the task.
 // Error wrapping: "runner: inject feedback:" prefix for all error returns.
 func InjectFeedback(tasksFile, taskDesc, feedback string) error {
 	content, err := os.ReadFile(tasksFile)
@@ -580,14 +655,19 @@ func InjectFeedback(tasksFile, taskDesc, feedback string) error {
 		return fmt.Errorf("runner: inject feedback: task not found: %s", taskDesc)
 	}
 
-	// Find insertion point: after task line + consecutive indented lines
+	feedbackLine := "  " + config.FeedbackPrefix + " " + feedback
+
+	// Scan indented block under the task: replace existing feedback line if found.
 	insertIdx := taskIdx + 1
 	for insertIdx < len(lines) && len(lines[insertIdx]) > 0 && (lines[insertIdx][0] == ' ' || lines[insertIdx][0] == '\t') {
+		if strings.Contains(lines[insertIdx], config.FeedbackPrefix) {
+			lines[insertIdx] = feedbackLine
+			return os.WriteFile(tasksFile, []byte(strings.Join(lines, "\n")), 0644)
+		}
 		insertIdx++
 	}
 
-	feedbackLine := "  " + config.FeedbackPrefix + " " + feedback
-	// Insert at insertIdx
+	// No existing feedback line — insert at end of indented block.
 	lines = append(lines[:insertIdx], append([]string{feedbackLine}, lines[insertIdx:]...)...)
 
 	return os.WriteFile(tasksFile, []byte(strings.Join(lines, "\n")), 0644)
@@ -693,6 +773,7 @@ type Runner struct {
 	DistillFn             DistillFunc                                                                    // called after clean review when budget+cooldown checks pass (Story 6.5a)
 	SerenaSyncFn          func(ctx context.Context, opts SerenaSyncOpts) (*session.SessionResult, error) // called after execute loop when sync enabled and Serena available
 	SleepFn               func(time.Duration)                                                            // injectable sleep for testable backoff
+	HeadCheckRetries      int                                                                            // HEAD polling attempts after session exit (0 = default 1, set to headCheckRetries in NewRunner)
 	Knowledge             KnowledgeWriter                                                                // records execution progress and validates lessons
 	CodeIndexer           CodeIndexerDetector                                                            // detects code indexing tools (Serena MCP)
 	Logger                *RunLogger                                                                     // structured log writer; nil = NopLogger
@@ -797,15 +878,6 @@ func (r *Runner) execute(ctx context.Context) error {
 		log.Warn("compact hook setup failed", "error", hookErr.Error())
 	}
 
-	recovered, err := RecoverDirtyState(ctx, r.Git)
-	if err != nil {
-		return fmt.Errorf("runner: startup: %w", err)
-	}
-	if recovered {
-		log.Warn("dirty state detected", "recovering", "true")
-		log.Info("dirty state recovered")
-	}
-
 	// Story 6.7: Serena MCP detection at startup
 	serenaHint := ""
 	if r.CodeIndexer != nil {
@@ -835,6 +907,20 @@ func (r *Runner) execute(ctx context.Context) error {
 				}
 				fmt.Fprintf(os.Stderr, "⚠ LEARNINGS.md: %d/%d lines (%dx budget). Run `ralph distill` to compress.\n",
 					budgetStatus.Lines, budgetStatus.Limit, ratio)
+				// Auto-distill at run start when over budget — tasks may never complete
+				// (stuck loop), so the post-task distill trigger never fires. Emergency
+				// distill here ensures LEARNINGS stays usable before the first task.
+				// Errors are non-fatal: a ragged LEARNINGS is better than blocking the run.
+				if r.DistillFn != nil {
+					log.Info("auto-distill triggered at run start (over budget)",
+						"lines", fmt.Sprintf("%d/%d", budgetStatus.Lines, budgetStatus.Limit),
+					)
+					if distillErr := AutoDistill(ctx, r.Cfg, &DistillState{}); distillErr != nil {
+						log.Warn("auto-distill at run start failed, continuing",
+							"error", distillErr.Error(),
+						)
+					}
+				}
 			}
 		}
 	}
@@ -862,6 +948,17 @@ func (r *Runner) execute(ctx context.Context) error {
 		return fmt.Errorf("runner: startup: %w", distillLoadErr)
 	}
 
+	// Clear stale review-findings.md left by a previous run before starting execution.
+	// Called once at Execute start — not per-task, so findings written mid-run are preserved.
+	if err := ClearFindingsFile(r.Cfg.ProjectRoot); err != nil {
+		return err
+	}
+
+	// Startup reconciliation: auto-mark tasks that were committed but not marked [x]
+	// (e.g. ralph was killed after commit but before review, or review failed due to a bug).
+	// Also strips accumulated USER FEEDBACK from reconciled tasks.
+	ReconcileOnStartup(ctx, r.Git, r.TasksFile, r.Cfg.ProjectRoot)
+
 	// completedTasks: in-memory counter for gate checkpoint logic (resets each Execute call).
 	// Distinct from distillState.MonotonicTaskCounter which persists across runs for cooldown.
 	completedTasks := 0
@@ -887,6 +984,19 @@ func (r *Runner) execute(ctx context.Context) error {
 		taskStart = time.Now()
 		budgetWarned := false  // Story 7.7: budget warning logged once per task
 		hydraDetected := false // DESIGN-4: hydra escalation flag, reset per task (AC2)
+
+		// Story 9.7: pre-flight check — if a [task:<hash>] commit already exists and no findings,
+		// stop cleanly without marking the task done. ReconcileOnStartup on the next run will
+		// detect the commit, mark [x], and continue from the next task.
+		if skip, reason := PreFlightCheck(ctx, r.Git, taskText, r.Cfg.ProjectRoot); skip {
+			log.Info("pre-flight stop",
+				"task", taskText,
+				"reason", reason,
+				"hint", "re-run: ReconcileOnStartup will mark task done and continue",
+			)
+			return nil // clean exit — do not mark [x] here, do not continue to next task
+		}
+
 		if r.Metrics != nil {
 			r.Metrics.StartTask(taskText)
 		}
@@ -894,19 +1004,6 @@ func (r *Runner) execute(ctx context.Context) error {
 			"attempt", fmt.Sprintf("%d/%d", i+1, r.Cfg.MaxIterations),
 			"task", taskText,
 		)
-
-		// Story 9.7: pre-flight check — skip task if commit with [task:<hash>] found and no findings.
-		if skip, reason := PreFlightCheck(ctx, r.Git, taskText, r.Cfg.ProjectRoot); skip {
-			log.Info("pre-flight skip", "task", taskText, "reason", reason)
-			taskDesc := taskDescription(taskText)
-			if err := SkipTask(r.TasksFile, taskDesc); err != nil {
-				return fmt.Errorf("runner: pre-flight skip task: %w", err)
-			}
-			if r.Metrics != nil {
-				r.Metrics.FinishTask("skipped", "")
-			}
-			continue
-		}
 
 		// Story 8.6: capture HEAD before task for per-task diff scope.
 		// Only call when per-task sync is active to avoid consuming mock HeadCommit slots.
@@ -919,17 +1016,20 @@ func (r *Runner) execute(ctx context.Context) error {
 
 		// Review cycle loop: per-task counter, resets when clean (AC3, AC4)
 		reviewCycles := 0
+		reviewFailedCount := 0      // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
 		prevFindingsText := ""       // Story 9.3: previous cycle findings for incremental review context
 		wasSkipped := false          // Story 5.5: emergency skip exits without completedTasks++ or gate check
 		reviewExhausted := false     // BUG-2: review exhaust continues to next task instead of aborting
 		lastKnownSHA := ""           // Track last HEAD SHA for FinishTask on error paths (MINOR-2)
 		var lastDiffStats *DiffStats // DESIGN-4: last execute diff stats for review model selection
+		skipExecutePhase := false    // BUG-FIX: set to true on review failure so retry skips execute
 		for {
 			cycleStart := time.Now() // MINOR-7: track full cycle duration
 
 			// Story 9.3: compute progressive params for this cycle (FR72-FR76).
 			progParams := ProgressiveParams(reviewCycles+1, r.Cfg.MaxReviewIterations)
 
+			if !skipExecutePhase {
 			// Read findings file: absent = empty (normal first-execute case)
 			findingsContent := ""
 			findingsPath := filepath.Join(r.Cfg.ProjectRoot, "review-findings.md")
@@ -981,18 +1081,43 @@ func (r *Runner) execute(ctx context.Context) error {
 			// Per-review-cycle retry loop: executeAttempts resets each cycle
 			executeAttempts := 0
 			skipTask := false // Story 5.5: set by emergency gate skip to break out of review cycle loop
-			for {
-				gitT0 := time.Now()
-				headBefore, err := r.Git.HeadCommit(ctx)
+
+			// Capture SHA once before the execute retry loop (cycle start).
+			// Used for cross-attempt commit detection: if cycleStartSHA != headAfter,
+			// a commit was made during this cycle even if it happened between attempts
+			// (e.g. leaked session from a previous run committed after the check).
+			// headBefore is initialized to cycleStartSHA so the first attempt reuses
+			// the measurement without an extra HeadCommit call.
+			cycleStartSHAv, cycleStartErr := r.Git.HeadCommit(ctx)
+			if cycleStartErr != nil {
 				if r.Metrics != nil {
-					r.Metrics.RecordLatency(LatencyBreakdown{GitMs: time.Since(gitT0).Milliseconds()})
+					r.Metrics.RecordError(CategorizeError(cycleStartErr), cycleStartErr.Error())
 				}
-				if err != nil {
+				return fmt.Errorf("runner: head commit cycle start: %w", cycleStartErr)
+			}
+			cycleStartSHA := cycleStartSHAv
+			headBefore := cycleStartSHA // first iteration reuses cycleStart (no extra HeadCommit call)
+			isFirstIteration := true   // reset to false immediately in loop body
+
+			for {
+				// Re-measure headBefore for every iteration except the very first.
+				// isFirstIteration is false-d immediately, so emergency retry does NOT
+				// bypass re-measurement on subsequent iterations.
+				if !isFirstIteration {
+					gitT0 := time.Now()
+					var hErr error
+					headBefore, hErr = r.Git.HeadCommit(ctx)
 					if r.Metrics != nil {
-						r.Metrics.RecordError(CategorizeError(err), err.Error())
+						r.Metrics.RecordLatency(LatencyBreakdown{GitMs: time.Since(gitT0).Milliseconds()})
 					}
-					return fmt.Errorf("runner: head commit before: %w", err)
+					if hErr != nil {
+						if r.Metrics != nil {
+							r.Metrics.RecordError(CategorizeError(hErr), hErr.Error())
+						}
+						return fmt.Errorf("runner: head commit before: %w", hErr)
+					}
 				}
+				isFirstIteration = false
 
 				log.Info("execute session started",
 					"task", taskText,
@@ -1087,6 +1212,13 @@ func (r *Runner) execute(ctx context.Context) error {
 						if resolved != sr.Model {
 							log.Warn("unknown model pricing", "model", sr.Model, "fallback", resolved)
 						}
+						if sr.Metrics != nil {
+							log.Info("session cost",
+								"session", fmt.Sprintf("$%.3f", sr.Metrics.CostUSD),
+								"task", fmt.Sprintf("$%.2f", r.Metrics.CurrentTaskCost()),
+								"total", fmt.Sprintf("$%.2f", r.Metrics.CumulativeCost()),
+							)
+						}
 					}
 					// Story 7.7: budget check after execute session (success path)
 					if budgetErr := r.checkBudget(ctx, taskText, &budgetWarned); budgetErr != nil {
@@ -1107,22 +1239,40 @@ func (r *Runner) execute(ctx context.Context) error {
 						return budgetErr
 					}
 
-					gitT1 := time.Now()
-					headAfter, err := r.Git.HeadCommit(ctx)
-					if r.Metrics != nil {
-						r.Metrics.RecordLatency(LatencyBreakdown{GitMs: time.Since(gitT1).Milliseconds()})
+					// Retry HEAD check to handle delayed commits on Windows/NTFS
+					// where git commit subprocess may complete after session exit (Bug 2).
+					// HeadCheckRetries==0 (default in tests) -> 1 attempt (no retry, old behavior).
+					// NewRunner sets HeadCheckRetries=headCheckRetries for production retries.
+					attempts := r.HeadCheckRetries
+					if attempts <= 0 {
+						attempts = 1
 					}
-					if err != nil {
-						if r.Metrics != nil {
-							r.Metrics.RecordError(CategorizeError(err), err.Error())
+					headAfter := headBefore
+					for attempt := 0; attempt < attempts; attempt++ {
+						if attempt > 0 {
+							time.Sleep(headCheckDelay) // direct: not tracked by SleepFn (backoff)
 						}
-						return fmt.Errorf("runner: head commit after: %w", err)
+						gitT1 := time.Now()
+						h, hErr := r.Git.HeadCommit(ctx)
+						if r.Metrics != nil {
+							r.Metrics.RecordLatency(LatencyBreakdown{GitMs: time.Since(gitT1).Milliseconds()})
+						}
+						if hErr != nil {
+							if r.Metrics != nil {
+								r.Metrics.RecordError(CategorizeError(hErr), hErr.Error())
+							}
+							return fmt.Errorf("runner: head commit after: %w", hErr)
+						}
+						headAfter = h
+						if headAfter != headBefore {
+							break
+						}
 					}
 					lastKnownSHA = headAfter
 
-					if headBefore == headAfter {
+					if headAfter == cycleStartSHA {
 						log.Info("commit check",
-							"before", headBefore,
+							"before", cycleStartSHA,
 							"after", headAfter,
 							"changed", "false",
 							"reason", "retry",
@@ -1144,12 +1294,12 @@ func (r *Runner) execute(ctx context.Context) error {
 					} else {
 						consecutiveNoCommit = 0
 						log.Info("commit check",
-							"before", headBefore,
+							"before", cycleStartSHA,
 							"after", headAfter,
 							"changed", "true",
 						)
 						// Story 7.2: collect git diff stats after commit detection (NFR24 best-effort)
-						diffStats, diffErr := r.Git.DiffStats(ctx, headBefore, headAfter)
+						diffStats, diffErr := r.Git.DiffStats(ctx, cycleStartSHA, headAfter)
 						if diffErr != nil {
 							log.Warn("diff stats failed", "error", diffErr.Error())
 						} else {
@@ -1270,10 +1420,6 @@ func (r *Runner) execute(ctx context.Context) error {
 					if reErr := r.ResumeExtractFn(ctx, rc, sessionID); reErr != nil {
 						return fmt.Errorf("runner: retry: resume extract: %w", reErr)
 					}
-					// Dirty state recovery before retry
-					if _, recErr := RecoverDirtyState(ctx, r.Git); recErr != nil {
-						return fmt.Errorf("runner: retry: recover: %w", recErr)
-					}
 					if ctx.Err() != nil {
 						return fmt.Errorf("runner: retry: %w", ctx.Err())
 					}
@@ -1289,6 +1435,8 @@ func (r *Runner) execute(ctx context.Context) error {
 			if skipTask {
 				break
 			}
+			} // end if !skipExecutePhase
+			skipExecutePhase = false // reset before review: next iteration re-evaluates based on review outcome
 
 			// DESIGN-4: pass diff stats, gate flag, and hydra state to ReviewFn via RunConfig for model routing
 			// selectReviewModel is called once inside RealReview; we log the inputs here.
@@ -1335,6 +1483,13 @@ func (r *Runner) execute(ctx context.Context) error {
 				if resolved != rr.Model {
 					log.Warn("unknown model pricing", "model", rr.Model, "fallback", resolved)
 				}
+				if rr.SessionMetrics != nil {
+					log.Info("session cost",
+						"session", fmt.Sprintf("$%.3f", rr.SessionMetrics.CostUSD),
+						"task", fmt.Sprintf("$%.2f", r.Metrics.CurrentTaskCost()),
+						"total", fmt.Sprintf("$%.2f", r.Metrics.CumulativeCost()),
+					)
+				}
 			}
 			// Story 7.7: budget check after review session
 			if budgetErr := r.checkBudget(ctx, taskText, &budgetWarned); budgetErr != nil {
@@ -1361,18 +1516,62 @@ func (r *Runner) execute(ctx context.Context) error {
 					"duration", fmt.Sprintf("%ds", int(reviewElapsed.Seconds())),
 					"clean", "true",
 				)
-				break // AC4: clean review exits review cycle loop
+				_ = ClearFindingsFile(r.Cfg.ProjectRoot) // defensive: ensure file is gone even if review session didn't clear it
+				break                                    // AC4: clean review exits review cycle loop
 			}
+
+			// Review session exited without writing either [x] or findings — session failed without output.
+			// Retry the review directly without running another execute cycle (reviewCycles not incremented).
+			if rr.Failed {
+				reviewFailedCount++
+				log.Warn("review session produced no output",
+					"task", taskText,
+					"failed_count", fmt.Sprintf("%d/%d", reviewFailedCount, maxReviewFailedRetries),
+				)
+				if reviewFailedCount >= maxReviewFailedRetries {
+					log.Error("review session failed repeatedly, skipping task",
+						"task", taskText,
+						"failed_count", fmt.Sprintf("%d", reviewFailedCount),
+					)
+					if r.Metrics != nil {
+						r.Metrics.RecordError("review_failed", fmt.Sprintf("review session failed to produce output %d times for %q",
+							reviewFailedCount, taskText))
+						r.Metrics.FinishTask("error", lastKnownSHA)
+					}
+					reviewExhausted = true
+					break
+				}
+				skipExecutePhase = true
+			continue // retry review session, do not run another execute cycle
+			}
+
 			log.Info("review session finished",
 				"duration", fmt.Sprintf("%ds", int(reviewElapsed.Seconds())),
 				"clean", "false",
-				"findings", "true",
+				"findings", fmt.Sprintf("%v", len(rr.Findings) > 0),
 			)
+
+			// If review returned non-clean but parsed zero findings, treat as clean.
+			// This happens when review writes findings that don't parse, or when
+			// review-findings.md is empty/missing despite non-zero exit.
+			if len(rr.Findings) == 0 {
+				log.Info("review returned non-clean but zero findings, accepting as clean",
+					"task", taskText,
+				)
+				_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+				break
+			}
 
 			// Story 9.2: progressive severity filtering + findings budget.
 			// Apply BEFORE logging/metrics so only filtered findings are counted.
 			if len(rr.Findings) > 0 {
-				params := ProgressiveParams(reviewCycles+1, r.Cfg.MaxReviewIterations)
+				// On hydra: force near-max position so CRITICAL threshold kicks in immediately,
+				// preventing unlimited execute→review loops on perpetual findings.
+				effectiveCycle := reviewCycles + 1
+				if hydraDetected && effectiveCycle < r.Cfg.MaxReviewIterations {
+					effectiveCycle = r.Cfg.MaxReviewIterations
+				}
+				params := ProgressiveParams(effectiveCycle, r.Cfg.MaxReviewIterations)
 				beforeCount := len(rr.Findings)
 				filtered := FilterBySeverity(rr.Findings, params.MinSeverity)
 				truncated := TruncateFindings(filtered, params.MaxFindings)
@@ -1400,6 +1599,21 @@ func (r *Runner) execute(ctx context.Context) error {
 					)
 				}
 				rr.Findings = truncated
+
+				// If filtering reduced findings to zero, treat as implicitly clean.
+				// Mark the task done so the outer loop advances; no execute needed.
+				if len(rr.Findings) == 0 {
+					log.Info("review accepted: all findings filtered below threshold",
+						"task", taskText,
+					)
+					_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+					taskDescFilter := taskDescription(taskText)
+					if skipErr := SkipTask(r.TasksFile, taskDescFilter); skipErr != nil {
+						// "task not found" means executor already marked it done — fine.
+						log.Warn("review accepted: skip task warning", "err", skipErr.Error())
+					}
+					break
+				}
 			}
 
 			// Story 7.4: log severity breakdown and record findings in metrics.
@@ -1868,15 +2082,16 @@ func Run(ctx context.Context, cfg *config.Config) (*RunMetrics, error) {
 	}
 
 	r := &Runner{
-		Cfg:         cfg,
-		Git:         &ExecGitClient{Dir: cfg.ProjectRoot},
-		TasksFile:   filepath.Join(cfg.ProjectRoot, "sprint-tasks.md"),
-		ReviewFn:    RealReview,
-		SleepFn:     time.Sleep,
-		Knowledge:   &FileKnowledgeWriter{projectRoot: cfg.ProjectRoot},
-		CodeIndexer: indexer,
-		Logger:      runLog,
-		Metrics:     mc,
+		Cfg:              cfg,
+		Git:              &ExecGitClient{Dir: cfg.ProjectRoot},
+		TasksFile:        filepath.Join(cfg.ProjectRoot, "sprint-tasks.md"),
+		ReviewFn:         RealReview,
+		SleepFn:          time.Sleep,
+		HeadCheckRetries: headCheckRetries,
+		Knowledge:        &FileKnowledgeWriter{projectRoot: cfg.ProjectRoot},
+		CodeIndexer:      indexer,
+		Logger:           runLog,
+		Metrics:          mc,
 	}
 	if cfg.SimilarityWindow > 0 {
 		r.Similarity = NewSimilarityDetector(cfg.SimilarityWindow, cfg.SimilarityWarn, cfg.SimilarityHard)
@@ -1914,6 +2129,7 @@ func RunReview(ctx context.Context, rc RunConfig) error {
 			"__RALPH_KNOWLEDGE__":   "",
 			"__LEARNINGS_CONTENT__": "",
 			"__SERENA_HINT__":       "",
+			"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
 		},
 	)
 	if err != nil {

@@ -29,9 +29,15 @@ NEW_CATEGORY: <name>
 
 New categories must be justified — at least 3 entries to warrant a new category.
 
+## CRITICAL: Output Only — Do NOT Write Files
+
+You MUST NOT use Write, Edit, or Bash to create, modify, or save any files.
+Your ONLY job is to output distilled text. The orchestrator handles file writing.
+If you write files, the pipeline breaks.
+
 ## Output Protocol
 
-You MUST wrap your entire output between these markers:
+Your FINAL message MUST contain the distilled output between these markers:
 
 ```
 BEGIN_DISTILLED_OUTPUT

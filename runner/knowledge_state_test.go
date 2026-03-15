@@ -1,6 +1,7 @@
 package runner_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -241,6 +242,72 @@ func TestRecoverDistillation_NoIntent(t *testing.T) {
 	err := runner.RecoverDistillation(dir)
 	if err != nil {
 		t.Fatalf("RecoverDistillation: want nil for no intent file, got %v", err)
+	}
+}
+
+// TestRecoverDistillation_OrphanedBak verifies that orphaned .bak files
+// (from a crash after backup but before intent creation) are restored.
+func TestRecoverDistillation_OrphanedBak(t *testing.T) {
+	dir := t.TempDir()
+
+	learningsPath := filepath.Join(dir, "LEARNINGS.md")
+	bakPath := learningsPath + ".bak"
+	bakContent := []byte("original learnings content")
+
+	// Create .bak without original — simulates crash after BackupDistillationFiles
+	if err := os.WriteFile(bakPath, bakContent, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runner.RecoverDistillation(dir)
+	if err != nil {
+		t.Fatalf("RecoverDistillation: unexpected error: %v", err)
+	}
+
+	// Original must be restored
+	got, readErr := os.ReadFile(learningsPath)
+	if readErr != nil {
+		t.Fatalf("LEARNINGS.md not restored: %v", readErr)
+	}
+	if string(got) != string(bakContent) {
+		t.Errorf("LEARNINGS.md content = %q, want %q", got, bakContent)
+	}
+
+	// .bak must be removed (renamed to original)
+	if _, statErr := os.Stat(bakPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf(".bak file should not exist after recovery, stat error: %v", statErr)
+	}
+}
+
+// TestRecoverDistillation_BakWithOriginalPresent verifies that .bak is NOT
+// restored when the original LEARNINGS.md already exists (no orphan).
+func TestRecoverDistillation_BakWithOriginalPresent(t *testing.T) {
+	dir := t.TempDir()
+
+	learningsPath := filepath.Join(dir, "LEARNINGS.md")
+	bakPath := learningsPath + ".bak"
+
+	if err := os.WriteFile(learningsPath, []byte("current"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bakPath, []byte("old backup"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runner.RecoverDistillation(dir)
+	if err != nil {
+		t.Fatalf("RecoverDistillation: unexpected error: %v", err)
+	}
+
+	// Original must remain unchanged
+	got, _ := os.ReadFile(learningsPath)
+	if string(got) != "current" {
+		t.Errorf("LEARNINGS.md should not be overwritten, got %q", got)
+	}
+
+	// .bak should still exist (not touched)
+	if _, statErr := os.Stat(bakPath); statErr != nil {
+		t.Errorf(".bak should still exist when original is present: %v", statErr)
 	}
 }
 

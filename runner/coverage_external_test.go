@@ -148,6 +148,12 @@ func TestAutoDistill_ExecuteError(t *testing.T) {
 	if !strings.Contains(err.Error(), "runner: distill: execute:") {
 		t.Errorf("AutoDistill error = %q, want containing %q", err.Error(), "runner: distill: execute:")
 	}
+
+	// Verify LEARNINGS.md restored from backup after execute error
+	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
+	if _, statErr := os.Stat(learningsPath); statErr != nil {
+		t.Errorf("LEARNINGS.md should be restored after execute error: %v", statErr)
+	}
 }
 
 func TestAutoDistill_ParseError(t *testing.T) {
@@ -172,6 +178,12 @@ func TestAutoDistill_ParseError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "runner: distill: parse:") {
 		t.Errorf("AutoDistill error = %q, want containing %q", err.Error(), "runner: distill: parse:")
+	}
+
+	// Verify LEARNINGS.md restored from backup after parse error
+	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
+	if _, statErr := os.Stat(learningsPath); statErr != nil {
+		t.Errorf("LEARNINGS.md should be restored after parse error: %v", statErr)
 	}
 }
 

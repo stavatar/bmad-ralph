@@ -1,16 +1,25 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 
 	"github.com/bmad-ralph/bmad-ralph/config"
+	"github.com/bmad-ralph/bmad-ralph/knowledge"
 	"github.com/bmad-ralph/bmad-ralph/plan"
+	"github.com/bmad-ralph/bmad-ralph/runner"
 )
 
 func init() {
@@ -19,6 +28,12 @@ func init() {
 	planCmd.Flags().Bool("merge", false, "Merge into existing sprint-tasks.md")
 	planCmd.Flags().Bool("force", false, "Bypass size warning")
 	planCmd.Flags().StringArray("input", nil, "Input file with optional role (file:role), repeatable")
+	planCmd.Flags().String("stack", "", "Technology stack for prompt examples (go, typescript, python, java, rust)")
+	planCmd.Flags().String("project", "", "Target project root directory (output files are written here)")
+	planCmd.Flags().String("metrics-output", "", "JSONL metrics output path (overrides config)")
+	planCmd.Flags().Bool("interleaved", false, "Enable interleaved plan-execute mode")
+	planCmd.Flags().Bool("no-interactive", false, "Disable all interactive prompts (auto-skip on wave failure)")
+	planCmd.Flags().Int("max-waves", 0, "Stop after N waves per run (0 = all); run again to continue next waves")
 }
 
 // bmadDefaultFiles are the well-known BMad documentation files to autodiscover.
@@ -83,8 +98,42 @@ func runPlan(cmd *cobra.Command, args []string) error {
 	return runPlanWithInputs(cmd, cfg, inputs)
 }
 
+// resolveStack determines the technology stack via three-level cascade:
+// CLI flag > config file > autodetect by marker files.
+func resolveStack(cmd *cobra.Command, cfg *config.Config) string {
+	if cmd.Flags().Changed("stack") {
+		s, _ := cmd.Flags().GetString("stack")
+		return s
+	}
+	if cfg.PlanStack != "" {
+		return cfg.PlanStack
+	}
+	return detectStack(cfg.ProjectRoot)
+}
+
+// detectStack autodetects the technology stack by looking for marker files in rootDir.
+// Returns empty string if no known marker is found.
+func detectStack(rootDir string) string {
+	for _, m := range plan.StackMarkers {
+		if _, err := os.Stat(filepath.Join(rootDir, m.File)); err == nil {
+			return m.Stack
+		}
+	}
+	return ""
+}
+
 // runPlanWithInputs runs the plan pipeline with resolved inputs.
 func runPlanWithInputs(cmd *cobra.Command, cfg *config.Config, inputs []plan.PlanInput) error {
+	// Override ProjectRoot if --project is set.
+	if cmd.Flags().Changed("project") {
+		projectDir, _ := cmd.Flags().GetString("project")
+		absDir, absErr := filepath.Abs(projectDir)
+		if absErr != nil {
+			return fmt.Errorf("ralph: plan: resolve project path: %w", absErr)
+		}
+		cfg.ProjectRoot = absDir
+	}
+
 	force, _ := cmd.Flags().GetBool("force")
 	if err := checkSizeGuard(inputs, force); err != nil {
 		return err
@@ -93,9 +142,45 @@ func runPlanWithInputs(cmd *cobra.Command, cfg *config.Config, inputs []plan.Pla
 	outputPath := resolveOutputPath(cmd, cfg)
 	noReview := resolveNoReview(cmd)
 
+	// Resolve interleaved mode (flag > config cascade).
+	interleaved := cfg.PlanInterleaved
+	if cmd.Flags().Changed("interleaved") {
+		interleaved, _ = cmd.Flags().GetBool("interleaved")
+	}
+
+	// Resolve no-interactive mode (flag > config cascade).
+	noInteractive := cfg.PlanNoInteractive
+	if cmd.Flags().Changed("no-interactive") {
+		noInteractive, _ = cmd.Flags().GetBool("no-interactive")
+	}
+
 	merge := cfg.PlanMerge
 	if cmd.Flags().Changed("merge") {
 		merge, _ = cmd.Flags().GetBool("merge")
+	}
+
+	// Mutual exclusivity: --interleaved + --merge is not allowed (AC-6.7.1).
+	if interleaved && merge {
+		return fmt.Errorf("ralph: plan: --interleaved and --merge are mutually exclusive")
+	}
+
+	// Interleaved mode dispatch (AC-6.7.1).
+	if interleaved {
+		stack := resolveStack(cmd, cfg)
+		maxWaves := cfg.PlanMaxWaves
+		if cmd.Flags().Changed("max-waves") {
+			maxWaves, _ = cmd.Flags().GetInt("max-waves")
+		}
+		return runInterleaved(cmd.Context(), cfg, interleavedOpts{
+			Inputs:        inputs,
+			OutputDir:     filepath.Dir(outputPath),
+			Stack:         stack,
+			NoReview:      noReview,
+			NoInteractive: noInteractive,
+			MaxRetries:    cfg.PlanMaxRetries,
+			MaxWaves:      maxWaves,
+			RunnerFn:      makeRunnerFunc(),
+		})
 	}
 
 	// Read existing content for merge mode (only cmd/ralph reads files, plan/ never does).
@@ -109,13 +194,22 @@ func runPlanWithInputs(cmd *cobra.Command, cfg *config.Config, inputs []plan.Pla
 		existingContent = data
 	}
 
+	stack := resolveStack(cmd, cfg)
+
+	var metricsOutput string
+	if cmd.Flags().Changed("metrics-output") {
+		metricsOutput, _ = cmd.Flags().GetString("metrics-output")
+	}
+
 	opts := plan.PlanOpts{
 		Inputs:          inputs,
 		OutputPath:      outputPath,
+		Stack:           stack,
 		Merge:           merge,
 		NoReview:        noReview,
 		MaxRetries:      cfg.PlanMaxRetries,
 		ExistingContent: existingContent,
+		MetricsOutput:   metricsOutput,
 	}
 
 	if _, err := runPlanSession(cmd, cfg, opts, "Генерация плана..."); err != nil {
@@ -152,13 +246,18 @@ func countTasks(content string) int {
 }
 
 // parseInput parses a "file:role" string into a PlanInput.
-// If no colon is present, role is empty (default lookup applies).
+// Uses last colon as separator, skipping drive letter colons on Windows
+// (D:/path:role → File="D:/path", Role="role").
 func parseInput(s string) plan.PlanInput {
-	parts := strings.SplitN(s, ":", 2)
-	if len(parts) == 2 {
-		return plan.PlanInput{File: parts[0], Role: parts[1]}
+	idx := strings.LastIndex(s, ":")
+	if idx > 0 {
+		role := s[idx+1:]
+		// Drive letter colon is followed by / or \; roles never contain path separators.
+		if !strings.ContainsAny(role, "/\\") && role != "" {
+			return plan.PlanInput{File: s[:idx], Role: role}
+		}
 	}
-	return plan.PlanInput{File: parts[0]}
+	return plan.PlanInput{File: s}
 }
 
 // discoverInputs resolves input files from args or autodiscovery.
@@ -225,4 +324,529 @@ func discoverInputs(cfg *config.Config, args []string) ([]plan.PlanInput, bool, 
 	}
 
 	return inputs, singleDoc, nil
+}
+
+// exportedSymbolRe matches exported Go symbols: func, type, var, const starting with uppercase.
+var exportedSymbolRe = regexp.MustCompile(`^(?:func|type|var|const)\s+([A-Z]\w*)`)
+
+// extractCodeContext extracts code context from recent git commits.
+// For Go files, it extracts exported symbols via regex.
+// For non-Go files, it includes only file names.
+// Output is trimmed to fit within budget characters.
+// Returns empty string on git errors or empty diff (graceful degradation).
+func extractCodeContext(cfg *config.Config, budget int) (string, error) {
+	cmd := exec.CommandContext(context.Background(), "git", "diff", "--name-only", "HEAD~1..HEAD")
+	cmd.Dir = cfg.ProjectRoot
+	output, err := cmd.Output()
+	if err != nil {
+		// Graceful degradation: git failure is not fatal
+		return "", nil
+	}
+
+	raw := strings.TrimSpace(string(output))
+	if raw == "" {
+		return "", nil
+	}
+
+	files := strings.Split(raw, "\n")
+	var lines []string
+
+	for _, f := range files {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+
+		if strings.HasSuffix(f, ".go") {
+			symbols := extractExportedSymbols(filepath.Join(cfg.ProjectRoot, f))
+			if len(symbols) > 0 {
+				lines = append(lines, fmt.Sprintf("- %s (exports: %s)", f, strings.Join(symbols, ", ")))
+			} else {
+				lines = append(lines, fmt.Sprintf("- %s", f))
+			}
+		} else {
+			lines = append(lines, fmt.Sprintf("- %s", f))
+		}
+	}
+
+	if len(lines) == 0 {
+		return "", nil
+	}
+
+	header := "## Code Context from Wave\n\nCreated/modified files:\n"
+	result := header + strings.Join(lines, "\n") + "\n"
+
+	// Trim to budget by removing lines from the end
+	for len(result) > budget && len(lines) > 1 {
+		lines = lines[:len(lines)-1]
+		result = header + strings.Join(lines, "\n") + "\n"
+	}
+
+	// If even a single line exceeds budget, truncate the string
+	if len(result) > budget {
+		result = result[:budget]
+	}
+
+	return result, nil
+}
+
+// RunnerFunc is a callback invoked after each wave completes generation and
+// file writing. It receives the merged task content of all epics in the wave.
+// In production this wraps runner.Runner.Execute; in tests it is a mock.
+type RunnerFunc func(ctx context.Context, cfg *config.Config, tasksContent string) error
+
+// Phase1Fn generates the epic-plan (Phase 1). It receives the same context
+// and config used by the wave loop. Default: plan.RunEpicPlanOnly.
+type Phase1Fn func(ctx context.Context, cfg *config.Config, opts plan.PlanOpts) error
+
+// CodeContextFn extracts code context after a wave execution.
+// Default: extractCodeContext.
+type CodeContextFn func(cfg *config.Config, budget int) (string, error)
+
+// GenerateWaveFn generates tasks for all epics in one wave.
+// Default: plan.GenerateWave.
+type GenerateWaveFn func(ctx context.Context, cfg *config.Config, opts plan.WaveOpts) (map[string]string, []plan.PhaseResult, error)
+
+// makeRunnerFunc returns a production RunnerFunc that writes merged task content
+// to sprint-tasks.md and executes the runner loop.
+func makeRunnerFunc() RunnerFunc {
+	return func(ctx context.Context, cfg *config.Config, tasksContent string) error {
+		tasksPath := filepath.Join(cfg.ProjectRoot, "sprint-tasks.md")
+		if err := os.WriteFile(tasksPath, []byte(tasksContent), 0644); err != nil {
+			return fmt.Errorf("ralph: interleaved: write tasks: %w", err)
+		}
+		_, err := runner.Run(ctx, cfg)
+		return err
+	}
+}
+
+// WaveFailureAction represents the user's choice when a wave fails.
+type WaveFailureAction string
+
+const (
+	// ActionRetry retries the failed wave.
+	ActionRetry WaveFailureAction = "retry"
+	// ActionSkip skips the failed wave and proceeds to the next.
+	ActionSkip WaveFailureAction = "skip"
+	// ActionAbort aborts the entire interleaved run.
+	ActionAbort WaveFailureAction = "abort"
+)
+
+// interleavedOpts configures the interleaved wave loop.
+type interleavedOpts struct {
+	Inputs          []plan.PlanInput
+	OutputDir       string
+	Stack           string
+	NoReview        bool
+	NoInteractive   bool
+	MaxRetries      int
+	MaxWaves        int            // 0 = all waves; N = stop after N waves per run
+	RunID           string
+	RunnerFn        RunnerFunc
+	Phase1Fn        Phase1Fn       // nil → plan.RunEpicPlanOnly
+	CodeContextFn   CodeContextFn  // nil → extractCodeContext
+	GenerateWaveFn  GenerateWaveFn // nil → plan.GenerateWave
+	ProgressWriter  io.Writer
+	StdinReader     io.Reader      // nil → os.Stdin
+}
+
+// codeContextBudget is the character limit for extractCodeContext output.
+const codeContextBudget = 4000
+
+// promptWaveFailure displays an interactive R/S/A menu for wave failure handling.
+// Returns the user's chosen action. On EOF, returns ActionAbort.
+func promptWaveFailure(pw io.Writer, reader io.Reader, waveNum int, waveErr error) WaveFailureAction {
+	fmt.Fprintf(pw, "[wave %d] Ошибка: %v\n[R]etry / [S]kip / [A]bort? ", waveNum, waveErr)
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		switch strings.ToLower(strings.TrimSpace(scanner.Text())) {
+		case "r":
+			return ActionRetry
+		case "s":
+			return ActionSkip
+		case "a":
+			return ActionAbort
+		}
+		fmt.Fprint(pw, "[R]etry / [S]kip / [A]bort? ")
+	}
+	return ActionAbort // EOF = abort
+}
+
+// createWaveTag creates a git tag marking a successful wave completion.
+// Tag format: ralph-{runID}-wave-{N}-complete.
+// Failure is non-fatal: logged as warning.
+func createWaveTag(pw io.Writer, projectRoot, runID string, waveNum int) {
+	tagName := fmt.Sprintf("ralph-%s-wave-%d-complete", runID, waveNum)
+	cmd := exec.Command("git", "tag", tagName)
+	cmd.Dir = projectRoot
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(pw, "[wave %d] warning: git tag %q failed: %v\n", waveNum, tagName, err)
+	}
+}
+
+// interleavedStatePath returns the state file path for crash recovery.
+func interleavedStatePath(projectRoot, outputDir string) string {
+	return filepath.Join(projectRoot, outputDir, ".ralph-interleaved-state.json")
+}
+
+// runInterleaved orchestrates plan->execute->plan cycles with a frozen epic-plan.
+// Phase 1 generates the epic-plan via plan.Run (reuse existing batch flow).
+// Then TopoSort yields waves; each wave: GenerateWave -> write files -> RunnerFunc.
+func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpts) error {
+	pw := opts.ProgressWriter
+	if pw == nil {
+		pw = os.Stderr
+	}
+	stdinReader := opts.StdinReader
+	if stdinReader == nil {
+		stdinReader = os.Stdin
+	}
+	runID := opts.RunID
+	if runID == "" {
+		runID = generateRunID()
+	}
+
+	statePath := interleavedStatePath(cfg.ProjectRoot, opts.OutputDir)
+
+	// Crash recovery: check for existing state.
+	var resumeWave int
+	existingState, stateErr := plan.LoadState(statePath)
+	if stateErr == nil && existingState.Status == "in-progress" {
+		resumeWave = existingState.Wave
+		runID = existingState.RunID
+		fmt.Fprintf(pw, "[recovery] Найдено состояние: волна %d, продолжаем с волны %d\n", existingState.Wave, resumeWave)
+	} else if stateErr != nil && !errors.Is(stateErr, os.ErrNotExist) {
+		return fmt.Errorf("ralph: interleaved: load state: %w", stateErr)
+	}
+
+	// Phase 1: generate epic-plan via plan.RunEpicPlanOnly (or injected Phase1Fn).
+	// Skip Phase 1 if resuming from crash (epic-plan already exists).
+	if resumeWave == 0 {
+		phase1 := opts.Phase1Fn
+		if phase1 == nil {
+			phase1 = plan.RunEpicPlanOnly
+		}
+		planOpts := plan.PlanOpts{
+			Inputs:     opts.Inputs,
+			Stack:      opts.Stack,
+			NoReview:   opts.NoReview,
+			MaxRetries: opts.MaxRetries,
+		}
+		if err := phase1(ctx, cfg, planOpts); err != nil {
+			return fmt.Errorf("ralph: interleaved: phase 1: %w", err)
+		}
+	}
+
+	// Read and parse epic-plan.md.
+	epicPlanPath := filepath.Join(cfg.ProjectRoot, "epic-plan.md")
+	epicPlanData, err := os.ReadFile(epicPlanPath)
+	if err != nil {
+		return fmt.Errorf("ralph: interleaved: read epic plan: %w", err)
+	}
+
+	epicPlan, dag, err := plan.ParseEpicPlan(epicPlanData)
+	if err != nil {
+		return fmt.Errorf("ralph: interleaved: parse epic plan: %w", err)
+	}
+
+	waves, err := plan.TopoSort(dag)
+	if err != nil {
+		return fmt.Errorf("ralph: interleaved: toposort: %w", err)
+	}
+
+	// Extract epic bodies from the full epic-plan content.
+	epicBodies := plan.ExtractEpicBodies(string(epicPlanData))
+
+	completedEpics := make(map[string]string)
+	var codeContext string
+	var knowledgeSummary string
+
+	// Build knowledge summary if bridge enabled.
+	if cfg.PlanKnowledgeBridgeEnabled {
+		knowledgeSummary = buildKnowledgeSummary(cfg)
+	}
+
+	// Track epic numbering across waves for filenames.
+	epicNumber := make(map[string]int, len(epicPlan.Epics))
+	num := 1
+	for _, wave := range waves {
+		for _, epicID := range wave {
+			epicNumber[epicID] = num
+			num++
+		}
+	}
+
+	genWave := opts.GenerateWaveFn
+	if genWave == nil {
+		genWave = plan.GenerateWave
+	}
+	ccFn := opts.CodeContextFn
+	if ccFn == nil {
+		ccFn = extractCodeContext
+	}
+
+	// Populate completedEpics from recovery state.
+	if resumeWave > 0 && existingState != nil {
+		for _, id := range existingState.Completed {
+			completedEpics[id] = "(recovered)"
+		}
+	}
+
+	waveResults := make(map[string]string) // epicID → "done"|"skipped"
+	// Restore wave results from recovery state to avoid losing completed wave info.
+	if resumeWave > 0 && existingState != nil && existingState.WaveResults != nil {
+		for k, v := range existingState.WaveResults {
+			waveResults[k] = v
+		}
+	}
+	skippedWaves := 0
+	wavesExecuted := 0 // waves executed in this run (for MaxWaves limit)
+
+	for waveIdx, waveEpics := range waves {
+		waveNum := waveIdx + 1
+
+		// Resume logic: skip only waves that fully completed ("done").
+		// Waves that were "skipped" (ErrMaxRetries) or never recorded are retried.
+		if waveNum <= resumeWave {
+			if existingState != nil && waveFullyDone(waveEpics, existingState.WaveResults) {
+				fmt.Fprintf(pw, "\n[wave-%d] === Пропуск (восстановление, завершена) ===\n", waveNum)
+				continue
+			}
+			fmt.Fprintf(pw, "\n[wave-%d] === Повтор (была пропущена или прервана) ===\n", waveNum)
+			// Fall through to re-execute this wave.
+		}
+
+		// Save state before wave (AC-6.6.4).
+		state := &plan.EpicState{
+			Version:     1,
+			Wave:        waveNum,
+			Completed:   keysFromMap(completedEpics),
+			Status:      "in-progress",
+			WaveResults: copyMap(waveResults),
+			RunID:       runID,
+		}
+		if saveErr := plan.SaveState(statePath, state); saveErr != nil {
+			fmt.Fprintf(pw, "[wave-%d] warning: save state: %v\n", waveNum, saveErr)
+		}
+
+		fmt.Fprintf(pw, "\n[wave-%d] === Генерация волны %d/%d (%d эпиков) ===\n",
+			waveNum, waveNum, len(waves), len(waveEpics))
+
+		results, _, genErr := genWave(ctx, cfg, plan.WaveOpts{
+			Inputs:             opts.Inputs,
+			EpicPlan:           epicPlan,
+			EpicBodies:         epicBodies,
+			WaveEpics:          waveEpics,
+			WaveNumber:         waveNum,
+			CompletedEpics:     completedEpics,
+			CodeContextSummary: codeContext,
+			KnowledgeSummary:   knowledgeSummary,
+			Stack:              opts.Stack,
+			OutputDir:          opts.OutputDir,
+			MaxRetries:         opts.MaxRetries,
+			NoReview:           opts.NoReview,
+			ProgressWriter:     pw,
+		})
+		if genErr != nil {
+			return fmt.Errorf("ralph: interleaved: wave %d: %w", waveNum, genErr)
+		}
+
+		// Write per-epic files (AC-6.5.3).
+		for epicID, content := range results {
+			n := epicNumber[epicID]
+			filename := fmt.Sprintf("epic-%d-%s.md", n, epicID)
+			absPath := filepath.Join(cfg.ProjectRoot, opts.OutputDir, filename)
+			if wErr := os.MkdirAll(filepath.Dir(absPath), 0755); wErr != nil {
+				return fmt.Errorf("ralph: interleaved: mkdir: %w", wErr)
+			}
+			if wErr := os.WriteFile(absPath, []byte(content), 0644); wErr != nil {
+				return fmt.Errorf("ralph: interleaved: write %s: %w", filename, wErr)
+			}
+			fmt.Fprintf(pw, "[wave-%d] %s записан (%d байт)\n", waveNum, filename, len(content))
+		}
+
+		// Execute wave via RunnerFunc (AC-6.5.4).
+		if opts.RunnerFn != nil {
+			merged := mergeWaveContent(results)
+		runnerRetry:
+			if runErr := opts.RunnerFn(ctx, cfg, merged); runErr != nil {
+				// Wave failure handling (AC-6.6.1, AC-6.6.2).
+				if opts.NoInteractive {
+					// Auto-skip in non-interactive mode (AC-6.6.2).
+					fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
+					for _, epicID := range waveEpics {
+						waveResults[epicID] = "skipped"
+					}
+					skippedWaves++
+					goto waveEnd
+				}
+				// Interactive R/S/A menu (AC-6.6.1).
+				action := promptWaveFailure(pw, stdinReader, waveNum, runErr)
+				switch action {
+				case ActionRetry:
+					goto runnerRetry
+				case ActionSkip:
+					fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
+					for _, epicID := range waveEpics {
+						waveResults[epicID] = "skipped"
+					}
+					skippedWaves++
+					goto waveEnd
+				case ActionAbort:
+					// AC-6.6.5: abort → exit code 3 (context.Canceled).
+					return fmt.Errorf("ralph: interleaved: user aborted at wave %d: %w", waveNum, context.Canceled)
+				}
+			}
+		}
+
+		// Mark epics as done in wave results.
+		for _, epicID := range waveEpics {
+			waveResults[epicID] = "done"
+		}
+
+		// Update completed epics for next wave's dependency context.
+		for epicID, content := range results {
+			completedEpics[epicID] = content
+		}
+
+		// Create git tag after successful wave (AC-6.6.3).
+		createWaveTag(pw, cfg.ProjectRoot, runID, waveNum)
+
+	waveEnd:
+		// Save state after wave (AC-6.6.4).
+		state = &plan.EpicState{
+			Version:     1,
+			Wave:        waveNum,
+			Completed:   keysFromMap(completedEpics),
+			Status:      "in-progress",
+			WaveResults: copyMap(waveResults),
+			RunID:       runID,
+		}
+		if saveErr := plan.SaveState(statePath, state); saveErr != nil {
+			fmt.Fprintf(pw, "[wave-%d] warning: save state: %v\n", waveNum, saveErr)
+		}
+
+		// Extract code context for next wave (graceful degradation).
+		codeContext, _ = ccFn(cfg, codeContextBudget)
+
+		// Update knowledge summary for next wave.
+		if cfg.PlanKnowledgeBridgeEnabled {
+			knowledgeSummary = buildKnowledgeSummary(cfg)
+		}
+
+		// MaxWaves limit: stop after N waves per run, preserve state for next run.
+		wavesExecuted++
+		if opts.MaxWaves > 0 && wavesExecuted >= opts.MaxWaves {
+			fmt.Fprintf(pw, "\n[interleaved] Лимит волн достигнут (%d/%d). Запустите снова для следующих волн.\n",
+				wavesExecuted, len(waves))
+			return nil // state file preserved (not deleted) — next run resumes
+		}
+	}
+
+	// Clean exit: delete state file (AC-6.6.4).
+	os.Remove(statePath)
+
+	if skippedWaves > 0 {
+		// Partial success: some waves skipped (AC-6.6.2).
+		fmt.Fprintf(pw, "\n[interleaved] %d/%d волн завершены, %d пропущены\n",
+			len(waves)-skippedWaves, len(waves), skippedWaves)
+		return &config.ExitCodeError{
+			Code:    exitPartial,
+			Message: fmt.Sprintf("%d waves skipped", skippedWaves),
+		}
+	}
+
+	fmt.Fprintf(pw, "\n[interleaved] Все %d волн завершены\n", len(waves))
+	return nil
+}
+
+// waveFullyDone reports whether all epics in a wave completed successfully ("done").
+// Returns false if any epic has a "skipped" result, an unexpected result, or is missing.
+// Used by resume logic to distinguish crash-recovery (wave fully done → skip)
+// from max-waves pause with skipped epics (wave not done → retry).
+func waveFullyDone(epicIDs []string, results map[string]string) bool {
+	for _, id := range epicIDs {
+		if results[id] != "done" {
+			return false
+		}
+	}
+	return true
+}
+
+// keysFromMap returns sorted keys from a string-keyed map.
+func keysFromMap(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// copyMap returns a shallow copy of a string-string map.
+func copyMap(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	c := make(map[string]string, len(m))
+	for k, v := range m {
+		c[k] = v
+	}
+	return c
+}
+
+// mergeWaveContent merges per-epic task content into a single string,
+// sorted by epic ID for deterministic output.
+func mergeWaveContent(results map[string]string) string {
+	ids := make([]string, 0, len(results))
+	for id := range results {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	var parts []string
+	for _, id := range ids {
+		parts = append(parts, results[id])
+	}
+	return strings.Join(parts, "\n\n---\n\n")
+}
+
+// buildKnowledgeSummary reads knowledge files and returns a summary string
+// for injection into GenerateEpicTasksPrompt via KnowledgeSummary.
+func buildKnowledgeSummary(cfg *config.Config) string {
+	replacements, _, err := knowledge.BuildKnowledgeReplacements(cfg.ProjectRoot)
+	if err != nil {
+		return ""
+	}
+
+	var parts []string
+	if v := replacements["__LEARNINGS_CONTENT__"]; v != "" {
+		parts = append(parts, v)
+	}
+	if v := replacements["__RALPH_KNOWLEDGE__"]; v != "" {
+		parts = append(parts, v)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// extractExportedSymbols reads a Go file and returns exported symbol names.
+func extractExportedSymbols(path string) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+
+	var symbols []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(string(data), "\n") {
+		matches := exportedSymbolRe.FindStringSubmatch(line)
+		if len(matches) >= 2 {
+			name := matches[1]
+			if !seen[name] {
+				seen[name] = true
+				symbols = append(symbols, name)
+			}
+		}
+	}
+	return symbols
 }

@@ -769,24 +769,20 @@ func TestValidateDistillation_BudgetExceeded(t *testing.T) {
 	}
 }
 
-func TestValidateDistillation_CitationLoss(t *testing.T) {
-	// Old content with 10 citations, new output preserves only 5 (50% < 80%)
+func TestValidateDistillation_ZeroEntries(t *testing.T) {
+	// Old content with 10 entries, new output has zero entries.
 	var oldLines []string
 	for i := 0; i < 10; i++ {
 		oldLines = append(oldLines, fmt.Sprintf("## cat: topic%d [review, file%d.go:%d]", i, i, i))
 	}
 	oldContent := strings.Join(oldLines, "\n")
 
-	// New output preserves only citations 0-4
-	var newLines []string
-	for i := 0; i < 5; i++ {
-		newLines = append(newLines, fmt.Sprintf("## cat: topic%d [review, file%d.go:%d]", i, i, i))
-	}
-	output := &DistillOutput{CompressedLearnings: strings.Join(newLines, "\n")}
+	// Empty output — no ## headers
+	output := &DistillOutput{CompressedLearnings: "no entries here"}
 
 	err := ValidateDistillation(output, oldContent, 200)
 	if err == nil {
-		t.Fatal("ValidateDistillation: want error for citation loss, got nil")
+		t.Fatal("ValidateDistillation: want error for zero entries, got nil")
 	}
 	if !errors.Is(err, ErrValidationFailed) {
 		t.Errorf("error should wrap ErrValidationFailed, got: %v", err)
@@ -794,19 +790,19 @@ func TestValidateDistillation_CitationLoss(t *testing.T) {
 	if !strings.Contains(err.Error(), "criterion 2") {
 		t.Errorf("error should mention criterion 2, got: %q", err.Error())
 	}
-	if !strings.Contains(err.Error(), "citation preservation") {
-		t.Errorf("error should mention citation preservation, got: %q", err.Error())
+	if !strings.Contains(err.Error(), "zero entries") {
+		t.Errorf("error should mention zero entries, got: %q", err.Error())
 	}
 }
 
-func TestValidateDistillation_NeedsFormattingDropped(t *testing.T) {
+func TestValidateDistillation_NeedsFormattingIncreased(t *testing.T) {
+	// Old has 1 [needs-formatting], new has 2 — count increased = failure.
 	oldContent := "## testing: bad-format [review, f:1] [needs-formatting]\nBroken entry\n"
-	// New output preserves citation but drops the NF topic "bad-format" entirely
-	output := &DistillOutput{CompressedLearnings: "## testing: good [review, f:1]\nGood entry\n"}
+	output := &DistillOutput{CompressedLearnings: "## testing: a [review, f:1] [needs-formatting]\n## testing: b [review, f:2] [needs-formatting]\n"}
 
 	err := ValidateDistillation(output, oldContent, 200)
 	if err == nil {
-		t.Fatal("ValidateDistillation: want error for dropped needs-formatting, got nil")
+		t.Fatal("ValidateDistillation: want error for increased needs-formatting count, got nil")
 	}
 	if !errors.Is(err, ErrValidationFailed) {
 		t.Errorf("error should wrap ErrValidationFailed, got: %v", err)
@@ -814,8 +810,8 @@ func TestValidateDistillation_NeedsFormattingDropped(t *testing.T) {
 	if !strings.Contains(err.Error(), "criterion 3") {
 		t.Errorf("error should mention criterion 3, got: %q", err.Error())
 	}
-	if !strings.Contains(err.Error(), "silently dropped") {
-		t.Errorf("error should mention silently dropped, got: %q", err.Error())
+	if !strings.Contains(err.Error(), "increased") {
+		t.Errorf("error should mention increased, got: %q", err.Error())
 	}
 }
 

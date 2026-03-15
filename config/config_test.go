@@ -67,6 +67,13 @@ plan_output_path: "output/tasks.md"
 plan_max_retries: 3
 plan_merge: true
 plan_mode: "bmad"
+plan_validation_enabled: false
+plan_reasoning_generate: "high"
+plan_reasoning_review: "high"
+plan_interleaved: true
+plan_context_budget: 3000
+plan_metrics_output: "custom-metrics.jsonl"
+plan_no_interactive: true
 `
 	writeConfigYAML(t, dir, yaml)
 	t.Chdir(dir)
@@ -178,6 +185,27 @@ plan_mode: "bmad"
 	}
 	if cfg.PlanMode != "bmad" {
 		t.Errorf("PlanMode = %q, want %q", cfg.PlanMode, "bmad")
+	}
+	if cfg.PlanValidationEnabled {
+		t.Error("PlanValidationEnabled = true, want false")
+	}
+	if cfg.PlanReasoningGenerate != "high" {
+		t.Errorf("PlanReasoningGenerate = %q, want %q", cfg.PlanReasoningGenerate, "high")
+	}
+	if cfg.PlanReasoningReview != "high" {
+		t.Errorf("PlanReasoningReview = %q, want %q", cfg.PlanReasoningReview, "high")
+	}
+	if !cfg.PlanInterleaved {
+		t.Error("PlanInterleaved = false, want true")
+	}
+	if cfg.PlanContextBudget != 3000 {
+		t.Errorf("PlanContextBudget = %d, want 3000", cfg.PlanContextBudget)
+	}
+	if cfg.PlanMetricsOutput != "custom-metrics.jsonl" {
+		t.Errorf("PlanMetricsOutput = %q, want %q", cfg.PlanMetricsOutput, "custom-metrics.jsonl")
+	}
+	if !cfg.PlanNoInteractive {
+		t.Error("PlanNoInteractive = false, want true")
 	}
 	if cfg.ProjectRoot != dir {
 		t.Errorf("ProjectRoot = %q, want %q", cfg.ProjectRoot, dir)
@@ -426,8 +454,8 @@ func TestConfig_Load_DefaultsComplete(t *testing.T) {
 	if cfg.DistillCooldown != 5 {
 		t.Errorf("DistillCooldown = %d, want 5", cfg.DistillCooldown)
 	}
-	if cfg.DistillTimeout != 120 {
-		t.Errorf("DistillTimeout = %d, want 120", cfg.DistillTimeout)
+	if cfg.DistillTimeout != 600 {
+		t.Errorf("DistillTimeout = %d, want 600", cfg.DistillTimeout)
 	}
 	if cfg.StuckThreshold != 2 {
 		t.Errorf("StuckThreshold = %d, want 2", cfg.StuckThreshold)
@@ -1133,16 +1161,21 @@ func TestConfig_ResolvePath(t *testing.T) {
 
 func TestConfig_Validate_HappyPath(t *testing.T) {
 	cfg := Config{
-		MaxTurns:            50,
-		MaxIterations:       3,
-		MaxReviewIterations: 3,
-		ReviewMinSeverity:   "LOW",
-		GatesCheckpoint:     0,
-		DistillCooldown:     5,
-		DistillTimeout:      120,
-		LearningsBudget:     200,
-		ContextWarnPct:      55,
-		ContextCriticalPct:  65,
+		ClaudeCommand:        "claude",
+		ModelExecute:         "claude-opus-4-6",
+		ModelReview:          "claude-sonnet-4-6",
+		MaxTurns:             50,
+		MaxIterations:        3,
+		MaxReviewIterations:  3,
+		ReviewMinSeverity:    "LOW",
+		GatesCheckpoint:      0,
+		DistillCooldown:      5,
+		DistillTimeout:       600,
+		LearningsBudget:      200,
+		ContextWarnPct:       55,
+		ContextCriticalPct:   65,
+		ReviewLightMaxFiles:  5,
+		ReviewLightMaxLines:  50,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: unexpected error: %v", err)
@@ -1151,16 +1184,21 @@ func TestConfig_Validate_HappyPath(t *testing.T) {
 
 func TestConfig_Validate_Errors(t *testing.T) {
 	valid := Config{
-		MaxTurns:            50,
-		MaxIterations:       3,
-		MaxReviewIterations: 3,
-		ReviewMinSeverity:   "",
-		GatesCheckpoint:     0,
-		DistillCooldown:     5,
-		DistillTimeout:      120,
-		LearningsBudget:     200,
-		ContextWarnPct:      55,
-		ContextCriticalPct:  65,
+		ClaudeCommand:        "claude",
+		ModelExecute:         "claude-opus-4-6",
+		ModelReview:          "claude-sonnet-4-6",
+		MaxTurns:             50,
+		MaxIterations:        3,
+		MaxReviewIterations:  3,
+		ReviewMinSeverity:    "",
+		GatesCheckpoint:      0,
+		DistillCooldown:      5,
+		DistillTimeout:       600,
+		LearningsBudget:      200,
+		ContextWarnPct:       55,
+		ContextCriticalPct:   65,
+		ReviewLightMaxFiles:  5,
+		ReviewLightMaxLines:  50,
 	}
 
 	tests := []struct {
@@ -1339,6 +1377,41 @@ func TestConfig_Validate_Errors(t *testing.T) {
 			mutate:      func(c *Config) { c.SerenaSyncTrigger = "invalid" },
 			errContains: `invalid serena_sync_trigger "invalid"`,
 		},
+		{
+			name:        "ClaudeCommand empty",
+			mutate:      func(c *Config) { c.ClaudeCommand = "" },
+			errContains: "claude_command must not be empty",
+		},
+		{
+			name:        "ModelExecute empty",
+			mutate:      func(c *Config) { c.ModelExecute = "" },
+			errContains: "model_execute must not be empty",
+		},
+		{
+			name:        "ModelReview empty",
+			mutate:      func(c *Config) { c.ModelReview = "" },
+			errContains: "model_review must not be empty",
+		},
+		{
+			name:        "ReviewLightMaxFiles zero",
+			mutate:      func(c *Config) { c.ReviewLightMaxFiles = 0 },
+			errContains: "review_light_max_files must be > 0",
+		},
+		{
+			name:        "ReviewLightMaxFiles negative",
+			mutate:      func(c *Config) { c.ReviewLightMaxFiles = -1 },
+			errContains: "review_light_max_files must be > 0",
+		},
+		{
+			name:        "ReviewLightMaxLines zero",
+			mutate:      func(c *Config) { c.ReviewLightMaxLines = 0 },
+			errContains: "review_light_max_lines must be > 0",
+		},
+		{
+			name:        "ReviewLightMaxLines negative",
+			mutate:      func(c *Config) { c.ReviewLightMaxLines = -1 },
+			errContains: "review_light_max_lines must be > 0",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1361,6 +1434,9 @@ func TestConfig_Validate_Errors(t *testing.T) {
 
 func TestConfig_Validate_SimilarityDisabledSkipsThresholdValidation(t *testing.T) {
 	cfg := Config{
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
 		MaxTurns:            1,
 		MaxIterations:       1,
 		MaxReviewIterations: 1,
@@ -1371,6 +1447,8 @@ func TestConfig_Validate_SimilarityDisabledSkipsThresholdValidation(t *testing.T
 		SimilarityHard:      -1.0, // would be invalid if enabled
 		ContextWarnPct:      55,
 		ContextCriticalPct:  65,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: similarity disabled should skip threshold validation, got: %v", err)
@@ -1379,6 +1457,9 @@ func TestConfig_Validate_SimilarityDisabledSkipsThresholdValidation(t *testing.T
 
 func TestConfig_Validate_SimilarityEnabledValid(t *testing.T) {
 	cfg := Config{
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
 		MaxTurns:            1,
 		MaxIterations:       1,
 		MaxReviewIterations: 1,
@@ -1389,6 +1470,8 @@ func TestConfig_Validate_SimilarityEnabledValid(t *testing.T) {
 		SimilarityHard:      0.95,
 		ContextWarnPct:      55,
 		ContextCriticalPct:  65,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: valid similarity config should pass, got: %v", err)
@@ -1397,6 +1480,9 @@ func TestConfig_Validate_SimilarityEnabledValid(t *testing.T) {
 
 func TestConfig_Validate_EmptySeverity(t *testing.T) {
 	cfg := Config{
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
 		MaxTurns:            1,
 		MaxIterations:       1,
 		MaxReviewIterations: 1,
@@ -1407,6 +1493,8 @@ func TestConfig_Validate_EmptySeverity(t *testing.T) {
 		LearningsBudget:     100,
 		ContextWarnPct:      55,
 		ContextCriticalPct:  65,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: empty severity should be valid, got: %v", err)
@@ -1416,15 +1504,20 @@ func TestConfig_Validate_EmptySeverity(t *testing.T) {
 // TestConfig_Validate_SerenaSyncTrigger covers AC#3: valid/invalid trigger values.
 func TestConfig_Validate_SerenaSyncTrigger(t *testing.T) {
 	base := Config{
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
 		MaxTurns:            50,
 		MaxIterations:       3,
 		MaxReviewIterations: 3,
 		DistillCooldown:     5,
-		DistillTimeout:      120,
+		DistillTimeout:      600,
 		LearningsBudget:     200,
 		ContextWarnPct:      55,
 		ContextCriticalPct:  65,
 		SerenaSyncMaxTurns:  5,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
 	}
 
 	tests := []struct {
@@ -1464,15 +1557,20 @@ func TestConfig_Validate_SerenaSyncTrigger(t *testing.T) {
 // TestConfig_Validate_SerenaSyncMaxTurns covers AC#4: max turns correction behavior.
 func TestConfig_Validate_SerenaSyncMaxTurns(t *testing.T) {
 	base := Config{
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
 		MaxTurns:            50,
 		MaxIterations:       3,
 		MaxReviewIterations: 3,
 		DistillCooldown:     5,
-		DistillTimeout:      120,
+		DistillTimeout:      600,
 		LearningsBudget:     200,
 		ContextWarnPct:      55,
 		ContextCriticalPct:  65,
 		SerenaSyncTrigger:   "task",
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
 	}
 
 	tests := []struct {
@@ -1606,6 +1704,30 @@ func TestConfig_Load_PlanFieldsDefaults(t *testing.T) {
 	if cfg.PlanInputs != nil {
 		t.Errorf("PlanInputs = %v, want nil", cfg.PlanInputs)
 	}
+	if !cfg.PlanValidationEnabled {
+		t.Error("PlanValidationEnabled = false, want true (default)")
+	}
+	if cfg.PlanReasoningGenerate != DefaultPlanReasoningGenerate {
+		t.Errorf("PlanReasoningGenerate = %q, want %q", cfg.PlanReasoningGenerate, DefaultPlanReasoningGenerate)
+	}
+	if cfg.PlanReasoningReview != DefaultPlanReasoningReview {
+		t.Errorf("PlanReasoningReview = %q, want %q", cfg.PlanReasoningReview, DefaultPlanReasoningReview)
+	}
+	if cfg.PlanContextBudget != DefaultPlanContextBudget {
+		t.Errorf("PlanContextBudget = %d, want %d", cfg.PlanContextBudget, DefaultPlanContextBudget)
+	}
+	if cfg.PlanMetricsOutput != DefaultPlanMetricsOutput {
+		t.Errorf("PlanMetricsOutput = %q, want %q", cfg.PlanMetricsOutput, DefaultPlanMetricsOutput)
+	}
+	if !cfg.PlanInterleaved {
+		t.Error("PlanInterleaved = false, want true (default from defaults.yaml)")
+	}
+	if cfg.PlanNoInteractive {
+		t.Error("PlanNoInteractive = true, want false (zero-value default)")
+	}
+	if !cfg.PlanKnowledgeBridgeEnabled {
+		t.Error("PlanKnowledgeBridgeEnabled = false, want true (default from defaults.yaml)")
+	}
 }
 
 func TestConfig_Load_PlanFieldsFromYAML(t *testing.T) {
@@ -1618,6 +1740,13 @@ plan_output_path: "custom/tasks.md"
 plan_max_retries: 2
 plan_merge: true
 plan_mode: "single"
+plan_validation_enabled: false
+plan_reasoning_generate: "high"
+plan_reasoning_review: "high"
+plan_interleaved: true
+plan_context_budget: 5000
+plan_metrics_output: "my-metrics.jsonl"
+plan_no_interactive: true
 `)
 	t.Chdir(dir)
 
@@ -1646,5 +1775,207 @@ plan_mode: "single"
 	}
 	if cfg.PlanMode != "single" {
 		t.Errorf("PlanMode = %q, want %q", cfg.PlanMode, "single")
+	}
+	if cfg.PlanValidationEnabled {
+		t.Error("PlanValidationEnabled = true, want false (explicitly set)")
+	}
+	if cfg.PlanReasoningGenerate != "high" {
+		t.Errorf("PlanReasoningGenerate = %q, want %q", cfg.PlanReasoningGenerate, "high")
+	}
+	if cfg.PlanReasoningReview != "high" {
+		t.Errorf("PlanReasoningReview = %q, want %q", cfg.PlanReasoningReview, "high")
+	}
+	if !cfg.PlanInterleaved {
+		t.Error("PlanInterleaved = false, want true")
+	}
+	if cfg.PlanContextBudget != 5000 {
+		t.Errorf("PlanContextBudget = %d, want 5000", cfg.PlanContextBudget)
+	}
+	if cfg.PlanMetricsOutput != "my-metrics.jsonl" {
+		t.Errorf("PlanMetricsOutput = %q, want %q", cfg.PlanMetricsOutput, "my-metrics.jsonl")
+	}
+	if !cfg.PlanNoInteractive {
+		t.Error("PlanNoInteractive = false, want true")
+	}
+}
+
+// --- v3-1-4: Exported constant value tests ---
+
+func TestDefaultPlanValidationEnabled_Value(t *testing.T) {
+	if DefaultPlanValidationEnabled != true {
+		t.Errorf("DefaultPlanValidationEnabled = %v, want true", DefaultPlanValidationEnabled)
+	}
+}
+
+func TestDefaultPlanReasoningGenerate_Value(t *testing.T) {
+	if DefaultPlanReasoningGenerate != "xhigh" {
+		t.Errorf("DefaultPlanReasoningGenerate = %q, want %q", DefaultPlanReasoningGenerate, "xhigh")
+	}
+}
+
+func TestDefaultPlanReasoningReview_Value(t *testing.T) {
+	if DefaultPlanReasoningReview != "xhigh" {
+		t.Errorf("DefaultPlanReasoningReview = %q, want %q", DefaultPlanReasoningReview, "xhigh")
+	}
+}
+
+func TestDefaultPlanContextBudget_Value(t *testing.T) {
+	if DefaultPlanContextBudget != 2000 {
+		t.Errorf("DefaultPlanContextBudget = %d, want 2000", DefaultPlanContextBudget)
+	}
+}
+
+func TestDefaultPlanMetricsOutput_Value(t *testing.T) {
+	if DefaultPlanMetricsOutput != "plan-metrics.jsonl" {
+		t.Errorf("DefaultPlanMetricsOutput = %q, want %q", DefaultPlanMetricsOutput, "plan-metrics.jsonl")
+	}
+}
+
+func TestDefaultPlanMaxRetries_Value(t *testing.T) {
+	if DefaultPlanMaxRetries != 1 {
+		t.Errorf("DefaultPlanMaxRetries = %d, want 1", DefaultPlanMaxRetries)
+	}
+}
+
+// --- v3-1-4: Validation tests ---
+
+func TestConfig_Validate_PlanReasoningInvalid(t *testing.T) {
+	tests := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{"generate invalid", "plan_reasoning_generate", "invalid"},
+		{"generate low", "plan_reasoning_generate", "low"},
+		{"generate medium", "plan_reasoning_generate", "medium"},
+		{"review invalid", "plan_reasoning_review", "invalid"},
+		{"review low", "plan_reasoning_review", "low"},
+		{"review medium", "plan_reasoning_review", "medium"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeConfigYAML(t, dir, tt.field+": "+tt.value+"\n")
+			t.Chdir(dir)
+
+			_, err := Load(CLIFlags{})
+			if err == nil {
+				t.Fatalf("expected validation error for %s=%q, got nil", tt.field, tt.value)
+			}
+			wantMsg := "config: validate: " + tt.field + " must be"
+			if !strings.Contains(err.Error(), wantMsg) {
+				t.Errorf("error = %q, want containing %q", err.Error(), wantMsg)
+			}
+		})
+	}
+}
+
+func TestConfig_Validate_PlanReasoningValid(t *testing.T) {
+	tests := []struct {
+		name     string
+		generate string
+		review   string
+	}{
+		{"both xhigh", "xhigh", "xhigh"},
+		{"both high", "high", "high"},
+		{"generate high review xhigh", "high", "xhigh"},
+		{"both empty uses defaults", "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			yaml := ""
+			if tt.generate != "" {
+				yaml += "plan_reasoning_generate: " + tt.generate + "\n"
+			}
+			if tt.review != "" {
+				yaml += "plan_reasoning_review: " + tt.review + "\n"
+			}
+			writeConfigYAML(t, dir, yaml)
+			t.Chdir(dir)
+
+			_, err := Load(CLIFlags{})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestConfig_Validate_PlanContextBudgetInterleaved(t *testing.T) {
+	// Test Validate() directly: PlanInterleaved=true with PlanContextBudget=0
+	// (bypassing Load/applyPlanDefaults which would set default budget).
+	cfg := defaultConfig()
+	cfg.PlanInterleaved = true
+	cfg.PlanContextBudget = 0
+	cfg.PlanReasoningGenerate = "xhigh"
+	cfg.PlanReasoningReview = "xhigh"
+
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected validation error for plan_context_budget=0 with plan_interleaved=true, got nil")
+	}
+	wantMsg := "config: validate: plan_context_budget must be > 0 when plan_interleaved is true"
+	if !strings.Contains(err.Error(), wantMsg) {
+		t.Errorf("error = %q, want containing %q", err.Error(), wantMsg)
+	}
+}
+
+func TestConfig_Validate_PlanContextBudgetNonInterleaved(t *testing.T) {
+	// Test Validate() directly: PlanInterleaved=false with PlanContextBudget=0 → OK.
+	cfg := defaultConfig()
+	cfg.PlanInterleaved = false
+	cfg.PlanContextBudget = 0
+	cfg.PlanReasoningGenerate = "xhigh"
+	cfg.PlanReasoningReview = "xhigh"
+
+	err := cfg.Validate()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// TestLoad_V1YamlBackwardCompat verifies a v1 yaml (no plan_ fields) loads with defaults (AC-7.1.3).
+func TestLoad_V1YamlBackwardCompat(t *testing.T) {
+	dir := t.TempDir()
+	// Minimal v1 .ralph.yaml: only claude_command, no plan_ fields.
+	yamlContent := "claude_command: claude\nproject_root: " + dir + "\n"
+	yamlPath := filepath.Join(dir, ".ralph.yaml")
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0644); err != nil {
+		t.Fatalf("write .ralph.yaml: %v", err)
+	}
+
+	// Override HOME/USERPROFILE to prevent loading user config.
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+
+	origDir, _ := os.Getwd()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { os.Chdir(origDir) }) //nolint:errcheck
+
+	cfg, err := Load(CLIFlags{})
+	if err != nil {
+		t.Fatalf("Load error: %v", err)
+	}
+
+	// Verify all v3 plan defaults are applied (AC-7.1.3).
+	if cfg.PlanMaxRetries != DefaultPlanMaxRetries {
+		t.Errorf("PlanMaxRetries = %d, want %d", cfg.PlanMaxRetries, DefaultPlanMaxRetries)
+	}
+	if cfg.PlanReasoningGenerate != DefaultPlanReasoningGenerate {
+		t.Errorf("PlanReasoningGenerate = %q, want %q", cfg.PlanReasoningGenerate, DefaultPlanReasoningGenerate)
+	}
+	if cfg.PlanReasoningReview != DefaultPlanReasoningReview {
+		t.Errorf("PlanReasoningReview = %q, want %q", cfg.PlanReasoningReview, DefaultPlanReasoningReview)
+	}
+	if cfg.PlanContextBudget != DefaultPlanContextBudget {
+		t.Errorf("PlanContextBudget = %d, want %d", cfg.PlanContextBudget, DefaultPlanContextBudget)
+	}
+	if cfg.PlanMode != "auto" {
+		t.Errorf("PlanMode = %q, want %q", cfg.PlanMode, "auto")
 	}
 }
