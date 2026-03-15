@@ -372,6 +372,8 @@ func (g *syncTestGitClient) DiffStats(_ context.Context, _, _ string) (*DiffStat
 func (g *syncTestGitClient) LogOneline(_ context.Context, _ int) ([]string, error) {
 	return nil, nil
 }
+func (g *syncTestGitClient) DirtyFiles(_ context.Context) ([]string, error) { return nil, nil }
+func (g *syncTestGitClient) AutoCommit(_ context.Context, _ string) error   { return nil }
 
 // mockCodeIndexerSync is a test mock for CodeIndexerDetector (internal package).
 type mockCodeIndexerSync struct {

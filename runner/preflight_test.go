@@ -72,8 +72,11 @@ func TestTaskHash_Determinism(t *testing.T) {
 
 // mockLogOnelineGit implements GitClient for PreFlightCheck tests.
 type mockLogOnelineGit struct {
-	lines []string
-	err   error
+	lines        []string
+	err          error
+	dirtyFiles   []string
+	dirtyErr     error
+	autoCommitErr error
 }
 
 func (m *mockLogOnelineGit) HealthCheck(_ context.Context) error                        { return nil }
@@ -82,6 +85,12 @@ func (m *mockLogOnelineGit) RestoreClean(_ context.Context) error               
 func (m *mockLogOnelineGit) DiffStats(_ context.Context, _, _ string) (*DiffStats, error) { return nil, nil }
 func (m *mockLogOnelineGit) LogOneline(_ context.Context, _ int) ([]string, error) {
 	return m.lines, m.err
+}
+func (m *mockLogOnelineGit) DirtyFiles(_ context.Context) ([]string, error) {
+	return m.dirtyFiles, m.dirtyErr
+}
+func (m *mockLogOnelineGit) AutoCommit(_ context.Context, _ string) error {
+	return m.autoCommitErr
 }
 
 // TestPreFlightCheck_Skip verifies skip when commit found and no findings (AC#4).
@@ -154,6 +163,75 @@ func TestPreFlightCheck_ProceedNoCommit(t *testing.T) {
 	}
 }
 
+// TestPreFlightCheck_CommitFound_DirtyTracked verifies proceed when commit found but tracked files are dirty.
+func TestPreFlightCheck_CommitFound_DirtyTracked(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	taskText := "- [ ] Add validation"
+	hash := TaskHash(taskText)
+	marker := "[task:" + hash + "]"
+
+	mock := &mockLogOnelineGit{
+		lines:      []string{"abc1234 feat: add validation " + marker},
+		dirtyFiles: []string{"file.go"},
+	}
+
+	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
+	if skip {
+		t.Errorf("expected skip=false when dirty tracked files, got true")
+	}
+	if !strings.Contains(reason, "dirty") {
+		t.Errorf("reason should contain 'dirty', got %q", reason)
+	}
+	if !strings.Contains(reason, "1 files") {
+		t.Errorf("reason should contain file count, got %q", reason)
+	}
+}
+
+// TestPreFlightCheck_CommitFound_UntrackedOnly verifies skip when commit found and only untracked files exist.
+func TestPreFlightCheck_CommitFound_UntrackedOnly(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	taskText := "- [ ] Add validation"
+	hash := TaskHash(taskText)
+	marker := "[task:" + hash + "]"
+
+	mock := &mockLogOnelineGit{
+		lines:      []string{"abc1234 feat: add validation " + marker},
+		dirtyFiles: nil, // DirtyFiles filters out untracked, so returns nil
+	}
+
+	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
+	if !skip {
+		t.Errorf("expected skip=true when only untracked files, got false; reason=%q", reason)
+	}
+	if !strings.Contains(reason, "commit found, no findings") {
+		t.Errorf("reason should contain 'commit found, no findings', got %q", reason)
+	}
+}
+
+// TestPreFlightCheck_CommitFound_DirtyFilesError verifies fail-safe proceed on DirtyFiles error.
+func TestPreFlightCheck_CommitFound_DirtyFilesError(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	taskText := "- [ ] Add validation"
+	hash := TaskHash(taskText)
+	marker := "[task:" + hash + "]"
+
+	mock := &mockLogOnelineGit{
+		lines:    []string{"abc1234 feat: add validation " + marker},
+		dirtyErr: errors.New("git status failed"),
+	}
+
+	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
+	if skip {
+		t.Errorf("expected skip=false on DirtyFiles error (fail-safe), got true")
+	}
+	if !strings.Contains(reason, "dirty check failed") {
+		t.Errorf("reason should contain 'dirty check failed', got %q", reason)
+	}
+}
+
 // TestPreFlightCheck_GitError verifies graceful proceed on git error (AC#7).
 func TestPreFlightCheck_GitError(t *testing.T) {
 	t.Parallel()
@@ -171,6 +249,70 @@ func TestPreFlightCheck_GitError(t *testing.T) {
 	if !strings.Contains(reason, "git log error") {
 		t.Errorf("reason should contain 'git log error', got %q", reason)
 	}
+}
+
+// --- commitOrphanedFixes tests ---
+
+// TestCommitOrphanedFixes_DirtyFiles verifies AutoCommit is called when dirty files exist.
+func TestCommitOrphanedFixes_DirtyFiles(t *testing.T) {
+	mock := &mockLogOnelineGit{
+		dirtyFiles: []string{"file.go"},
+	}
+
+	// Use a wrapper mock that tracks AutoCommit calls.
+	tracker := &commitTrackingGit{
+		mockLogOnelineGit: mock,
+	}
+	log := NopLogger()
+
+	commitOrphanedFixes(context.Background(), tracker, "abc123", log)
+
+	if tracker.autoCommitCount != 1 {
+		t.Errorf("AutoCommit call count = %d, want 1", tracker.autoCommitCount)
+	}
+}
+
+// TestCommitOrphanedFixes_Clean verifies AutoCommit is NOT called when clean.
+func TestCommitOrphanedFixes_Clean(t *testing.T) {
+	tracker := &commitTrackingGit{
+		mockLogOnelineGit: &mockLogOnelineGit{
+			dirtyFiles: nil,
+		},
+	}
+	log := NopLogger()
+
+	commitOrphanedFixes(context.Background(), tracker, "abc123", log)
+
+	if tracker.autoCommitCount != 0 {
+		t.Errorf("AutoCommit call count = %d, want 0 (clean)", tracker.autoCommitCount)
+	}
+}
+
+// TestCommitOrphanedFixes_DirtyFilesError verifies AutoCommit is NOT called on DirtyFiles error.
+func TestCommitOrphanedFixes_DirtyFilesError(t *testing.T) {
+	tracker := &commitTrackingGit{
+		mockLogOnelineGit: &mockLogOnelineGit{
+			dirtyErr: errors.New("git status failed"),
+		},
+	}
+	log := NopLogger()
+
+	commitOrphanedFixes(context.Background(), tracker, "abc123", log)
+
+	if tracker.autoCommitCount != 0 {
+		t.Errorf("AutoCommit call count = %d, want 0 (DirtyFiles error)", tracker.autoCommitCount)
+	}
+}
+
+// commitTrackingGit wraps mockLogOnelineGit and tracks AutoCommit calls.
+type commitTrackingGit struct {
+	*mockLogOnelineGit
+	autoCommitCount int
+}
+
+func (c *commitTrackingGit) AutoCommit(ctx context.Context, taskHash string) error {
+	c.autoCommitCount++
+	return c.mockLogOnelineGit.AutoCommit(ctx, taskHash)
 }
 
 // TestSmartMergeStatus_Scenarios verifies [x] preservation across merge scenarios (AC#1-#6).

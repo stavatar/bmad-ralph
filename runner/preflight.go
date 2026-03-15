@@ -57,7 +57,106 @@ func PreFlightCheck(ctx context.Context, git GitClient, taskText, projectRoot st
 		return false, fmt.Sprintf("commit found but findings exist (%s)", findingsPath)
 	}
 
+	// Check for dirty working tree — uncommitted changes would be lost on skip.
+	dirty, dirtyErr := git.DirtyFiles(ctx)
+	if dirtyErr != nil {
+		log.Printf("WARN: pre-flight dirty check failed: %v", dirtyErr)
+		return false, fmt.Sprintf("commit found, dirty check failed: %v", dirtyErr)
+	}
+	if len(dirty) > 0 {
+		return false, fmt.Sprintf("commit found but working tree dirty (%d files)", len(dirty))
+	}
+
 	return true, fmt.Sprintf("commit found, no findings (%s)", marker)
+}
+
+// StripTaskFeedback removes all "  > USER FEEDBACK:" lines belonging to the task
+// matching taskDesc in tasksFile. Lines are removed only within the task's
+// indented block — stops at the next non-indented line.
+// Best-effort: errors are returned but callers may ignore them.
+func StripTaskFeedback(tasksFile, taskDesc string) error {
+	content, err := os.ReadFile(tasksFile)
+	if err != nil {
+		return fmt.Errorf("runner: strip feedback: %w", err)
+	}
+
+	lines := strings.Split(string(content), "\n")
+	taskIdx := -1
+	for i, line := range lines {
+		if strings.Contains(line, taskDesc) {
+			taskIdx = i
+			break
+		}
+	}
+	if taskIdx < 0 {
+		return nil // task not found — nothing to strip
+	}
+
+	// Collect indices of feedback lines immediately following the task.
+	var toRemove []int
+	for i := taskIdx + 1; i < len(lines); i++ {
+		line := lines[i]
+		if len(line) == 0 {
+			break // blank line ends the task block
+		}
+		if line[0] != ' ' && line[0] != '\t' {
+			break // next task / section
+		}
+		if strings.Contains(line, config.FeedbackPrefix) {
+			toRemove = append(toRemove, i)
+		}
+	}
+	if len(toRemove) == 0 {
+		return nil
+	}
+
+	remove := make(map[int]bool, len(toRemove))
+	for _, idx := range toRemove {
+		remove[idx] = true
+	}
+	filtered := lines[:0:0]
+	for i, line := range lines {
+		if !remove[i] {
+			filtered = append(filtered, line)
+		}
+	}
+	return os.WriteFile(tasksFile, []byte(strings.Join(filtered, "\n")), 0644)
+}
+
+// ReconcileOnStartup scans all open tasks in tasksFile and auto-marks as done
+// any task that already has a matching commit in git history (via PreFlightCheck).
+// Accumulated USER FEEDBACK lines are stripped from reconciled tasks.
+// Called once at execute startup so ralph resumes correctly after an interrupted run.
+// Best-effort: individual task errors are logged but do not abort the run.
+func ReconcileOnStartup(ctx context.Context, git GitClient, tasksFile, projectRoot string) {
+	content, err := os.ReadFile(tasksFile)
+	if err != nil {
+		return
+	}
+	result, err := ScanTasks(string(content))
+	if err != nil {
+		return
+	}
+	for _, task := range result.OpenTasks {
+		skip, reason := PreFlightCheck(ctx, git, task.Text, projectRoot)
+		if !skip {
+			continue
+		}
+		desc := taskDescription(task.Text)
+		if markErr := SkipTask(tasksFile, desc); markErr != nil {
+			log.Printf("WARN: reconcile: mark done failed for %q: %v", desc, markErr)
+			continue
+		}
+		_ = StripTaskFeedback(tasksFile, desc)
+		log.Printf("INFO: reconcile: auto-marked done: %s (%s)", desc[:min(40, len(desc))], reason)
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // SmartMergeStatus preserves [x] status from oldContent when regenerating sprint-tasks.md.

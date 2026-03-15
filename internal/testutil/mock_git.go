@@ -20,12 +20,17 @@ type MockGitClient struct {
 	DiffStatsErrors      []error             // sequence of errors for DiffStats (indexed)
 	LogOnelineResponses  [][]string          // sequence of log line slices to return (indexed)
 	LogOnelineErrors     []error             // sequence of errors for LogOneline (indexed)
+	DirtyFilesResults    [][]string          // sequence of dirty file lists to return (indexed)
+	DirtyFilesErrors     []error             // sequence of errors for DirtyFiles (indexed)
+	AutoCommitErrors     []error             // sequence of errors for AutoCommit (indexed)
 
 	HealthCheckCount  int // tracks HealthCheck calls
 	HeadCommitCount   int // tracks HeadCommit calls
 	RestoreCleanCount int // tracks RestoreClean calls
 	DiffStatsCount    int // tracks DiffStats calls
 	LogOnelineCount   int // tracks LogOneline calls
+	DirtyFilesCount   int // tracks DirtyFiles calls
+	AutoCommitCount   int // tracks AutoCommit calls
 }
 
 // HealthCheck returns the next error from HealthCheckErrors sequence.
@@ -78,6 +83,34 @@ func (m *MockGitClient) LogOneline(_ context.Context, _ int) ([]string, error) {
 		return m.LogOnelineResponses[idx], nil
 	}
 	return m.LogOnelineResponses[len(m.LogOnelineResponses)-1], nil
+}
+
+// DirtyFiles returns the next result from DirtyFilesResults/DirtyFilesErrors sequence.
+// If index exceeds slice length, returns the last element (same pattern as HeadCommit).
+func (m *MockGitClient) DirtyFiles(_ context.Context) ([]string, error) {
+	idx := m.DirtyFilesCount
+	m.DirtyFilesCount++
+	if idx < len(m.DirtyFilesErrors) && m.DirtyFilesErrors[idx] != nil {
+		return nil, m.DirtyFilesErrors[idx]
+	}
+	if len(m.DirtyFilesResults) == 0 {
+		return nil, nil
+	}
+	if idx < len(m.DirtyFilesResults) {
+		return m.DirtyFilesResults[idx], nil
+	}
+	return m.DirtyFilesResults[len(m.DirtyFilesResults)-1], nil
+}
+
+// AutoCommit returns the next error from AutoCommitErrors sequence.
+// Returns nil if index exceeds slice length or slice is empty.
+func (m *MockGitClient) AutoCommit(_ context.Context, _ string) error {
+	idx := m.AutoCommitCount
+	m.AutoCommitCount++
+	if idx < len(m.AutoCommitErrors) {
+		return m.AutoCommitErrors[idx]
+	}
+	return nil
 }
 
 // DiffStats returns the next result from DiffStatsResults/DiffStatsErrors sequence.

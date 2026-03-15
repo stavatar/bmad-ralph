@@ -232,6 +232,111 @@ func TestMockGitClient_LogOneline_Error(t *testing.T) {
 	}
 }
 
+// TestMockGitClient_DirtyFiles_Sequence verifies indexed return and beyond-length behavior.
+func TestMockGitClient_DirtyFiles_Sequence(t *testing.T) {
+	files1 := []string{"a.go", "b.go"}
+	files2 := []string{"c.go"}
+	m := &MockGitClient{
+		DirtyFilesResults: [][]string{files1, files2},
+	}
+	ctx := context.Background()
+
+	// First call returns files1
+	got, err := m.DirtyFiles(ctx)
+	if err != nil {
+		t.Fatalf("call 1: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("call 1: len = %d, want 2", len(got))
+	}
+	if got[0] != "a.go" {
+		t.Errorf("call 1: got[0] = %q, want %q", got[0], "a.go")
+	}
+
+	// Second call returns files2
+	got, err = m.DirtyFiles(ctx)
+	if err != nil {
+		t.Fatalf("call 2: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("call 2: len = %d, want 1", len(got))
+	}
+
+	// Beyond-length: returns last element
+	got, err = m.DirtyFiles(ctx)
+	if err != nil {
+		t.Fatalf("call 3 (beyond): %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("call 3 (beyond): len = %d, want 1 (last element)", len(got))
+	}
+	if m.DirtyFilesCount != 3 {
+		t.Errorf("DirtyFilesCount = %d, want 3", m.DirtyFilesCount)
+	}
+}
+
+// TestMockGitClient_DirtyFiles_Error verifies error return from indexed errors.
+func TestMockGitClient_DirtyFiles_Error(t *testing.T) {
+	m := &MockGitClient{
+		DirtyFilesErrors:  []error{nil, fmt.Errorf("mock dirty error")},
+		DirtyFilesResults: [][]string{{"a.go"}},
+	}
+	ctx := context.Background()
+
+	// First call: no error
+	got, err := m.DirtyFiles(ctx)
+	if err != nil {
+		t.Fatalf("call 1: unexpected error: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("call 1: len = %d, want 1", len(got))
+	}
+
+	// Second call: error
+	_, err = m.DirtyFiles(ctx)
+	if err == nil {
+		t.Fatal("call 2: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "mock dirty error") {
+		t.Errorf("call 2: error = %q, want containing %q", err.Error(), "mock dirty error")
+	}
+}
+
+// TestMockGitClient_AutoCommit_Sequence verifies indexed error return and call tracking.
+func TestMockGitClient_AutoCommit_Sequence(t *testing.T) {
+	m := &MockGitClient{
+		AutoCommitErrors: []error{nil, fmt.Errorf("mock commit error")},
+	}
+	ctx := context.Background()
+
+	// First call: no error
+	err := m.AutoCommit(ctx, "abc123")
+	if err != nil {
+		t.Fatalf("call 1: unexpected error: %v", err)
+	}
+	if m.AutoCommitCount != 1 {
+		t.Errorf("AutoCommitCount = %d, want 1", m.AutoCommitCount)
+	}
+
+	// Second call: error
+	err = m.AutoCommit(ctx, "def456")
+	if err == nil {
+		t.Fatal("call 2: expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "mock commit error") {
+		t.Errorf("call 2: error = %q, want containing %q", err.Error(), "mock commit error")
+	}
+
+	// Beyond-length: returns nil
+	err = m.AutoCommit(ctx, "ghi789")
+	if err != nil {
+		t.Errorf("call 3 (beyond): want nil, got %v", err)
+	}
+	if m.AutoCommitCount != 3 {
+		t.Errorf("AutoCommitCount = %d, want 3", m.AutoCommitCount)
+	}
+}
+
 // TestMockGitClient_DiffStats_Sequence verifies indexed return and beyond-length behavior.
 func TestMockGitClient_DiffStats_Sequence(t *testing.T) {
 	stats1 := &runner.DiffStats{FilesChanged: 3, Insertions: 10, Deletions: 2}

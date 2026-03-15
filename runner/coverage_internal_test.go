@@ -1002,6 +1002,8 @@ func (nopGitClient) DiffStats(_ context.Context, _, _ string) (*DiffStats, error
 	return &DiffStats{}, nil
 }
 func (nopGitClient) LogOneline(_ context.Context, _ int) ([]string, error) { return nil, nil }
+func (nopGitClient) DirtyFiles(_ context.Context) ([]string, error)       { return nil, nil }
+func (nopGitClient) AutoCommit(_ context.Context, _ string) error         { return nil }
 
 // --- RunOnce ScanTasks error ---
 

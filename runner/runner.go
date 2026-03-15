@@ -439,6 +439,7 @@ func (r *Runner) checkBudget(ctx context.Context, taskText string, budgetWarned 
 			}
 			if decision.Action == config.ActionSkip {
 				taskDesc := taskDescription(taskText)
+				commitOrphanedFixes(ctx, r.Git, TaskHash(taskText), r.logger())
 				if err := SkipTask(r.TasksFile, taskDesc); err != nil {
 					return err
 				}
@@ -496,6 +497,7 @@ func (r *Runner) checkTaskBudget(ctx context.Context, taskText string) error {
 		}
 		if decision.Action == config.ActionSkip {
 			taskDesc := taskDescription(taskText)
+			commitOrphanedFixes(ctx, r.Git, TaskHash(taskText), r.logger())
 			if err := SkipTask(r.TasksFile, taskDesc); err != nil {
 				return err
 			}
@@ -506,6 +508,7 @@ func (r *Runner) checkTaskBudget(ctx context.Context, taskText string) error {
 	}
 	// No gates: auto-skip the task
 	taskDesc := taskDescription(taskText)
+	commitOrphanedFixes(ctx, r.Git, TaskHash(taskText), r.logger())
 	if err := SkipTask(r.TasksFile, taskDesc); err != nil {
 		return err
 	}
@@ -1379,6 +1382,7 @@ func (r *Runner) execute(ctx context.Context) error {
 							}
 							if decision.Action == config.ActionSkip {
 								taskDesc := taskDescription(result.OpenTasks[0].Text)
+								commitOrphanedFixes(ctx, r.Git, TaskHash(result.OpenTasks[0].Text), log)
 								if err := SkipTask(r.TasksFile, taskDesc); err != nil {
 									return err // SkipTask wraps with "runner: skip task:" prefix
 								}
@@ -1517,7 +1521,14 @@ func (r *Runner) execute(ctx context.Context) error {
 					"clean", "true",
 				)
 				_ = ClearFindingsFile(r.Cfg.ProjectRoot) // defensive: ensure file is gone even if review session didn't clear it
-				break                                    // AC4: clean review exits review cycle loop
+				// Best-effort: commit orphaned fixes left by executor that ran out of turns.
+				if dirty, dErr := r.Git.DirtyFiles(ctx); dErr == nil && len(dirty) > 0 {
+					log.Info("clean review with dirty files, auto-committing",
+						"files", fmt.Sprintf("%d", len(dirty)),
+					)
+					_ = r.Git.AutoCommit(ctx, TaskHash(taskText))
+				}
+				break // AC4: clean review exits review cycle loop
 			}
 
 			// Review session exited without writing either [x] or findings — session failed without output.
@@ -1607,6 +1618,7 @@ func (r *Runner) execute(ctx context.Context) error {
 						"task", taskText,
 					)
 					_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+					commitOrphanedFixes(ctx, r.Git, TaskHash(taskText), log)
 					taskDescFilter := taskDescription(taskText)
 					if skipErr := SkipTask(r.TasksFile, taskDescFilter); skipErr != nil {
 						// "task not found" means executor already marked it done — fine.
@@ -1711,6 +1723,7 @@ func (r *Runner) execute(ctx context.Context) error {
 					}
 					if decision.Action == config.ActionSkip {
 						taskDesc := taskDescription(result.OpenTasks[0].Text)
+						commitOrphanedFixes(ctx, r.Git, TaskHash(result.OpenTasks[0].Text), log)
 						if err := SkipTask(r.TasksFile, taskDesc); err != nil {
 							return err // SkipTask wraps with "runner: skip task:" prefix
 						}
@@ -2033,6 +2046,23 @@ func RunOnce(ctx context.Context, rc RunConfig) error {
 	}
 
 	return nil
+}
+
+// commitOrphanedFixes checks for dirty tracked files and auto-commits them
+// with a [task:hash] marker before the task is skipped. Best-effort: errors
+// are logged but do not prevent the skip.
+func commitOrphanedFixes(ctx context.Context, git GitClient, taskHash string, log *RunLogger) {
+	dirty, err := git.DirtyFiles(ctx)
+	if err != nil || len(dirty) == 0 {
+		return
+	}
+	log.Info("auto-committing orphaned fixes before skip",
+		"files", fmt.Sprintf("%d", len(dirty)),
+		"task_hash", taskHash,
+	)
+	if acErr := git.AutoCommit(ctx, taskHash); acErr != nil {
+		log.Warn("auto-commit orphaned fixes failed", "error", acErr.Error())
+	}
 }
 
 // RecoverDirtyState checks git health and attempts recovery if dirty tree detected.

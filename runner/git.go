@@ -20,6 +20,8 @@ type GitClient interface {
 	RestoreClean(ctx context.Context) error
 	DiffStats(ctx context.Context, before, after string) (*DiffStats, error)
 	LogOneline(ctx context.Context, n int) ([]string, error)
+	DirtyFiles(ctx context.Context) ([]string, error)
+	AutoCommit(ctx context.Context, taskHash string) error
 }
 
 // Sentinel errors for git health check failures.
@@ -162,18 +164,77 @@ func (c *ExecGitClient) DiffStats(ctx context.Context, before, after string) (*D
 	return &stats, nil
 }
 
-// LogOneline returns the last n commits as one-line strings via `git log --oneline -<n>`.
-// Each line is one commit (abbreviated hash + subject).
+// DirtyFiles returns a list of dirty tracked files in the working tree.
+// Untracked (??) and ignored (!!) files are excluded.
+// Returns nil, nil when the working tree is clean (no dirty tracked files).
+func (e *ExecGitClient) DirtyFiles(ctx context.Context) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
+	cmd.Dir = e.Dir
+	output, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("runner: git dirty files: %w", err)
+	}
+	var dirty []string
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// Skip untracked (??) and ignored (!!) entries.
+		if strings.HasPrefix(line, "??") || strings.HasPrefix(line, "!!") {
+			continue
+		}
+		// Extract filename: porcelain format is "XY filename" (2-char status + space + path).
+		if len(line) > 3 {
+			dirty = append(dirty, line[3:])
+		}
+	}
+	return dirty, nil
+}
+
+// AutoCommit stages all tracked file changes and commits with a [task:<hash>] marker.
+// Best-effort: returns error on failure but callers may log and continue.
+func (e *ExecGitClient) AutoCommit(ctx context.Context, taskHash string) error {
+	addCmd := exec.CommandContext(ctx, "git", "add", "-u")
+	addCmd.Dir = e.Dir
+	if _, err := addCmd.Output(); err != nil {
+		return fmt.Errorf("runner: git auto-commit: add: %w", err)
+	}
+	msg := fmt.Sprintf("[task:%s] orphaned review fixes", taskHash)
+	commitCmd := exec.CommandContext(ctx, "git", "commit", "-m", msg)
+	commitCmd.Dir = e.Dir
+	if _, err := commitCmd.Output(); err != nil {
+		return fmt.Errorf("runner: git auto-commit: commit: %w", err)
+	}
+	return nil
+}
+
+// LogOneline returns the last n commits as strings, one per commit.
+// Each element contains the abbreviated hash plus the full commit message body
+// (subject + body), separated by NUL byte across commits so multi-line bodies
+// are preserved within a single element. Callers use strings.Contains to search
+// for markers such as [task:<hash>] which appear in the commit body.
 func (e *ExecGitClient) LogOneline(ctx context.Context, n int) ([]string, error) {
-	cmd := exec.CommandContext(ctx, "git", "log", "--oneline", fmt.Sprintf("-%d", n))
+	// Use NUL as per-commit separator so multi-line bodies stay in one element.
+	cmd := exec.CommandContext(ctx, "git", "log", "--format=%h %B%x00", fmt.Sprintf("-%d", n))
 	cmd.Dir = e.Dir
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("runner: git log oneline: %w", err)
 	}
-	raw := strings.TrimSpace(string(out))
-	if raw == "" {
+	if len(out) == 0 {
 		return nil, nil
 	}
-	return strings.Split(raw, "\n"), nil
+	parts := strings.Split(string(out), "\x00")
+	var lines []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			lines = append(lines, p)
+		}
+	}
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	return lines, nil
 }
