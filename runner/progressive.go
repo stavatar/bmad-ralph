@@ -157,6 +157,21 @@ func TruncateFindings(findings []ReviewFinding, maxCount int) []ReviewFinding {
 // ChunkFindings splits findings into chunks of at most chunkSize.
 // Returns all findings in a single chunk when chunkSize <= 0 (disabled).
 // Returns nil for empty input.
+// DynamicChunkSize computes chunk size from max_turns when FindingsChunkSize=0.
+// Formula: (maxTurns - overhead) / costPerFinding, minimum 1.
+// Overhead = 4 (read task + run tests + git add + git commit).
+// CostPerFinding = 3 (read file + edit + verify).
+func DynamicChunkSize(maxTurns, cfgChunkSize int) int {
+	if cfgChunkSize > 0 {
+		return cfgChunkSize // explicit override
+	}
+	chunk := (maxTurns - 4) / 3
+	if chunk < 1 {
+		chunk = 1
+	}
+	return chunk
+}
+
 func ChunkFindings(findings []ReviewFinding, chunkSize int) [][]ReviewFinding {
 	if len(findings) == 0 {
 		return nil

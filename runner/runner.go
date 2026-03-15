@@ -1612,7 +1612,8 @@ func (r *Runner) execute(ctx context.Context) error {
 
 				// Chunking: write only first chunk to review-findings.md.
 				// Remaining findings will be rediscovered by next review cycle (unfixed in code).
-				chunked := ChunkFindings(rr.Findings, r.Cfg.FindingsChunkSize)
+				chunkSize := DynamicChunkSize(r.Cfg.MaxTurns, r.Cfg.FindingsChunkSize)
+				chunked := ChunkFindings(rr.Findings, chunkSize)
 				if len(chunked) > 1 {
 					log.Info("findings chunked",
 						"total", fmt.Sprintf("%d", totalFindingsBeforeChunk),

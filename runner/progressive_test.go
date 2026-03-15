@@ -429,6 +429,34 @@ func TestWriteFilteredFindings_Empty(t *testing.T) {
 	}
 }
 
+// --- DynamicChunkSize tests ---
+
+func TestDynamicChunkSize_Scenarios(t *testing.T) {
+	tests := []struct {
+		name      string
+		maxTurns  int
+		cfgChunk  int
+		wantChunk int
+	}{
+		{"default max_turns=10", 10, 0, 2},
+		{"default max_turns=15", 15, 0, 3},
+		{"default max_turns=20", 20, 0, 5},
+		{"default max_turns=7 floors to 1", 7, 0, 1},
+		{"default max_turns=4 minimum 1", 4, 0, 1},
+		{"override cfgChunk=3", 10, 3, 3},
+		{"override cfgChunk=5", 10, 5, 5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := DynamicChunkSize(tt.maxTurns, tt.cfgChunk)
+			if got != tt.wantChunk {
+				t.Errorf("DynamicChunkSize(%d, %d) = %d, want %d",
+					tt.maxTurns, tt.cfgChunk, got, tt.wantChunk)
+			}
+		})
+	}
+}
+
 // --- ChunkFindings tests ---
 
 func TestChunkFindings_Scenarios(t *testing.T) {
