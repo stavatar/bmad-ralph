@@ -784,11 +784,9 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 		}
 	}
 
-	// Clean exit: delete state file (AC-6.6.4).
-	os.Remove(statePath)
-
 	if skippedWaves > 0 {
 		// Partial success: some waves skipped (AC-6.6.2).
+		// State file PRESERVED — next run can resume skipped waves.
 		fmt.Fprintf(pw, "\n[interleaved] %d/%d волн завершены, %d пропущены\n",
 			len(waves)-skippedWaves, len(waves), skippedWaves)
 		return &config.ExitCodeError{
@@ -796,6 +794,9 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 			Message: fmt.Sprintf("%d waves skipped", skippedWaves),
 		}
 	}
+
+	// Full success: all waves done — delete state file (AC-6.6.4).
+	os.Remove(statePath)
 
 	fmt.Fprintf(pw, "\n[interleaved] Все %d волн завершены\n", len(waves))
 	return nil
