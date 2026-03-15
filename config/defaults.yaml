@@ -29,6 +29,7 @@ stories_dir: "docs/sprint-artifacts"
 serena_sync_enabled: false
 serena_sync_max_turns: 5
 serena_sync_trigger: "task"
+findings_chunk_size: 0
 plan_validation_enabled: true
 plan_knowledge_bridge_enabled: true
 plan_interleaved: true

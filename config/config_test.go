@@ -1412,6 +1412,16 @@ func TestConfig_Validate_Errors(t *testing.T) {
 			mutate:      func(c *Config) { c.ReviewLightMaxLines = -1 },
 			errContains: "review_light_max_lines must be > 0",
 		},
+		{
+			name:        "FindingsChunkSize one",
+			mutate:      func(c *Config) { c.FindingsChunkSize = 1 },
+			errContains: "findings_chunk_size must be 0 (disabled) or >= 2, got 1",
+		},
+		{
+			name:        "FindingsChunkSize negative",
+			mutate:      func(c *Config) { c.FindingsChunkSize = -1 },
+			errContains: "findings_chunk_size must be >= 0",
+		},
 	}
 
 	for _, tt := range tests {

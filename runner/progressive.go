@@ -154,6 +154,27 @@ func TruncateFindings(findings []ReviewFinding, maxCount int) []ReviewFinding {
 	return copied[:maxCount]
 }
 
+// ChunkFindings splits findings into chunks of at most chunkSize.
+// Returns all findings in a single chunk when chunkSize <= 0 (disabled).
+// Returns nil for empty input.
+func ChunkFindings(findings []ReviewFinding, chunkSize int) [][]ReviewFinding {
+	if len(findings) == 0 {
+		return nil
+	}
+	if chunkSize <= 0 {
+		return [][]ReviewFinding{findings}
+	}
+	var chunks [][]ReviewFinding
+	for i := 0; i < len(findings); i += chunkSize {
+		end := i + chunkSize
+		if end > len(findings) {
+			end = len(findings)
+		}
+		chunks = append(chunks, findings[i:end])
+	}
+	return chunks
+}
+
 // writeFilteredFindings rewrites review-findings.md with only the given findings.
 // Each finding is written as "### [SEVERITY] Description" matching the format
 // parsed by findingSeverityRe in DetermineReviewOutcome.

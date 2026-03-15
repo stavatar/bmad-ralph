@@ -1575,6 +1575,7 @@ func (r *Runner) execute(ctx context.Context) error {
 
 			// Story 9.2: progressive severity filtering + findings budget.
 			// Apply BEFORE logging/metrics so only filtered findings are counted.
+			totalFindingsBeforeChunk := len(rr.Findings)
 			if len(rr.Findings) > 0 {
 				// On hydra: force near-max position so CRITICAL threshold kicks in immediately,
 				// preventing unlimited execute→review loops on perpetual findings.
@@ -1597,11 +1598,6 @@ func (r *Runner) execute(ctx context.Context) error {
 							)
 						}
 					}
-					// Rewrite review-findings.md with only filtered findings.
-					rewritePath := filepath.Join(r.Cfg.ProjectRoot, "review-findings.md")
-					if err := writeFilteredFindings(rewritePath, truncated); err != nil {
-						return fmt.Errorf("runner: write filtered findings: %w", err)
-					}
 					log.Info("findings filtered",
 						"before", fmt.Sprintf("%d", beforeCount),
 						"after", fmt.Sprintf("%d", len(truncated)),
@@ -1610,6 +1606,27 @@ func (r *Runner) execute(ctx context.Context) error {
 					)
 				}
 				rr.Findings = truncated
+
+				// Update total findings count AFTER filtering but BEFORE chunking for metrics/hydra.
+				totalFindingsBeforeChunk = len(rr.Findings)
+
+				// Chunking: write only first chunk to review-findings.md.
+				// Remaining findings will be rediscovered by next review cycle (unfixed in code).
+				chunked := ChunkFindings(rr.Findings, r.Cfg.FindingsChunkSize)
+				if len(chunked) > 1 {
+					log.Info("findings chunked",
+						"total", fmt.Sprintf("%d", totalFindingsBeforeChunk),
+						"chunk_size", fmt.Sprintf("%d", r.Cfg.FindingsChunkSize),
+						"chunks", fmt.Sprintf("%d", len(chunked)),
+					)
+					rr.Findings = chunked[0]
+				}
+
+				// Always rewrite review-findings.md with (possibly chunked) findings.
+				rewritePath := filepath.Join(r.Cfg.ProjectRoot, "review-findings.md")
+				if err := writeFilteredFindings(rewritePath, rr.Findings); err != nil {
+					return fmt.Errorf("runner: write filtered findings: %w", err)
+				}
 
 				// If filtering reduced findings to zero, treat as implicitly clean.
 				// Mark the task done so the outer loop advances; no execute needed.
@@ -1659,7 +1676,8 @@ func (r *Runner) execute(ctx context.Context) error {
 			}
 
 			// DESIGN-6: record findings count per cycle and detect hydra pattern
-			findingsCount := len(rr.Findings)
+			// Use totalFindingsBeforeChunk so hydra detection sees REAL findings count, not chunk size.
+			findingsCount := totalFindingsBeforeChunk
 			if r.Metrics != nil {
 				hydra := r.Metrics.RecordFindingsCycle(findingsCount)
 				if hydra {

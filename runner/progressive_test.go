@@ -428,3 +428,107 @@ func TestWriteFilteredFindings_Empty(t *testing.T) {
 		t.Errorf("expected empty file, got %q", string(data))
 	}
 }
+
+// --- ChunkFindings tests ---
+
+func TestChunkFindings_Scenarios(t *testing.T) {
+	fa := ReviewFinding{Severity: "HIGH", Description: "a"}
+	fb := ReviewFinding{Severity: "HIGH", Description: "b"}
+	fc := ReviewFinding{Severity: "MEDIUM", Description: "c"}
+	fd := ReviewFinding{Severity: "LOW", Description: "d"}
+	fe := ReviewFinding{Severity: "LOW", Description: "e"}
+
+	tests := []struct {
+		name       string
+		findings   []ReviewFinding
+		chunkSize  int
+		wantChunks int
+		wantFirst  int // length of first chunk
+	}{
+		{
+			name:       "nil input",
+			findings:   nil,
+			chunkSize:  2,
+			wantChunks: 0,
+		},
+		{
+			name:       "single less than chunk",
+			findings:   []ReviewFinding{fa},
+			chunkSize:  2,
+			wantChunks: 1,
+			wantFirst:  1,
+		},
+		{
+			name:       "exact chunk size",
+			findings:   []ReviewFinding{fa, fb},
+			chunkSize:  2,
+			wantChunks: 1,
+			wantFirst:  2,
+		},
+		{
+			name:       "multiple full chunks",
+			findings:   []ReviewFinding{fa, fb, fc, fd, fe},
+			chunkSize:  2,
+			wantChunks: 3,
+			wantFirst:  2,
+		},
+		{
+			name:       "disabled zero",
+			findings:   []ReviewFinding{fa, fb, fc},
+			chunkSize:  0,
+			wantChunks: 1,
+			wantFirst:  3,
+		},
+		{
+			name:       "disabled negative",
+			findings:   []ReviewFinding{fa, fb, fc},
+			chunkSize:  -1,
+			wantChunks: 1,
+			wantFirst:  3,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ChunkFindings(tt.findings, tt.chunkSize)
+			if tt.wantChunks == 0 {
+				if got != nil {
+					t.Errorf("ChunkFindings() = %v, want nil", got)
+				}
+				return
+			}
+			if len(got) != tt.wantChunks {
+				t.Fatalf("ChunkFindings() chunks = %d, want %d", len(got), tt.wantChunks)
+			}
+			if len(got[0]) != tt.wantFirst {
+				t.Errorf("ChunkFindings() first chunk len = %d, want %d", len(got[0]), tt.wantFirst)
+			}
+		})
+	}
+}
+
+func TestChunkFindings_PreservesOrder(t *testing.T) {
+	findings := []ReviewFinding{
+		{Severity: "HIGH", Description: "first"},
+		{Severity: "MEDIUM", Description: "second"},
+		{Severity: "LOW", Description: "third"},
+		{Severity: "CRITICAL", Description: "fourth"},
+		{Severity: "HIGH", Description: "fifth"},
+	}
+	chunks := ChunkFindings(findings, 2)
+	if len(chunks) != 3 {
+		t.Fatalf("chunks = %d, want 3", len(chunks))
+	}
+	// First chunk: first two findings
+	if chunks[0][0].Description != "first" || chunks[0][1].Description != "second" {
+		t.Errorf("first chunk = %v, want first+second", chunks[0])
+	}
+	// Second chunk: next two
+	if chunks[1][0].Description != "third" || chunks[1][1].Description != "fourth" {
+		t.Errorf("second chunk = %v, want third+fourth", chunks[1])
+	}
+	// Last chunk: remainder
+	if len(chunks[2]) != 1 || chunks[2][0].Description != "fifth" {
+		t.Errorf("last chunk = %v, want [fifth]", chunks[2])
+	}
+}

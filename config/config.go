@@ -58,8 +58,19 @@ type Config struct {
 	PlanInputs          []PlanInputConfig  `yaml:"plan_inputs"`
 	PlanOutputPath      string             `yaml:"plan_output_path"`
 	PlanMaxRetries      int                `yaml:"plan_max_retries"`
-	PlanMerge           bool               `yaml:"plan_merge"`
-	PlanMode            string             `yaml:"plan_mode"`
+	PlanMerge              bool               `yaml:"plan_merge"`
+	PlanMode               string             `yaml:"plan_mode"`
+	PlanStack              string             `yaml:"plan_stack"`
+	PlanValidationEnabled  bool               `yaml:"plan_validation_enabled"`
+	PlanReasoningGenerate  string             `yaml:"plan_reasoning_generate"`
+	PlanReasoningReview    string             `yaml:"plan_reasoning_review"`
+	PlanInterleaved        bool               `yaml:"plan_interleaved"`
+	PlanContextBudget      int                `yaml:"plan_context_budget"`
+	PlanMetricsOutput      string             `yaml:"plan_metrics_output"`
+	PlanKnowledgeBridgeEnabled bool            `yaml:"plan_knowledge_bridge_enabled"`
+	PlanNoInteractive      bool               `yaml:"plan_no_interactive"`
+	PlanMaxWaves           int                `yaml:"plan_max_waves"`
+	FindingsChunkSize      int                `yaml:"findings_chunk_size"`
 	LogDir              string             `yaml:"log_dir"`
 	StoriesDir          string             `yaml:"stories_dir"`
 	ProjectRoot         string             `yaml:"-"`
@@ -82,6 +93,18 @@ type CLIFlags struct {
 	SerenaSyncEnabled   *bool
 }
 
+// Exported defaults for plan-related config fields.
+// Used in applyPlanDefaults() and available for consumer code assertions.
+const (
+	DefaultPlanValidationEnabled = true
+	DefaultPlanReasoningGenerate = "xhigh"
+	DefaultPlanReasoningReview   = "xhigh"
+	DefaultPlanContextBudget     = 2000
+	DefaultPlanMetricsOutput     = "plan-metrics.jsonl"
+	DefaultPlanMaxRetries        = 1
+	DefaultFindingsChunkSize     = 0 // 0 = disabled, >=2 = chunk size
+)
+
 func defaultConfig() *Config {
 	var cfg Config
 	// Embedded defaults are compiled into the binary.
@@ -94,15 +117,29 @@ func defaultConfig() *Config {
 
 // applyPlanDefaults sets default values for plan-related fields
 // when they are zero value after YAML parsing.
+// PlanValidationEnabled default (true) is handled via defaults.yaml, not here,
+// because bool zero-value (false) cannot distinguish "user set false" from "absent".
 func applyPlanDefaults(cfg *Config) {
 	if cfg.PlanOutputPath == "" {
 		cfg.PlanOutputPath = "docs/sprint-tasks.md"
 	}
 	if cfg.PlanMaxRetries == 0 {
-		cfg.PlanMaxRetries = 1
+		cfg.PlanMaxRetries = DefaultPlanMaxRetries
 	}
 	if cfg.PlanMode == "" {
 		cfg.PlanMode = "auto"
+	}
+	if cfg.PlanReasoningGenerate == "" {
+		cfg.PlanReasoningGenerate = DefaultPlanReasoningGenerate
+	}
+	if cfg.PlanReasoningReview == "" {
+		cfg.PlanReasoningReview = DefaultPlanReasoningReview
+	}
+	if cfg.PlanContextBudget == 0 {
+		cfg.PlanContextBudget = DefaultPlanContextBudget
+	}
+	if cfg.PlanMetricsOutput == "" {
+		cfg.PlanMetricsOutput = DefaultPlanMetricsOutput
 	}
 }
 
@@ -201,6 +238,15 @@ func Load(flags CLIFlags) (*Config, error) {
 // Validate checks Config field constraints and returns a descriptive error on first violation.
 // SerenaSyncMaxTurns < 1 is silently corrected to 5 (not an error).
 func (c *Config) Validate() error {
+	if c.ClaudeCommand == "" {
+		return fmt.Errorf("config: validate: claude_command must not be empty")
+	}
+	if c.ModelExecute == "" {
+		return fmt.Errorf("config: validate: model_execute must not be empty")
+	}
+	if c.ModelReview == "" {
+		return fmt.Errorf("config: validate: model_review must not be empty")
+	}
 	if c.MaxTurns <= 0 {
 		return fmt.Errorf("config: validate: max_turns must be > 0, got %d", c.MaxTurns)
 	}
@@ -271,6 +317,33 @@ func (c *Config) Validate() error {
 	}
 	if c.SerenaSyncMaxTurns < 1 {
 		c.SerenaSyncMaxTurns = 5
+	}
+	switch c.PlanReasoningGenerate {
+	case "", "high", "xhigh":
+		// valid
+	default:
+		return fmt.Errorf("config: validate: plan_reasoning_generate must be \"\", \"high\", or \"xhigh\", got %q", c.PlanReasoningGenerate)
+	}
+	switch c.PlanReasoningReview {
+	case "", "high", "xhigh":
+		// valid
+	default:
+		return fmt.Errorf("config: validate: plan_reasoning_review must be \"\", \"high\", or \"xhigh\", got %q", c.PlanReasoningReview)
+	}
+	if c.PlanInterleaved && c.PlanContextBudget <= 0 {
+		return fmt.Errorf("config: validate: plan_context_budget must be > 0 when plan_interleaved is true, got %d", c.PlanContextBudget)
+	}
+	if c.ReviewLightMaxFiles <= 0 {
+		return fmt.Errorf("config: validate: review_light_max_files must be > 0, got %d", c.ReviewLightMaxFiles)
+	}
+	if c.ReviewLightMaxLines <= 0 {
+		return fmt.Errorf("config: validate: review_light_max_lines must be > 0, got %d", c.ReviewLightMaxLines)
+	}
+	if c.FindingsChunkSize == 1 {
+		return fmt.Errorf("config: validate: findings_chunk_size must be 0 (disabled) or >= 2, got 1")
+	}
+	if c.FindingsChunkSize < 0 {
+		return fmt.Errorf("config: validate: findings_chunk_size must be >= 0, got %d", c.FindingsChunkSize)
 	}
 	return nil
 }
