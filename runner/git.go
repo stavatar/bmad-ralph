@@ -176,8 +176,8 @@ func (e *ExecGitClient) DirtyFiles(ctx context.Context) ([]string, error) {
 	}
 	var dirty []string
 	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" || strings.TrimSpace(line) == "" {
 			continue
 		}
 		// Skip untracked (??) and ignored (!!) entries.

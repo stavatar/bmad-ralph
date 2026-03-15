@@ -152,12 +152,6 @@ func ReconcileOnStartup(ctx context.Context, git GitClient, tasksFile, projectRo
 	}
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
 
 // SmartMergeStatus preserves [x] status from oldContent when regenerating sprint-tasks.md.
 // Tasks are matched by TaskHash. Non-task lines in newContent pass through unchanged.
