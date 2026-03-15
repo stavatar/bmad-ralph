@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -412,6 +414,11 @@ type GenerateWaveFn func(ctx context.Context, cfg *config.Config, opts plan.Wave
 func makeRunnerFunc() RunnerFunc {
 	return func(ctx context.Context, cfg *config.Config, tasksContent string) error {
 		tasksPath := filepath.Join(cfg.ProjectRoot, "sprint-tasks.md")
+		// Preserve [x] status from existing file on restart.
+		existing, readErr := os.ReadFile(tasksPath)
+		if readErr == nil && len(existing) > 0 {
+			tasksContent = runner.SmartMergeStatus(string(existing), tasksContent)
+		}
 		if err := os.WriteFile(tasksPath, []byte(tasksContent), 0644); err != nil {
 			return fmt.Errorf("ralph: interleaved: write tasks: %w", err)
 		}
@@ -618,12 +625,14 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 
 		// Save state before wave (AC-6.6.4).
 		state := &plan.EpicState{
-			Version:     1,
-			Wave:        waveNum,
-			Completed:   keysFromMap(completedEpics),
-			Status:      "in-progress",
-			WaveResults: copyMap(waveResults),
-			RunID:       runID,
+			Version:       1,
+			Wave:          waveNum,
+			Completed:     keysFromMap(completedEpics),
+			Status:        "in-progress",
+			WaveResults:   copyMap(waveResults),
+			RunID:         runID,
+			EpicPlanHash:  epicPlanHash(epicPlanData),
+			CompletedHash: completedEpicsHash(completedEpics),
 		}
 		if saveErr := plan.SaveState(statePath, state); saveErr != nil {
 			fmt.Fprintf(pw, "[wave-%d] warning: save state: %v\n", waveNum, saveErr)
@@ -632,23 +641,53 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 		fmt.Fprintf(pw, "\n[wave-%d] === Генерация волны %d/%d (%d эпиков) ===\n",
 			waveNum, waveNum, len(waves), len(waveEpics))
 
-		results, _, genErr := genWave(ctx, cfg, plan.WaveOpts{
-			Inputs:             opts.Inputs,
-			EpicPlan:           epicPlan,
-			EpicBodies:         epicBodies,
-			WaveEpics:          waveEpics,
-			WaveNumber:         waveNum,
-			CompletedEpics:     completedEpics,
-			CodeContextSummary: codeContext,
-			KnowledgeSummary:   knowledgeSummary,
-			Stack:              opts.Stack,
-			OutputDir:          opts.OutputDir,
-			MaxRetries:         opts.MaxRetries,
-			NoReview:           opts.NoReview,
-			ProgressWriter:     pw,
-		})
-		if genErr != nil {
-			return fmt.Errorf("ralph: interleaved: wave %d: %w", waveNum, genErr)
+		// Cache check: reuse existing epic files if epic-plan and completed epics unchanged.
+		currentPlanHash := epicPlanHash(epicPlanData)
+		currentCompletedHash := completedEpicsHash(completedEpics)
+
+		var results map[string]string
+		cacheHit := false
+
+		if existingState != nil &&
+			existingState.EpicPlanHash == currentPlanHash &&
+			existingState.CompletedHash == currentCompletedHash {
+			cached, ok := loadCachedWaveTasks(cfg.ProjectRoot, opts.OutputDir, waveEpics, epicNumber)
+			if ok {
+				results = cached
+				cacheHit = true
+				fmt.Fprintf(pw, "[wave-%d] Кеш: задачи загружены из файлов (%d эпиков)\n",
+					waveNum, len(results))
+			}
+		}
+
+		if !cacheHit {
+			// Cache miss: clean stale files for THIS wave only before regeneration.
+			for _, epicID := range waveEpics {
+				n := epicNumber[epicID]
+				staleFile := filepath.Join(cfg.ProjectRoot, opts.OutputDir,
+					fmt.Sprintf("epic-%d-%s.md", n, epicID))
+				os.Remove(staleFile) // best-effort
+			}
+
+			var genErr error
+			results, _, genErr = genWave(ctx, cfg, plan.WaveOpts{
+				Inputs:             opts.Inputs,
+				EpicPlan:           epicPlan,
+				EpicBodies:         epicBodies,
+				WaveEpics:          waveEpics,
+				WaveNumber:         waveNum,
+				CompletedEpics:     completedEpics,
+				CodeContextSummary: codeContext,
+				KnowledgeSummary:   knowledgeSummary,
+				Stack:              opts.Stack,
+				OutputDir:          opts.OutputDir,
+				MaxRetries:         opts.MaxRetries,
+				NoReview:           opts.NoReview,
+				ProgressWriter:     pw,
+			})
+			if genErr != nil {
+				return fmt.Errorf("ralph: interleaved: wave %d: %w", waveNum, genErr)
+			}
 		}
 
 		// Write per-epic files (AC-6.5.3).
@@ -715,12 +754,14 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 	waveEnd:
 		// Save state after wave (AC-6.6.4).
 		state = &plan.EpicState{
-			Version:     1,
-			Wave:        waveNum,
-			Completed:   keysFromMap(completedEpics),
-			Status:      "in-progress",
-			WaveResults: copyMap(waveResults),
-			RunID:       runID,
+			Version:       1,
+			Wave:          waveNum,
+			Completed:     keysFromMap(completedEpics),
+			Status:        "in-progress",
+			WaveResults:   copyMap(waveResults),
+			RunID:         runID,
+			EpicPlanHash:  epicPlanHash(epicPlanData),
+			CompletedHash: completedEpicsHash(completedEpics),
 		}
 		if saveErr := plan.SaveState(statePath, state); saveErr != nil {
 			fmt.Fprintf(pw, "[wave-%d] warning: save state: %v\n", waveNum, saveErr)
@@ -849,4 +890,51 @@ func extractExportedSymbols(path string) []string {
 		}
 	}
 	return symbols
+}
+
+// epicPlanHash returns first 12 hex chars of SHA-256 of epic-plan content.
+func epicPlanHash(data []byte) string {
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:])[:12]
+}
+
+// completedEpicsHash returns first 12 hex chars of SHA-256 of sorted
+// completed epic IDs joined by comma.
+func completedEpicsHash(completed map[string]string) string {
+	keys := make([]string, 0, len(completed))
+	for k := range completed {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.Sum256([]byte(strings.Join(keys, ",")))
+	return hex.EncodeToString(h[:])[:12]
+}
+
+// loadCachedWaveTasks checks if per-epic task files exist, are non-empty,
+// and contain task markers. Returns (results, true) on full cache hit,
+// (nil, false) on any miss.
+func loadCachedWaveTasks(
+	projectRoot, outputDir string,
+	waveEpics []string,
+	epicNumber map[string]int,
+) (map[string]string, bool) {
+	results := make(map[string]string, len(waveEpics))
+	for _, epicID := range waveEpics {
+		n := epicNumber[epicID]
+		filename := fmt.Sprintf("epic-%d-%s.md", n, epicID)
+		absPath := filepath.Join(projectRoot, outputDir, filename)
+		data, err := os.ReadFile(absPath)
+		if err != nil {
+			return nil, false
+		}
+		content := string(data)
+		if len(strings.TrimSpace(content)) == 0 {
+			return nil, false // empty file (interrupted write)
+		}
+		if !strings.Contains(content, "- [ ]") && !strings.Contains(content, "- [x]") {
+			return nil, false // no task markers (corrupted file)
+		}
+		results[epicID] = content
+	}
+	return results, true
 }
