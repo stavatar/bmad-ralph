@@ -156,7 +156,7 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 				Prompt:                     "hello world",
 				DangerouslySkipPermissions: true,
 			},
-			want: []string{"-p", "hello world", "--dangerously-skip-permissions"},
+			want: []string{"-p", "--dangerously-skip-permissions"},
 		},
 		{
 			name: "prompt with max turns",
@@ -165,7 +165,7 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 				MaxTurns:                   5,
 				DangerouslySkipPermissions: true,
 			},
-			want: []string{"-p", "test", "--max-turns", "5", "--dangerously-skip-permissions"},
+			want: []string{"-p", "--max-turns", "5", "--dangerously-skip-permissions"},
 		},
 		{
 			name: "prompt with model",
@@ -174,7 +174,7 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 				Model:                      "claude-sonnet-4-5-20250514",
 				DangerouslySkipPermissions: true,
 			},
-			want: []string{"-p", "test", "--model", "claude-sonnet-4-5-20250514", "--dangerously-skip-permissions"},
+			want: []string{"-p", "--model", "claude-sonnet-4-5-20250514", "--dangerously-skip-permissions"},
 		},
 		{
 			name: "prompt with output json",
@@ -183,7 +183,7 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 				OutputJSON:                 true,
 				DangerouslySkipPermissions: true,
 			},
-			want: []string{"-p", "test", "--output-format", "json", "--dangerously-skip-permissions"},
+			want: []string{"-p", "--output-format", "json", "--dangerously-skip-permissions"},
 		},
 		{
 			name: "all fields set",
@@ -195,7 +195,7 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 				DangerouslySkipPermissions: true,
 			},
 			want: []string{
-				"-p", "do something",
+				"-p",
 				"--max-turns", "10",
 				"--model", "claude-opus-4-20250514",
 				"--output-format", "json",
@@ -224,7 +224,7 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 			},
 			want: []string{
 				"--resume", "session-456",
-				"-p", "extraction prompt",
+				"-p",
 				"--dangerously-skip-permissions",
 			},
 		},
@@ -255,7 +255,7 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 			},
 			want: []string{
 				"--resume", "session-789",
-				"-p", "extract insights",
+				"-p",
 				"--max-turns", "5",
 				"--model", "claude-sonnet-4-5-20250514",
 				"--output-format", "json",
@@ -269,7 +269,7 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 				Prompt:                     "test",
 				DangerouslySkipPermissions: true,
 			},
-			want: []string{"-p", "test", "--dangerously-skip-permissions"},
+			want: []string{"-p", "--dangerously-skip-permissions"},
 		},
 		{
 			name: "empty prompt no resume",
@@ -283,12 +283,39 @@ func TestBuildArgs_BasicPrompt(t *testing.T) {
 			opts: Options{
 				Prompt: "test",
 			},
-			want: []string{"-p", "test"},
+			want: []string{"-p"},
 		},
 		{
 			name: "zero value options",
 			opts: Options{},
 			want: nil,
+		},
+		{
+			name: "reasoning level xhigh",
+			opts: Options{
+				Prompt:                     "test",
+				ReasoningLevel:             "xhigh",
+				DangerouslySkipPermissions: true,
+			},
+			want: []string{"-p", "--thinking-budget", "xhigh", "--dangerously-skip-permissions"},
+		},
+		{
+			name: "reasoning level high",
+			opts: Options{
+				Prompt:                     "test",
+				ReasoningLevel:             "high",
+				DangerouslySkipPermissions: true,
+			},
+			want: []string{"-p", "--thinking-budget", "high", "--dangerously-skip-permissions"},
+		},
+		{
+			name: "reasoning level empty",
+			opts: Options{
+				Prompt:                     "test",
+				ReasoningLevel:             "",
+				DangerouslySkipPermissions: true,
+			},
+			want: []string{"-p", "--dangerously-skip-permissions"},
 		},
 	}
 

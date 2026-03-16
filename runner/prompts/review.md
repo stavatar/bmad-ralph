@@ -24,15 +24,11 @@ __PREV_FINDINGS__
 
 ## Sub-Agent Orchestration
 
-Launch 5 review sub-agents using the Task tool. Each sub-agent reads its prompt from the corresponding file in `runner/prompts/agents/` within the project root:
+Launch 5 review sub-agents using the Task tool. Use the prompts below for each sub-agent — do NOT read any prompt files from disk.
 
-1. **quality** — reads `runner/prompts/agents/quality.md`
-2. **implementation** — reads `runner/prompts/agents/implementation.md`
-3. **simplification** — reads `runner/prompts/agents/simplification.md`
-4. **design-principles** — reads `runner/prompts/agents/design-principles.md`
-5. **test-coverage** — reads `runner/prompts/agents/test-coverage.md`
+__AGENT_PROMPTS__
 
-Each sub-agent MUST read its prompt file, then analyze the code changes for the current task within its defined SCOPE. Sub-agents report their findings back to you.
+Each sub-agent analyzes the code changes for the current task within its defined SCOPE and reports findings back to you.
 
 **IMPORTANT**: Sub-agents must evaluate ONLY the diff (changes for the current task). Pre-existing code that was not modified must NOT be criticized.
 

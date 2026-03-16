@@ -1,59 +1,47 @@
-# Suggested Commands
+# Suggested Commands for Development
 
-## Build & Run
-```bash
-# Build (must use full path to go.exe on this WSL system)
-"/mnt/c/Program Files/Go/bin/go.exe" build -o ralph ./cmd/ralph
+## Essential
+| Command | Description |
+|---------|-------------|
+| `C:/Go/bin/go.exe test ./...` | Run all tests |
+| `C:/Go/bin/go.exe build -o ralph ./cmd/ralph` | Build binary |
+| `C:/Go/bin/go.exe fmt ./...` | Format all Go files |
+| `C:/Go/bin/go.exe mod tidy` | Clean up go.mod/go.sum |
+| `make build` | Build via Makefile |
 
-# Run
-./ralph
-```
+## Testing (specific)
+| Command | Description |
+|---------|-------------|
+| `C:/Go/bin/go.exe test ./plan/...` | Test plan package |
+| `C:/Go/bin/go.exe test ./runner/...` | Test runner package |
+| `C:/Go/bin/go.exe test ./config/...` | Test config package |
+| `C:/Go/bin/go.exe test ./cmd/ralph/...` | Test CLI package |
+| `C:/Go/bin/go.exe test -v ./plan/... -run TestName` | Run specific test |
+| `C:/Go/bin/go.exe test ./plan/ -update` | Update golden files |
+| `C:/Go/bin/go.exe test -cover ./...` | Coverage report |
 
-## Testing
-```bash
-# Run all tests
-"/mnt/c/Program Files/Go/bin/go.exe" test ./...
+## Git
+| Command | Description |
+|---------|-------------|
+| `git status` | Working tree status |
+| `git diff` | Unstaged changes |
+| `git log --oneline -20` | Recent commits |
+| `git check-ignore -v <path>` | Verify gitignore rules |
 
-# Run tests for specific package
-"/mnt/c/Program Files/Go/bin/go.exe" test ./runner/...
-"/mnt/c/Program Files/Go/bin/go.exe" test ./config/...
+## System Utils (Windows/WSL)
+| Command | Description |
+|---------|-------------|
+| `ls` | List files (bash on Windows) |
+| `file <filename>` | Check line endings (CRLF vs LF) |
+| `find . -name "*.go"` | Find Go files |
+| `grep -r "pattern" --include="*.go"` | Search in Go files |
 
-# Run specific test
-"/mnt/c/Program Files/Go/bin/go.exe" test ./runner/ -run TestRunner_Execute
-
-# With coverage
-"/mnt/c/Program Files/Go/bin/go.exe" test -coverprofile=cover.out ./...
-
-# Update golden files
-"/mnt/c/Program Files/Go/bin/go.exe" test ./... -update
-```
-
-## Formatting & Linting
-```bash
-# Format
-"/mnt/c/Program Files/Go/bin/go.exe" fmt ./...
-
-# Lint (only available in CI, not in WSL)
-# golangci-lint run
-
-# Vet
-"/mnt/c/Program Files/Go/bin/go.exe" vet ./...
-```
-
-## Module Management
-```bash
-"/mnt/c/Program Files/Go/bin/go.exe" mod tidy
-```
-
-## Git (standard unix commands work in WSL)
-```bash
-git status
-git diff
-git log --oneline -10
-git check-ignore -v <path>
-```
-
-## Verify Line Endings
-```bash
-file <filename>  # Must say "ASCII text" not "with CRLF line terminators"
-```
+## Ralph CLI (when built)
+| Command | Description |
+|---------|-------------|
+| `ralph run` | Execute story development loop |
+| `ralph plan --input docs/prd.md <project-dir>` | Generate plan |
+| `ralph plan --interleaved --input docs/prd.md <dir>` | Interleaved plan+execute |
+| `ralph distill` | Manual knowledge distillation |
+| `ralph init` | Initialize project config |
+| `ralph replan` | Regenerate plan |

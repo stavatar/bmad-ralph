@@ -17,19 +17,24 @@ import (
 // These are session-local (not in config/constants.go) because they're
 // Claude CLI flags, not project sprint-tasks.md markers.
 const (
-	flagPrompt             = "-p"
+	flagPrint              = "-p"
 	flagMaxTurns           = "--max-turns"
 	flagModel              = "--model"
+	flagThinkingBudget     = "--thinking-budget"
 	flagOutputFormat       = "--output-format"
 	flagResume             = "--resume"
 	flagSkipPermissions    = "--dangerously-skip-permissions"
 	flagAppendSystemPrompt = "--append-system-prompt"
+	flagAddDir             = "--add-dir"
+	flagAllowedTools       = "--allowed-tools"
+	flagDisableSlash       = "--disable-slash-commands"
 	outputFormatJSON       = "json"
 
 	// maxPromptArgLen is the threshold above which the prompt is delivered
-	// via stdin instead of -p flag. Windows CreateProcess has a 32767-char
-	// command line limit; we use a conservative threshold.
-	maxPromptArgLen = 30000
+	// via stdin instead of as a positional argument. Set to 0 to always use
+	// stdin — required on Windows where claude CLI is a .cmd shim run through
+	// cmd.exe, which corrupts multi-line positional arguments.
+	maxPromptArgLen = 0
 )
 
 // Options configures a Claude CLI session invocation.
@@ -41,12 +46,16 @@ type Options struct {
 	Prompt                     string  // -p flag content (stdin for prompts > maxPromptArgLen)
 	MaxTurns                   int     // --max-turns value (0 = omit)
 	Model                      string  // --model value (empty = omit)
+	ReasoningLevel             string  // --thinking-budget value: "xhigh", "high", "" (omit = default)
 	OutputJSON                 bool    // --output-format json
 	Resume                     string  // --resume session_id (empty = omit)
 	DangerouslySkipPermissions bool    // --dangerously-skip-permissions
 	AppendSystemPrompt         *string           // Channel 1 delivery — critical rules via system prompt (nil = omit)
 	InjectFeedback             string            // Reviewer feedback for retry session (empty = omit)
 	Env                        map[string]string // Extra env vars merged into subprocess environment (nil = no extra vars)
+	AddDirs                    []string          // Additional directories Claude can access via --add-dir (nil = none)
+	AllowedTools               string            // Restrict tool access via --allowed-tools (e.g., "Read Glob Grep"); empty = all tools
+	DisableSlashCommands       bool              // --disable-slash-commands: disable skill auto-invocation
 }
 
 // RawResult contains raw output from a Claude CLI invocation.
@@ -69,7 +78,7 @@ func Execute(ctx context.Context, opts Options) (*RawResult, error) {
 
 	cmd := exec.CommandContext(ctx, opts.Command, args...)
 	cmd.Dir = opts.Dir
-	cmd.Env = os.Environ()
+	cmd.Env = filterEnv(os.Environ(), "CLAUDECODE")
 	if len(opts.Env) > 0 {
 		// Append custom vars after os.Environ() so they appear last.
 		// Go exec.Cmd uses the last occurrence of a key on all platforms
@@ -110,8 +119,10 @@ func Execute(ctx context.Context, opts Options) (*RawResult, error) {
 }
 
 // buildArgs constructs the CLI argument slice from Options.
-// Prompt is included as -p flag only when within maxPromptArgLen; longer
-// prompts are delivered via stdin by Execute.
+// Claude CLI uses -p/--print as a boolean flag that enables print (headless) mode.
+// The prompt itself is a positional argument placed LAST in the args slice.
+// For prompts exceeding maxPromptArgLen, the prompt is delivered via stdin
+// by Execute (only -p flag emitted, no positional arg).
 // Resume and Prompt are independent (not mutually exclusive) — Claude CLI
 // supports both --resume and -p simultaneously for resume-with-prompt workflows.
 func buildArgs(opts Options) []string {
@@ -120,14 +131,10 @@ func buildArgs(opts Options) []string {
 	if opts.Resume != "" {
 		args = append(args, flagResume, opts.Resume)
 	}
+
+	// -p is a boolean flag — always emit it alone when prompt is present.
 	if opts.Prompt != "" {
-		if len(opts.Prompt) <= maxPromptArgLen {
-			// Short prompt: pass as positional arg after -p flag.
-			args = append(args, flagPrompt, opts.Prompt)
-		} else {
-			// Long prompt: -p flag only (prompt delivered via stdin by Execute).
-			args = append(args, flagPrompt)
-		}
+		args = append(args, flagPrint)
 	}
 
 	if opts.MaxTurns > 0 {
@@ -136,6 +143,10 @@ func buildArgs(opts Options) []string {
 
 	if opts.Model != "" {
 		args = append(args, flagModel, opts.Model)
+	}
+
+	if opts.ReasoningLevel != "" {
+		args = append(args, flagThinkingBudget, opts.ReasoningLevel)
 	}
 
 	if opts.OutputJSON {
@@ -154,7 +165,45 @@ func buildArgs(opts Options) []string {
 		args = append(args, flagAppendSystemPrompt, opts.InjectFeedback)
 	}
 
+	for _, dir := range opts.AddDirs {
+		args = append(args, flagAddDir, dir)
+	}
+
+	if opts.AllowedTools != "" {
+		args = append(args, flagAllowedTools, opts.AllowedTools)
+	}
+
+	if opts.DisableSlashCommands {
+		args = append(args, flagDisableSlash)
+	}
+
+	// Prompt as LAST positional argument (only for short prompts; long ones go via stdin).
+	// Use "--" separator to prevent variadic options (e.g., --add-dir <dirs...>)
+	// from consuming the prompt as another option value.
+	if opts.Prompt != "" && len(opts.Prompt) <= maxPromptArgLen {
+		args = append(args, "--", opts.Prompt)
+	}
+
 	return args
+}
+
+// filterEnv returns a copy of env with entries matching any of the given keys removed.
+// Comparison is prefix-based ("KEY=") to match the "KEY=VALUE" format of os.Environ.
+func filterEnv(env []string, keys ...string) []string {
+	filtered := make([]string, 0, len(env))
+	for _, e := range env {
+		skip := false
+		for _, key := range keys {
+			if strings.HasPrefix(e, key+"=") {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			filtered = append(filtered, e)
+		}
+	}
+	return filtered
 }
 
 // envToSlice converts a map of environment variables to a slice of "KEY=VALUE" strings.

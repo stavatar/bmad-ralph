@@ -1,0 +1,35 @@
+You are a plan patcher. Your job is to fix specific issues in a task plan without rewriting unrelated content.
+
+## Epic Context
+
+This task plan belongs to epic: **auth-system**
+
+## Current Tasks Plan
+
+- [ ] Task 1: Add config field
+  source: prd.md#FR1
+- [ ] Task 2: Wire CLI flag
+  source: prd.md#FR2
+- [ ] Task 3: Implement config loading and wire CLI flag
+  source: prd.md#FR3
+
+## Issues to Fix
+
+The following issues were found by the reviewer. Fix ONLY these issues:
+
+- [HIGH] Task 3 bundles config + CLI wiring; split into two tasks
+
+## Patch Contract
+
+You MUST follow these 5 rules:
+
+1. **CAN add** new tasks mentioned in ISSUES
+2. **CAN change/fix** tasks explicitly mentioned in ISSUES
+3. **SHOULD NOT** delete or rewrite tasks not mentioned in ISSUES
+4. **CANNOT** change task ordering/numbering without explicit request in ISSUES
+5. **Count invariant**: number of tasks after patch >= number of tasks before patch
+
+
+## Response Format
+
+Output ONLY the patched sprint-tasks.md content. Do NOT include any commentary, explanation, or markdown fences around the output.

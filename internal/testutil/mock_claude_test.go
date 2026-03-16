@@ -208,8 +208,8 @@ func TestRunMockClaude_ArgsLogging(t *testing.T) {
 
 	args := testutil.ReadInvocationArgs(t, stateDir, 0)
 
-	// Verify expected flags are present
-	wantFlags := []string{"-p", "test prompt text", "--max-turns", "5", "--output-format", "json"}
+	// Verify expected flags are present (prompt is delivered via stdin, not as a positional arg).
+	wantFlags := []string{"-p", "--max-turns", "5", "--output-format", "json"}
 	for _, want := range wantFlags {
 		found := false
 		for _, got := range args {

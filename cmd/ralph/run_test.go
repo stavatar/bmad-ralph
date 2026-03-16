@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -476,6 +477,164 @@ func TestBuildCLIFlags_SerenaSyncFlag(t *testing.T) {
 			t.Errorf("SerenaSyncEnabled = %v, want nil (flag not set)", *flags.SerenaSyncEnabled)
 		}
 	})
+}
+
+// --- Story AL-3.2: runEpics integration tests (AC-13) ---
+
+// testEpicPlanYAML is a minimal two-epic plan fixture for integration tests.
+const testEpicPlanYAML = `epics:
+  - id: epic-a
+    title: Epic A
+  - id: epic-b
+    title: Epic B
+    depends_on:
+      - epic-a
+`
+
+// newTestCmd creates a minimal cobra.Command suitable for calling runEpics.
+func newTestCmd() *cobra.Command {
+	cmd := &cobra.Command{}
+	cmd.Flags().Bool("epics", true, "")
+	return cmd
+}
+
+// TestRunEpics_MissingEpicPlan verifies ExitCodeError when epic_plan.md does not exist (AC-7, AC-13).
+func TestRunEpics_MissingEpicPlan(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := &config.Config{ProjectRoot: tmpDir}
+	cmd := newTestCmd()
+
+	err := runEpics(cmd, cfg)
+	if err == nil {
+		t.Fatal("expected error for missing epic_plan.md, got nil")
+	}
+
+	var exitErr *config.ExitCodeError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected ExitCodeError, got %T: %v", err, err)
+	}
+	if exitErr.Code != exitFatal {
+		t.Errorf("ExitCodeError.Code = %d, want %d", exitErr.Code, exitFatal)
+	}
+	if !strings.Contains(exitErr.Message, "epic_plan.md not found") {
+		t.Errorf("ExitCodeError.Message = %q, want substring %q", exitErr.Message, "epic_plan.md not found")
+	}
+	if !strings.Contains(exitErr.Message, "ralph plan") {
+		t.Errorf("ExitCodeError.Message = %q, want substring %q", exitErr.Message, "ralph plan")
+	}
+}
+
+// TestRunEpics_RecoveryFromState verifies that completed epics are skipped and state is saved (AC-8, AC-13).
+func TestRunEpics_RecoveryFromState(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Create docs/ directory and epic_plan.md.
+	docsDir := filepath.Join(tmpDir, "docs")
+	if err := os.MkdirAll(docsDir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "epic_plan.md"), []byte(testEpicPlanYAML), 0644); err != nil {
+		t.Fatalf("WriteFile epic_plan.md: %v", err)
+	}
+
+	// Pre-create state with epic-a completed.
+	preState := `{"version":1,"current_epic":"","wave":1,"completed":["epic-a"],"status":"in_progress"}`
+	if err := os.WriteFile(filepath.Join(docsDir, "epic-state.json"), []byte(preState), 0644); err != nil {
+		t.Fatalf("WriteFile epic-state.json: %v", err)
+	}
+
+	// Create per-epic file for epic-b (the one that should run).
+	// Since we don't have a real Claude, this will fail at runner.Run.
+	// We just verify it reaches the per-epic file read (skipping epic-a).
+	cfg := &config.Config{ProjectRoot: tmpDir}
+	cmd := newTestCmd()
+
+	err := runEpics(cmd, cfg)
+	if err == nil {
+		t.Fatal("expected error (no per-epic file for epic-b), got nil")
+	}
+	// Should fail trying to read sprint-tasks-epic-b.md, NOT epic-a (epic-a is skipped).
+	if !strings.Contains(err.Error(), "epic-b") {
+		t.Errorf("error should reference epic-b (not skipped), got: %v", err)
+	}
+	if strings.Contains(err.Error(), "epic-a") {
+		t.Errorf("error should NOT reference epic-a (should be skipped), got: %v", err)
+	}
+}
+
+// TestRunEpics_AllCompleted verifies that when all epics are already completed,
+// state is saved as "completed" without calling runner.Run (AC-8).
+func TestRunEpics_AllCompleted(t *testing.T) {
+	tmpDir := t.TempDir()
+	docsDir := filepath.Join(tmpDir, "docs")
+	if err := os.MkdirAll(docsDir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "epic_plan.md"), []byte(testEpicPlanYAML), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// State with both epics completed.
+	preState := `{"version":1,"current_epic":"","wave":2,"completed":["epic-a","epic-b"],"status":"in_progress"}`
+	if err := os.WriteFile(filepath.Join(docsDir, "epic-state.json"), []byte(preState), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg := &config.Config{ProjectRoot: tmpDir}
+	cmd := newTestCmd()
+
+	err := runEpics(cmd, cfg)
+	if err != nil {
+		t.Fatalf("runEpics with all completed should succeed, got: %v", err)
+	}
+
+	// Verify final state is "completed".
+	stateData, readErr := os.ReadFile(filepath.Join(docsDir, "epic-state.json"))
+	if readErr != nil {
+		t.Fatalf("ReadFile state: %v", readErr)
+	}
+	if !strings.Contains(string(stateData), `"status": "completed"`) {
+		t.Errorf("final state should have status completed, got: %s", stateData)
+	}
+}
+
+// TestRunEpics_CorruptedStateFallback verifies ScanEpicProgress fallback on corrupted state (AC-11, AC-13).
+func TestRunEpics_CorruptedStateFallback(t *testing.T) {
+	tmpDir := t.TempDir()
+	docsDir := filepath.Join(tmpDir, "docs")
+	if err := os.MkdirAll(docsDir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(docsDir, "epic_plan.md"), []byte(testEpicPlanYAML), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Write corrupted state JSON.
+	if err := os.WriteFile(filepath.Join(docsDir, "epic-state.json"), []byte("{corrupted"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Create per-epic file for epic-a with all tasks done (so ScanEpicProgress marks it completed).
+	if err := os.WriteFile(filepath.Join(tmpDir, "sprint-tasks-epic-a.md"), []byte("- [x] Task done\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	// epic-b has no file → ScanEpicProgress returns it as currentEpic.
+	// runEpics will then try to read sprint-tasks-epic-b.md and fail (expected).
+
+	cfg := &config.Config{ProjectRoot: tmpDir}
+	cmd := newTestCmd()
+
+	err := runEpics(cmd, cfg)
+	if err == nil {
+		t.Fatal("expected error (no per-epic file for epic-b after scan), got nil")
+	}
+	// Verify it reached epic-b (epic-a was scanned as completed, epic-b is current).
+	if !strings.Contains(err.Error(), "epic-b") {
+		t.Errorf("error should reference epic-b, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "read per-epic tasks") {
+		t.Errorf("error should be about reading per-epic tasks, got: %v", err)
+	}
 }
 
 // TestBuildCLIFlags_ModelFlag covers --model flag wiring to CLIFlags.ModelExecute.

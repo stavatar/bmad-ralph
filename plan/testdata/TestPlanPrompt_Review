@@ -11,10 +11,17 @@ The following documents were used to generate the plan:
 
 FR1: User login
 
+
+Read ALL input documents listed above BEFORE starting the review.
+
 ## Generated Plan
 
 - [ ] Implement user login
   source: prd.md#FR1
+
+## Spec Anchoring
+
+IMPORTANT: Evaluate the plan against the INPUT DOCUMENTS above — the original PRD, architecture, and tech-spec. Do NOT rely on previous review feedback or issues from prior cycles. Every review must be an independent assessment against the source specifications.
 
 ## Review Checklist
 
@@ -24,7 +31,7 @@ Evaluate the generated plan against these criteria:
 2. **Granularity** — Tasks are atomic. Apply these measurable rules:
    - File count: task touches ≤ 3 files (ideally 1–2); more = bundle
    - AC count: task references ≤ 3 ACs; more = over-scoped
-   - Bundle detection: implementation + unit tests in same package = OK; implementation + config changes + a different module = bundle, split
+   - Bundle detection: implementation + unit tests in the same module = OK; implementation + config changes + a different module = bundle, split
    - "and" connecting changes in different files or layers = bundle signal
    - Vagueness: task description has no concrete file or function names = not self-contained
 3. **Source References** — Every task has a `source:` field with real file names from typed headers above
@@ -41,7 +48,7 @@ When issues are found, format each item precisely so the planner can act on it:
 **Bundle detection:**
 ```
 ISSUES:
-- Task "Implement config loading and wire CLI flag" bundles 2 concerns; split into (1) add `PlanMode` field + defaults in `config/config.go` with unit tests, (2) wire `--plan-mode` flag in `cmd/ralph/plan.go`
+- Task "Implement config loading and wire CLI flag" bundles 2 concerns; split into (1) add config field with defaults and unit tests, (2) wire CLI flag in the command module
 ```
 
 **Vagueness:**
@@ -53,7 +60,7 @@ ISSUES:
 **Over-scoped:**
 ```
 ISSUES:
-- Task references 5 ACs spanning runner/, config/, and cmd/; split into tasks of ≤ 3 ACs each within a single package boundary
+- Task references 5 ACs spanning 3 modules; split into tasks of ≤ 3 ACs each within a single module boundary
 ```
 
 ## Response Format
@@ -71,11 +78,13 @@ WRONG (these are NOT valid OK responses):
 - `` `OK` `` ← code fence around OK is forbidden
 - `OK, minor issues aside` ← any qualifier is forbidden
 
-2. If issues are found:
+2. If issues are found — each issue MUST have a severity tag:
 ```
 ISSUES:
-- <description of issue 1>
-- <description of issue 2>
+- [CRITICAL] <description> — breaks the build or makes tasks unimplementable
+- [HIGH] <description> — significant gap (missing FR, wrong interface, cross-epic conflict)
+- [MEDIUM] <description> — moderate concern (missing shared_files, granularity, framework mismatch)
+- [LOW] <description> — cosmetic or stylistic (description wording, minor naming)
 ```
 
-Do NOT include any other text or explanation outside this format.
+Do NOT include any other text or explanation outside this format. No questions, no suggestions, no commentary.

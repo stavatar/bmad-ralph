@@ -35,6 +35,7 @@ func reviewReplacements() map[string]string {
 		"__RALPH_KNOWLEDGE__":   "",
 		"__LEARNINGS_CONTENT__": "",
 		"__SERENA_HINT__":       "",
+		"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
 	}
 }
 
@@ -86,12 +87,12 @@ func TestPrompt_Execute_WithFindings(t *testing.T) {
 		{"zero-skip policy", "Zero-Skip Policy", true},
 		{"red-green cycle", "Red-Green Cycle", true},
 		{"self-directing instruction", "sprint-tasks.md", true},
-		{"source story context instruction", "source:` field, open the referenced file", true},
-		{"source fallback on missing file", "file is missing, proceed with the task description", true},
+		{"source story context instruction", "source:`", true},
+		{"source fallback on missing file", "файл отсутствует", true},
 		{"mutation asymmetry", "Mutation Asymmetry", true},
 		{"commit on green only", "when ALL tests pass (green)", true},
-		// Format contract injection (AC #1 item 8)
-		{"format contract title", "Sprint Tasks Format Specification", true},
+		// Format contract removed — placeholder must be absent
+		{"format contract title", "Sprint Tasks Format Specification", false},
 		// Findings section present (AC #2)
 		{"findings header", "Review Findings", true},
 		{"findings instruction", "MUST FIX FIRST", true},
@@ -114,8 +115,8 @@ func TestPrompt_Execute_WithFindings(t *testing.T) {
 		// Red-green specific
 		{"red phase", "failing test", true},
 		{"green phase", "minimal code", true},
-		// Self-directing specific (FR11)
-		{"self-directing scan", "FIRST task marked", true},
+		// Self-directing scan removed — FIRST task is now injected via __TASK_CONTENT__
+		{"self-directing scan absent", "FIRST task marked", false},
 		// Mutation asymmetry specific
 		{"mutation no modify markers", "MUST NOT modify task status markers", true},
 		// Commit rules (FR8)
@@ -163,17 +164,17 @@ func TestPrompt_Execute_WithoutFindings(t *testing.T) {
 		substr  string
 		present bool
 	}{
-		// All 8 required items still present (AC #1)
+		// All required items still present (AC #1)
 		{"999-rules guardrail section", "999-Rules Guardrails", true},
 		{"ATDD instruction", "Acceptance Test-Driven Development", true},
 		{"zero-skip policy", "Zero-Skip Policy", true},
 		{"red-green cycle", "Red-Green Cycle", true},
 		{"self-directing instruction", "sprint-tasks.md", true},
-		{"source story context instruction", "source:` field, open the referenced file", true},
-		{"source fallback on missing file", "file is missing, proceed with the task description", true},
+		{"source story context instruction", "source:`", true},
+		{"source fallback on missing file", "файл отсутствует", true},
 		{"mutation asymmetry", "Mutation Asymmetry", true},
 		{"commit on green only", "when ALL tests pass (green)", true},
-		{"format contract title", "Sprint Tasks Format Specification", true},
+		{"format contract title", "Sprint Tasks Format Specification", false},
 		// No findings section (AC #3)
 		{"no findings header", "Review Findings", false},
 		{"no findings instruction", "MUST FIX FIRST", false},
@@ -208,35 +209,49 @@ func TestPrompt_Execute_WithoutFindings(t *testing.T) {
 	goldenTest(t, "TestPrompt_Execute_WithoutFindings", got)
 }
 
+// TestPrompt_Execute_FormatContract verifies __FORMAT_CONTRACT__ placeholder is removed
+// from execute.md — agents don't need sprint-tasks.md format to implement a task.
+// TaskOpen/TaskDone/GateTag still appear in Mutation Asymmetry and Commit Rules.
 func TestPrompt_Execute_FormatContract(t *testing.T) {
 	data := config.TemplateData{}
 	replacements := executeReplacements()
-	replacements["__FORMAT_CONTRACT__"] = config.SprintTasksFormat()
 
 	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
 	if err != nil {
 		t.Fatalf("AssemblePrompt error: %v", err)
 	}
 
-	if !strings.Contains(got, "Sprint Tasks Format Specification") {
-		t.Errorf("expected prompt to contain format contract title 'Sprint Tasks Format Specification'")
-	}
-
-	// Verify format contract markers from config/constants.go are present
-	markers := []struct {
+	// FORMAT_CONTRACT placeholder and its title must be absent
+	absent := []struct {
 		name   string
 		marker string
 	}{
-		{"TaskOpen marker", config.TaskOpen},
-		{"TaskDone marker", config.TaskDone},
-		{"GateTag marker", config.GateTag},
+		{"format contract placeholder", "__FORMAT_CONTRACT__"},
+		{"format contract title", "Sprint Tasks Format Specification"},
 		{"FeedbackPrefix marker", config.FeedbackPrefix},
-		{"source field syntax", "source:"},
 	}
-	for _, m := range markers {
+	for _, m := range absent {
+		t.Run(m.name, func(t *testing.T) {
+			if strings.Contains(got, m.marker) {
+				t.Errorf("prompt should NOT contain %q (FORMAT_CONTRACT removed)", m.marker)
+			}
+		})
+	}
+
+	// These markers still appear in other sections (Mutation Asymmetry, Commit Rules)
+	present := []struct {
+		name   string
+		marker string
+	}{
+		{"TaskOpen in Mutation Asymmetry", config.TaskOpen},
+		{"TaskDone in Mutation Asymmetry", config.TaskDone},
+		{"GateTag in Commit Rules", config.GateTag},
+		{"source field in workflow", "source:"},
+	}
+	for _, m := range present {
 		t.Run(m.name, func(t *testing.T) {
 			if !strings.Contains(got, m.marker) {
-				t.Errorf("assembled prompt does not contain format contract marker %q", m.marker)
+				t.Errorf("prompt should contain %q", m.marker)
 			}
 		})
 	}
@@ -264,7 +279,7 @@ func TestPrompt_Execute_WithGates(t *testing.T) {
 		{"gates GATE tag reference", "[GATE]", true},
 		// Core sections still present with gates
 		{"999-rules still present", "999-Rules Guardrails", true},
-		{"self-directing still present", "FIRST task marked", true},
+		{"self-directing scan absent", "FIRST task marked", false},
 		{"proceed section present", "No pending review findings", true},
 		// No findings section (HasFindings=false)
 		{"no findings header", "Review Findings", false},
@@ -289,7 +304,7 @@ func TestPrompt_Execute_Injection(t *testing.T) {
 		HasFindings: true,
 	}
 	replacements := executeReplacements()
-	replacements["__FORMAT_CONTRACT__"] = dangerousContent
+	replacements["__RALPH_KNOWLEDGE__"] = dangerousContent
 	replacements["__FINDINGS_CONTENT__"] = "finding with {{.Exploit}} attempt"
 
 	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
@@ -349,12 +364,14 @@ func TestPrompt_Review(t *testing.T) {
 		{"finding field reasoning", "**Reasoning**", true},
 		{"finding field recommendation", "**Recommendation**", true},
 		{"finding fields mandatory", "All 5 fields are mandatory", true},
-		// Sub-agent names via file paths (AC1 orchestration)
-		{"sub-agent quality path", "runner/prompts/agents/quality.md", true},
-		{"sub-agent implementation path", "runner/prompts/agents/implementation.md", true},
-		{"sub-agent simplification path", "runner/prompts/agents/simplification.md", true},
-		{"sub-agent design-principles path", "runner/prompts/agents/design-principles.md", true},
-		{"sub-agent test-coverage path", "runner/prompts/agents/test-coverage.md", true},
+		// Sub-agent prompts injected inline — no disk file references (AC1 orchestration)
+		{"sub-agent quality injected", "Agent 1: quality", true},
+		{"sub-agent implementation injected", "Agent 2: implementation", true},
+		{"sub-agent simplification injected", "Agent 3: simplification", true},
+		{"sub-agent design-principles injected", "Agent 4: design-principles", true},
+		{"sub-agent test-coverage injected", "Agent 5: test-coverage", true},
+		{"no disk file reference quality", "runner/prompts/agents/quality.md", false},
+		{"no disk file reference implementation", "runner/prompts/agents/implementation.md", false},
 		// Placeholder replaced
 		{"no task placeholder", "__TASK_CONTENT__", false},
 		// Task content injected
@@ -710,13 +727,13 @@ func TestPrompt_Execute_KnowledgeSections(t *testing.T) {
 	}{
 		{"distilled knowledge section", "Distilled Knowledge", true},
 		{"distilled content injected", "Distilled testing patterns here", true},
-		{"recent learnings section", "Recent Learnings", true},
+		{"recent learnings section", "Недавние знания", true},
 		{"learnings content injected", "Recent learning about assertions", true},
 		{"self-review section present", "Self-Review", true},
 		{"self-review instruction", "Re-read the top 5 most recent learnings", true},
 		{"no knowledge placeholder", "__RALPH_KNOWLEDGE__", false},
 		{"no learnings placeholder", "__LEARNINGS_CONTENT__", false},
-		// Ordering: distilled BEFORE learnings BEFORE guardrails
+		// Ordering: learnings BEFORE distilled BEFORE guardrails (learnings in primacy zone)
 		{"guardrails still present", "999-Rules Guardrails", true},
 	}
 	for _, c := range checks {
@@ -731,15 +748,15 @@ func TestPrompt_Execute_KnowledgeSections(t *testing.T) {
 		})
 	}
 
-	// Verify ordering: distilled → learnings → guardrails
+	// Verify ordering: learnings → distilled → guardrails (learnings in primacy zone after task)
+	idxLearnings := strings.Index(got, "Недавние знания")
 	idxDistilled := strings.Index(got, "Distilled Knowledge")
-	idxLearnings := strings.Index(got, "Recent Learnings")
 	idxGuardrails := strings.Index(got, "999-Rules Guardrails")
-	if idxDistilled >= idxLearnings {
-		t.Errorf("Distilled Knowledge (at %d) should come BEFORE Recent Learnings (at %d)", idxDistilled, idxLearnings)
+	if idxLearnings >= idxDistilled {
+		t.Errorf("Recent Learnings (at %d) should come BEFORE Distilled Knowledge (at %d)", idxLearnings, idxDistilled)
 	}
-	if idxLearnings >= idxGuardrails {
-		t.Errorf("Recent Learnings (at %d) should come BEFORE 999-Rules Guardrails (at %d)", idxLearnings, idxGuardrails)
+	if idxDistilled >= idxGuardrails {
+		t.Errorf("Distilled Knowledge (at %d) should come BEFORE 999-Rules Guardrails (at %d)", idxDistilled, idxGuardrails)
 	}
 
 	goldenTest(t, "TestPrompt_Execute_KnowledgeSections", got)
@@ -809,7 +826,7 @@ func TestPrompt_Execute_NoKnowledge(t *testing.T) {
 		{"no learnings placeholder", "__LEARNINGS_CONTENT__", false},
 		{"no self-review", "Self-Review", false},
 		{"guardrails present", "999-Rules Guardrails", true},
-		{"format contract present", "Sprint Tasks Format", true},
+		{"format contract absent", "Sprint Tasks Format", false},
 	}
 	for _, c := range checks {
 		t.Run(c.name, func(t *testing.T) {
@@ -831,6 +848,7 @@ func TestPrompt_Review_KnowledgeSections(t *testing.T) {
 		"__TASK_CONTENT__":      "Implement feature X",
 		"__RALPH_KNOWLEDGE__":   "Distilled review patterns",
 		"__LEARNINGS_CONTENT__": "Recent review learning",
+		"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
 	}
 
 	got, err := config.AssemblePrompt(reviewTemplate, data, replacements)
@@ -872,6 +890,7 @@ func TestPrompt_Review_NoLearningsContent(t *testing.T) {
 		"__TASK_CONTENT__":      "Review task",
 		"__RALPH_KNOWLEDGE__":   "Some rules",
 		"__LEARNINGS_CONTENT__": "", // H7: review overrides to empty
+		"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
 	}
 
 	got, err := config.AssemblePrompt(reviewTemplate, data, replacements)
@@ -897,6 +916,7 @@ func TestPrompt_Review_InvariantUpdated(t *testing.T) {
 		"__TASK_CONTENT__":      "Review task",
 		"__RALPH_KNOWLEDGE__":   "",
 		"__LEARNINGS_CONTENT__": "",
+		"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
 	}
 
 	got, err := config.AssemblePrompt(reviewTemplate, data, replacements)

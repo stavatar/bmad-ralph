@@ -1,50 +1,25 @@
 # Interfaces & Dependency Injection
 
-## Key Interfaces (defined in consumer packages)
+## Runner Package Interfaces
+- `GitClient` — HeadCommit, HealthCheck, DiffStat, ShowFile
+- `SessionRunner` — Run(ctx, opts) → (SessionResult, error)
+- `GatePrompter` — Prompt(taskText) → (GateDecision, error)
+- `KnowledgeWriter` — WriteNewLessons, ValidateNewLessons, BudgetCheck
+- `ReviewFunc` — func(ctx, Runner, task, iteration) → (string, error)
+- `SleepFunc` — func(time.Duration) for testability
 
-### runner.GitClient (runner/git.go)
-```go
-type GitClient interface {
-    HealthCheck() error
-    HeadCommit() (string, error)
-    RestoreClean() error
-}
-```
-- Real: `ExecGitClient` (runner/git.go)
-- Mock: `MockGitClient` (internal/testutil/mock_git.go)
+## Plan Package Interfaces  
+- `SessionRunner` — same pattern as runner but for plan sessions
+- `PatchFn` — func(spec, plan string) (string, SessionMetrics, error) — patch closure
 
-### runner.CodeIndexerDetector (runner/serena.go)
-```go
-type CodeIndexerDetector interface {
-    Available() bool
-    PromptHint() string
-}
-```
-- Real: `SerenaMCPDetector` — checks .mcp.json for serena
-- Noop: `NoOpCodeIndexerDetector`
+## Injection Pattern
+- Interfaces defined in consumer package
+- Production implementations in same or dependency package
+- Test: inject mocks/fakes via struct fields
+- Runner struct fields: GitClient, SessionRunner, GatePrompter, ReviewFn, SleepFn
+- Plan: function parameters + PlanOpts struct + closures for PatchFn
 
-### runner.KnowledgeWriter (runner/knowledge.go)
-```go
-type KnowledgeWriter interface {
-    WriteProgress(data ProgressData) error
-    ValidateNewLessons(data LessonsData) error
-}
-```
-- Real: `FileKnowledgeWriter` (runner/knowledge_write.go)
-- Noop: `NoOpKnowledgeWriter`
-
-## Runner Injectable Fields
-Runner uses function/struct fields for testability:
-- `ReviewFn`: `func(cfg *config.Config, ...) (ReviewResult, error)` — code review
-- `GatePromptFn`: `func(taskText string, ...) (config.GateDecision, error)` — human gate
-- `EmergencyGatePromptFn`: same signature, emergency variant
-- `ResumeExtractFn`: `func(cfg *config.Config, ...) error` — resume extraction
-- `DistillFn`: `func(cfg *config.Config, ...) error` — knowledge distillation
-- `SleepFn`: `func(time.Duration)` — for testing time-dependent code
-- `Metrics`: `*MetricsCollector` — nil = no-op (nil-safe injectable pattern)
-- `Similarity`: `*SimilarityDetector` — nil = disabled
-
-## Test Mocks (runner/test_helpers_test.go)
-- `trackingGatePrompt`: records calls + task texts
-- `sequenceGatePrompt`: returns pre-defined sequence of decisions
-- `trackingSleep`: records sleep durations
+## Key Design Decisions
+- No DI framework — manual injection via struct fields and function parameters
+- Closures capture dependencies (e.g., PatchFn closes over session runner)
+- Config passed by pointer, never mutated

@@ -199,7 +199,83 @@ development_status:
   16-1-ralph-replan: review
   16-2-ralph-init: review
 
+  # ═══════════════════════════════════════════════════════════════
+  # ALIGNMENT PRD — docs/prd-alignment.md + docs/architecture-alignment.md
+  # Приведение кодовой базы в соответствие с final-architecture-analysis
+  # Epics: docs/epics-alignment.md
+  # ═══════════════════════════════════════════════════════════════
+
+  # Epic AL-1: Foundation (3 stories — DAG, Counter, Parser)
+  epic-al-1: in-progress
+  al-1-1-dag-toposort: ready-for-dev
+  al-1-2-fr-counter: ready-for-dev
+  al-1-3-epic-plan-parser: ready-for-dev
+  epic-al-1-retrospective: optional
+
+  # Epic AL-2: Two-Phase Planning (3 stories — Pool, Prompts, Flow)
+  epic-al-2: in-progress
+  al-2-1-worker-pool: ready-for-dev
+  al-2-2-phase-prompts: ready-for-dev
+  al-2-3-two-phase-plan-flow: ready-for-dev
+  epic-al-2-retrospective: optional
+
+  # Epic AL-3: Wave Execution & Housekeeping (3 stories — State, Orchestrator, Docs)
+  epic-al-3: in-progress
+  al-3-1-epic-state: ready-for-dev
+  al-3-2-epic-orchestrator: ready-for-dev
+  al-3-3-housekeeping: ready-for-dev
+  epic-al-3-retrospective: optional
+
 # Growth Decision (Story 15.2)
 # Based on plan-quality-metrics research: proceed with Growth features
 # Condition: Story 15.1 acceptance test passes + L1 thresholds met
 growth_decision: proceed
+
+  # ═══════════════════════════════════════════════════════════════
+  # PLANNER v3 — docs/prd-planner-v3.md + docs/sprint-artifacts/tech-spec-planner-v3.md
+  # Детерминистическая валидация, smart flow, observability, interleaved execution
+  # Epics: docs/epics-planner-v3.md (5 эпиков, 23 стори, 35 FR)
+  # ═══════════════════════════════════════════════════════════════
+
+  # Epic v3-1: Deterministic Validation & Config Foundation (5 stories, FR8-12/18/38)
+  epic-v3-1: done
+  v3-1-1-validate-epic-plan: done
+  v3-1-2-validate-tasks-plan: done
+  v3-1-3-validation-integration: done
+  v3-1-4-config-fields-defaults: done
+  v3-1-5-reasoning-level-session: done
+  epic-v3-1-retrospective: optional
+
+  # Epic v3-2: Smart Planning Flow with Patch (5 stories, FR1-2/13-17/43)
+  epic-v3-2: done
+  v3-2-1-run-phase-dry-cycle: done
+  v3-2-2-spec-anchoring: done
+  v3-2-3-patch-prompts: done
+  v3-2-4-wire-patch: done
+  v3-2-5-prompt-minimization: done
+  epic-v3-2-retrospective: optional
+
+  # Epic v3-3: Exhaustive Observability (4 stories, FR28-33/36-37)
+  epic-v3-3: done
+  v3-3-1-phase-result-run-metrics: done
+  v3-3-2-structural-metrics: done
+  v3-3-3-jsonl-export-prompt-hash: done
+  v3-3-4-terminal-summary-metrics-cli: done
+  epic-v3-3-retrospective: optional
+
+  # Epic v3-4: Interleaved Execution (7 stories, FR21-27/40-42/45)
+  epic-v3-4: done
+  v3-4-1-knowledge-package: done
+  v3-4-2-knowledge-bridge: done
+  v3-4-3-code-context: done
+  v3-4-4-generate-wave: done
+  v3-4-5-wave-loop: done
+  v3-4-6-wave-failure-recovery: done
+  v3-4-7-interleaved-cli-flags: done
+  epic-v3-4-retrospective: optional
+
+  # Epic v3-5: Production Readiness (2 stories, FR44)
+  epic-v3-5: done
+  v3-5-1-legacy-artifact-detection: done
+  v3-5-2-integration-tests: done
+  epic-v3-5-retrospective: optional

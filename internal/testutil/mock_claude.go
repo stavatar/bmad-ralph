@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // ScenarioStep defines a single mock Claude CLI response in a test scenario.
@@ -54,6 +55,21 @@ type mockResultMessage struct {
 	Usage     map[string]int `json:"usage,omitempty"`
 }
 
+// acquireCounterLock spins until it creates lockPath exclusively (O_CREATE|O_EXCL).
+// This serializes concurrent mock processes accessing the shared step counter.
+func acquireCounterLock(lockPath string) {
+	for i := 0; i < 5000; i++ { // 5 second timeout
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			f.Close()
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	fmt.Fprintf(os.Stderr, "mock_claude: failed to acquire counter lock after 5s\n")
+	os.Exit(1)
+}
+
 // RunMockClaude is the self-reexec handler for mock Claude subprocess behavior.
 // Returns false if MOCK_CLAUDE_SCENARIO env var is empty (normal test execution).
 // When acting as mock, calls os.Exit and never returns.
@@ -89,17 +105,23 @@ func RunMockClaude() bool {
 		os.Exit(1)
 	}
 
+	// Acquire counter lock for atomic read-increment (prevents races with concurrent RunPool goroutines).
+	lockPath := filepath.Join(stateDir, "counter.lock")
+	acquireCounterLock(lockPath)
+
 	// Read step counter (0 if file missing; fail on other read errors)
 	stepNum := 0
 	counterPath := filepath.Join(stateDir, "counter")
 	counterData, err := os.ReadFile(counterPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		os.Remove(lockPath)
 		fmt.Fprintf(os.Stderr, "mock_claude: read counter: %v\n", err)
 		os.Exit(1)
 	}
 	if err == nil {
 		stepNum, err = strconv.Atoi(string(counterData))
 		if err != nil {
+			os.Remove(lockPath)
 			fmt.Fprintf(os.Stderr, "mock_claude: parse counter: %v\n", err)
 			os.Exit(1)
 		}
@@ -107,9 +129,18 @@ func RunMockClaude() bool {
 
 	// Bounds check
 	if stepNum >= len(scenario.Steps) {
+		os.Remove(lockPath)
 		fmt.Fprintf(os.Stderr, "mock_claude: step %d: beyond scenario (has %d steps)\n", stepNum, len(scenario.Steps))
 		os.Exit(1)
 	}
+
+	// Increment counter and release lock before processing step.
+	if err := os.WriteFile(counterPath, []byte(strconv.Itoa(stepNum+1)), 0644); err != nil {
+		os.Remove(lockPath)
+		fmt.Fprintf(os.Stderr, "mock_claude: write counter: %v\n", err)
+		os.Exit(1)
+	}
+	os.Remove(lockPath)
 
 	step := scenario.Steps[stepNum]
 
@@ -193,12 +224,6 @@ func RunMockClaude() bool {
 				os.Exit(1)
 			}
 		}
-	}
-
-	// Increment counter
-	if err := os.WriteFile(counterPath, []byte(strconv.Itoa(stepNum+1)), 0644); err != nil {
-		fmt.Fprintf(os.Stderr, "mock_claude: write counter: %v\n", err)
-		os.Exit(1)
 	}
 
 	os.Exit(step.ExitCode)

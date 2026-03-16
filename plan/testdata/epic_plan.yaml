@@ -1,0 +1,13 @@
+epics:
+  - id: "auth-system"
+    title: "Authentication System"
+    depends_on: []
+    shared_files: ["config/config.go"]
+  - id: "user-api"
+    title: "User API endpoints"
+    depends_on: ["auth-system"]
+    shared_files: ["config/config.go", "runner/runner.go"]
+  - id: "admin-panel"
+    title: "Admin Panel"
+    depends_on: ["auth-system", "user-api"]
+    shared_files: []

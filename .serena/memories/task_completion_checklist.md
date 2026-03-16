@@ -1,17 +1,29 @@
 # Task Completion Checklist
 
-After completing any code change:
+After completing any coding task, verify:
 
-1. **Format**: `"/mnt/c/Program Files/Go/bin/go.exe" fmt ./...`
-2. **Vet**: `"/mnt/c/Program Files/Go/bin/go.exe" vet ./...`
-3. **Test**: `"/mnt/c/Program Files/Go/bin/go.exe" test ./...`
-4. **Line endings**: verify with `file <changed-files>` — no CRLF
-5. **Doc comments**: re-read ALL doc comments on modified functions, verify each claim
-6. **Error wrapping**: grep function for ALL `return err` lines, verify each wraps
-7. **Return values**: no uncaptured return values (`_ =` with comment if intentional)
+## Code Quality
+- [ ] `C:/Go/bin/go.exe fmt ./...` — all files formatted
+- [ ] `C:/Go/bin/go.exe build ./...` — compiles without errors
+- [ ] `C:/Go/bin/go.exe test ./...` — all tests pass
+- [ ] Error wrapping follows `fmt.Errorf("pkg: op: %w", err)` pattern
+- [ ] Doc comments match actual behavior (especially after refactoring)
+- [ ] No unused variables, imports, or dead code
+- [ ] No `_` discards on return values that should be checked
 
-After code review:
-1. Update `.claude/rules/<topic>.md` with new patterns
-2. Update `.claude/rules/wsl-ntfs.md` if WSL-specific patterns found
-3. Update `memory/MEMORY.md` with project status
-4. Update `.claude/violation-tracker.md` with violation counts
+## Testing
+- [ ] New code has corresponding tests
+- [ ] Table-driven tests for multiple scenarios
+- [ ] Error paths tested with message content verification
+- [ ] Golden files updated if prompts changed (`-update` flag)
+- [ ] Coverage maintained >80% for runner and config packages
+
+## Architecture
+- [ ] No circular dependencies between packages
+- [ ] Interfaces in consumer package
+- [ ] No `os.Exit` outside `cmd/ralph/`
+- [ ] Config not mutated after initial parse
+
+## Platform
+- [ ] Line endings are LF (hook auto-fixes, but verify with `file <name>`)
+- [ ] Paths use `filepath.Join` not string concatenation

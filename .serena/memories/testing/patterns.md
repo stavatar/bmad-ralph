@@ -1,36 +1,22 @@
-# Testing Patterns
+# Testing Patterns Summary
 
-## Go Binary
-All test/build commands use: `"/mnt/c/Program Files/Go/bin/go.exe"`
-But gopls uses native Linux go at `~/.local/bin/go` (GOROOT=~/.local/go)
+## ~142 patterns from code reviews across 45 stories
 
-## Test Naming
-`Test<Type>_<Method>_<Scenario>` — "Type" = real Go type or exported var name
-Example: `TestConfig_Validate_MissingStoriesDir`, `TestRunner_Execute_HappyPath`
+See `.claude/rules/go-testing-patterns.md` for the full index pointing to 7 topic files:
+1. `test-naming-structure.md` — 12 rules (naming, table-driven structure)
+2. `test-error-patterns.md` — 11 rules (error wrapping, unwrapping, platform-specific)
+3. `test-assertions-base.md` — 23 rules (counts, substrings, symmetric checks)
+4. `test-assertions-prompt.md` — 12 rules (scope guards, constraints, discriminating asserts)
+5. `test-mocks-infra.md` — 22 rules (mocks, fixtures, CLI testing)
+6. `code-quality-patterns.md` — 48 rules (doc comments, error wrapping, DRY, sentinels)
+7. `test-templates-review.md` — 14 rules (template testing, review process)
 
-## Core Patterns
-- Table-driven by default, Go stdlib assertions (no testify)
-- `t.TempDir()` for filesystem isolation
-- `errors.As(err, &target)` not type assertions
-- Error tests verify message via `strings.Contains`
-- Golden files: `testdata/TestName.golden` with `-update` flag
-- Coverage targets: runner and config >80%
-
-## Mock Claude (self-reexec pattern)
-1. TestMain checks env var → dispatches to `testutil.RunMockClaude()`
-2. Test sets `config.ClaudeCommand = os.Args[0]` + env var
-3. Mock reads scenario JSON, returns canned responses
-4. `testutil.SetupMockClaude(t, scenarios)` wires it up
-5. `testutil.ReadInvocationArgs(t, dir)` verifies prompt/flags
-
-## Test File Organization
-- `*_test.go`: unit tests per file
-- `*_integration_test.go`: multi-component tests
-- `test_helpers_test.go`: shared mocks and helpers (package-level)
-- `testmain_test.go`: TestMain for self-reexec dispatch
-
-## WSL/NTFS Test Issues
-- `os.MkdirAll` on nonexistent root succeeds on WSL — use file-as-directory trick
-- Broken symlinks may not work on WSL/NTFS — use `t.Skipf`
-- File-as-directory errors differ: "is a directory" (Linux) vs "Incorrect function." (Windows)
-- Use file path in assertion instead of OS-specific message
+## Most Critical Rules
+- Test names: `Test<Type>_<Method>_<Scenario>`
+- Error tests: verify message content via `strings.Contains`
+- `errors.As` not type assertions
+- Count: `strings.Count >= N` not just `Contains`
+- Never discard return values
+- `t.Errorf`/`t.Fatalf`, never `t.Logf`
+- Table-driven: no standalone duplicates
+- Doc comments must match code after every change

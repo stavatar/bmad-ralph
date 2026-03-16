@@ -58,6 +58,13 @@ workflow_status:
         completed_date: "2026-02-25"
         output: "docs/validation-report-prd-2026-02-25.md"
 
+      - id: "prd-planner-v3"
+        status: "completed"
+        agent: "pm"
+        command: "/bmad:bmm:agents:pm"
+        completed_date: "2026-03-13"
+        output: "docs/prd-planner-v3.md"
+
       - id: "create-ux-design"
         status: "conditional"
         condition: "if_has_ui"
@@ -104,11 +111,18 @@ workflow_status:
         output: "docs/project-context.md"
 
       - id: "implementation-readiness"
-        status: "docs/implementation-readiness-report-2026-02-25.md"
+        status: "docs/implementation-readiness-report-2026-03-11.md"
         agent: "architect"
         command: "/bmad:bmm:workflows:workflow-status"
-        completed_date: "2026-02-25"
-        output: "docs/implementation-readiness-report-2026-02-25.md"
+        completed_date: "2026-03-11"
+        output: "docs/implementation-readiness-report-2026-03-11.md"
+
+      - id: "implementation-readiness-planner-v3"
+        status: "completed"
+        agent: "pm"
+        command: "/bmad:bmm:workflows:implementation-readiness"
+        completed_date: "2026-03-13"
+        output: "docs/implementation-readiness-report-planner-v3-2026-03-13.md"
 
   phase_3_implementation:
     name: "Implementation"

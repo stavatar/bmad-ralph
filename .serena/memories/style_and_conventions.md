@@ -3,32 +3,40 @@
 ## Naming
 - **Interfaces**: defined in consumer package (`GitClient` in `runner/`, not `git/`)
 - **Sentinel errors**: `var ErrNoTasks = errors.New("no tasks")`
-- **Error wrapping**: `fmt.Errorf("pkg: op: %w", err)` — ALL returns in a function
+- **Error wrapping**: `fmt.Errorf("pkg: op: %w", err)` — ALL returns in function, not just some
 - **Tests**: `Test<Type>_<Method>_<Scenario>` — "Type" = real Go type or exported var name
 - **Golden files**: `testdata/TestName.golden`
+- **Constants**: grouped `const (...)` blocks, exported when needed for test assertions
+
+## Error Handling
+- `errors.As(err, &target)` not type assertions — project standard
+- Error tests MUST verify message content via `strings.Contains`
+- All error return paths need dedicated test cases
+- Double-wrap prevention: callee wraps → caller passes through
 
 ## Testing
 - Table-driven by default, Go stdlib assertions (no testify)
-- `t.TempDir()` for filesystem isolation
-- `errors.As(err, &target)` not type assertions
-- Error tests MUST verify message content via `strings.Contains`
-- Coverage targets: runner and config >80%
+- `t.TempDir()` for isolation
+- Golden files with `-update` flag
 - Mock Claude: scenario-based JSON via `config.ClaudeCommand`
-- Self-reexec pattern for subprocess mocking (TestMain + env var)
+- Coverage: runner and config >80%
+- `t.Errorf`/`t.Fatalf` in assertions, NEVER `t.Logf`
+- Never discard return values with `_`
 
-## Code Quality
-- No unnecessary dependencies (only 3 direct deps, new deps require justification)
-- `strings.ReplaceAll` over `strings.Replace(s, old, new, -1)`
-- Group related constants into `const (...)` block
-- `filepath.Join` not string concatenation for paths
-- Run `go fmt` after editing Go files
+## Prompts (LLM)
+- Two-stage assembly: text/template (Stage 1) → strings.Replace placeholders (Stage 2)
+- Embedded via `go:embed` in prompt.go files
+- Conditional blocks: `{{if .Field}}...{{end}}`
+- Placeholders: `__PLACEHOLDER__` pattern for Stage 2 injection
 
-## Error Handling
-- Packages return errors, never `os.Exit` (exit codes only in `cmd/ralph/`)
-- `errors.As` for type checking, `errors.Is` for sentinel checking
-- Multi-layer wrapping with distinct prefixes per layer
+## Go Module
+- `go 1.25` in go.mod
+- Only 3 direct deps: cobra, yaml.v3, fatih/color
+- `go mod tidy` after any import changes
 
-## Doc Comments
-- Must match code after EVERY change
-- Verify "all"/"every" assertions exhaustively
-- Update immediately when function behavior changes
+## File Organization
+- Production code: `<package>/<name>.go`
+- Tests: `<package>/<name>_test.go`
+- Prompts: `<package>/prompts/<name>.md`
+- Golden files: `<package>/testdata/<TestName>.golden`
+- Integration tests: `<package>/<name>_integration_test.go`

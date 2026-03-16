@@ -3,15 +3,18 @@ package main
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/bmad-ralph/bmad-ralph/config"
-	"github.com/bmad-ralph/bmad-ralph/runner"
-	"github.com/fatih/color"
-	"github.com/spf13/cobra"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/bmad-ralph/bmad-ralph/config"
+	"github.com/bmad-ralph/bmad-ralph/plan"
+	"github.com/bmad-ralph/bmad-ralph/runner"
+	"github.com/fatih/color"
+	"github.com/spf13/cobra"
 )
 
 var runCmd = &cobra.Command{
@@ -30,6 +33,7 @@ func init() {
 	runCmd.Flags().String("model", "", "Override Claude model for execute")
 	runCmd.Flags().Bool("always-extract", false, "Extract knowledge after every execute")
 	runCmd.Flags().Bool("serena-sync", false, "Enable Serena memory sync after run")
+	runCmd.Flags().Bool("epics", false, "Execute epics in wave order from epic_plan.md")
 }
 func runRun(cmd *cobra.Command, args []string) error {
 	flags := buildCLIFlags(cmd)
@@ -37,6 +41,12 @@ func runRun(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("ralph: load config: %w", err)
 	}
+
+	// Epic orchestration mode.
+	if epics, _ := cmd.Flags().GetBool("epics"); epics {
+		return runEpics(cmd, cfg)
+	}
+
 	cfg.RunID = generateRunID()
 	metrics, runErr := runner.Run(cmd.Context(), cfg)
 	if metrics != nil {
@@ -160,6 +170,141 @@ func generateRunID() string {
 	b[6] = (b[6] & 0x0f) | 0x40 // version 4
 	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// runEpics orchestrates epic execution in wave order from epic_plan.md.
+// It reads the epic plan, topologically sorts dependencies, recovers state,
+// and executes each epic sequentially via runner.Run.
+func runEpics(cmd *cobra.Command, cfg *config.Config) error {
+	ctx := cmd.Context()
+
+	// Read epic_plan.md.
+	epicPlanPath := filepath.Join(cfg.ProjectRoot, "docs", "epic_plan.md")
+	content, err := os.ReadFile(epicPlanPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &config.ExitCodeError{Code: exitFatal, Message: "ralph: run epics: epic_plan.md not found: run `ralph plan` first"}
+		}
+		return fmt.Errorf("ralph: run epics: read epic plan: %w", err)
+	}
+
+	_, dag, err := plan.ParseEpicPlan(content)
+	if err != nil {
+		return fmt.Errorf("ralph: run epics: parse epic plan: %w", err)
+	}
+
+	waves, err := plan.TopoSort(dag)
+	if err != nil {
+		return fmt.Errorf("ralph: run epics: toposort: %w", err)
+	}
+
+	// Collect all epic IDs in wave order for scan fallback.
+	var allEpicIDs []string
+	for _, wave := range waves {
+		allEpicIDs = append(allEpicIDs, wave...)
+	}
+
+	// State recovery.
+	statePath := filepath.Join(cfg.ProjectRoot, "docs", "epic-state.json")
+	state, err := plan.LoadState(statePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			state = &plan.EpicState{Version: 1, Status: "in_progress"}
+		} else if errors.Is(err, plan.ErrCorruptedState) {
+			fmt.Fprintf(os.Stderr, "WARNING: corrupted epic state, scanning progress...\n")
+			currentEpic, completed, scanErr := plan.ScanEpicProgress(cfg.ProjectRoot, allEpicIDs)
+			if scanErr != nil {
+				return fmt.Errorf("ralph: run epics: scan progress: %w", scanErr)
+			}
+			state = &plan.EpicState{
+				Version:     1,
+				CurrentEpic: currentEpic,
+				Completed:   completed,
+				Status:      "in_progress",
+			}
+		} else {
+			return fmt.Errorf("ralph: run epics: load state: %w", err)
+		}
+	}
+
+	// Execute epics in wave order.
+	for waveIdx, wave := range waves {
+		for _, epicID := range wave {
+			if isEpicCompleted(epicID, state, cfg.ProjectRoot) {
+				continue
+			}
+
+			// Copy sprint-tasks-{epicID}.md -> sprint-tasks.md (AC-4).
+			perEpicPath := filepath.Join(cfg.ProjectRoot, fmt.Sprintf("sprint-tasks-%s.md", epicID))
+			tasksPath := filepath.Join(cfg.ProjectRoot, "sprint-tasks.md")
+
+			data, readErr := os.ReadFile(perEpicPath)
+			if readErr != nil {
+				return fmt.Errorf("ralph: run epics: read per-epic tasks %q: %w", epicID, readErr)
+			}
+			if writeErr := os.WriteFile(tasksPath, data, 0644); writeErr != nil {
+				return fmt.Errorf("ralph: run epics: write sprint-tasks: %w", writeErr)
+			}
+
+			// Generate new RunID per epic (AC-10).
+			cfg.RunID = generateRunID()
+
+			// Execute the epic via runner.Run (AC-6).
+			metrics, runErr := runner.Run(ctx, cfg)
+			if metrics != nil {
+				writeRunReport(cfg, metrics)
+				fmt.Fprintln(cmd.OutOrStdout(), formatSummary(metrics, cfg))
+			}
+			if runErr != nil {
+				return fmt.Errorf("ralph: run epics: epic %q: %w", epicID, runErr)
+			}
+
+			// Copy sprint-tasks.md -> sprint-tasks-{epicID}.md (AC-5).
+			updatedData, readErr := os.ReadFile(tasksPath)
+			if readErr != nil {
+				return fmt.Errorf("ralph: run epics: read updated tasks: %w", readErr)
+			}
+			if writeErr := os.WriteFile(perEpicPath, updatedData, 0644); writeErr != nil {
+				return fmt.Errorf("ralph: run epics: write per-epic tasks: %w", writeErr)
+			}
+
+			// Update and save state (AC-5).
+			state.Completed = append(state.Completed, epicID)
+			state.Wave = waveIdx + 1
+			state.CurrentEpic = ""
+			if saveErr := plan.SaveState(statePath, state); saveErr != nil {
+				return fmt.Errorf("ralph: run epics: save state: %w", saveErr)
+			}
+
+			// Cleanup review-findings.md (AC-5).
+			findingsPath := filepath.Join(cfg.ProjectRoot, "review-findings.md")
+			if rmErr := os.Remove(findingsPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("ralph: run epics: remove findings: %w", rmErr)
+			}
+		}
+	}
+
+	state.Status = "completed"
+	if saveErr := plan.SaveState(statePath, state); saveErr != nil {
+		return fmt.Errorf("ralph: run epics: save final state: %w", saveErr)
+	}
+
+	return nil
+}
+
+// isEpicCompleted checks if an epic is already completed based on state or file content.
+func isEpicCompleted(epicID string, state *plan.EpicState, projectRoot string) bool {
+	for _, c := range state.Completed {
+		if c == epicID {
+			return true
+		}
+	}
+	// Fallback: check per-epic file.
+	data, err := os.ReadFile(filepath.Join(projectRoot, fmt.Sprintf("sprint-tasks-%s.md", epicID)))
+	if err != nil {
+		return false
+	}
+	return !strings.Contains(string(data), config.TaskOpen)
 }
 
 // buildCLIFlags converts Cobra flag values to config.CLIFlags.

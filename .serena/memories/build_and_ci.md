@@ -1,28 +1,57 @@
-# Build & CI
+# Build, Test & CI Commands
 
-## Makefile Targets
-- `make build` → `go build -o ralph ./cmd/ralph`
-- `make test` → `go test ./...`
-- `make lint` → `golangci-lint run`
-- `make clean` → `rm -f ralph`
+## Build
+```bash
+# Build binary (from project root)
+C:/Go/bin/go.exe build -o ralph ./cmd/ralph
+# or via Makefile
+make build
+```
 
-## CI: GitHub Actions (.github/workflows/ci.yml)
-- Go 1.25 matrix
-- golangci-lint v2 (7 linters) — NOT available in WSL, only CI
-- Runs on push/PR
+## Test
+```bash
+# Run all tests
+C:/Go/bin/go.exe test ./...
 
-## Release: goreleaser v2 (.goreleaser.yaml)
-- Platforms: linux/darwin, amd64/arm64
-- CGO_ENABLED=0
-- Binary name: ralph
+# Run specific package tests
+C:/Go/bin/go.exe test ./plan/...
+C:/Go/bin/go.exe test ./runner/...
+C:/Go/bin/go.exe test ./config/...
+C:/Go/bin/go.exe test ./cmd/ralph/...
 
-## Go Module
-- Module: `github.com/bmad-ralph/bmad-ralph`
-- go.mod: `go 1.25`
-- Only 3 direct deps: cobra, yaml.v3, fatih/color
-- New deps require justification
+# Update golden files
+C:/Go/bin/go.exe test ./plan/ -update
+C:/Go/bin/go.exe test ./runner/ -update
 
-## WSL Build Notes
-- Build command: `"/mnt/c/Program Files/Go/bin/go.exe" build -o ralph ./cmd/ralph`
-- Test command: `"/mnt/c/Program Files/Go/bin/go.exe" test ./...`
-- Produces Windows binary (ralph.exe) by default
+# Run with verbose output
+C:/Go/bin/go.exe test -v ./plan/... -run TestSpecificName
+
+# Coverage
+C:/Go/bin/go.exe test -cover ./...
+```
+
+## Lint
+```bash
+# golangci-lint v2 (7 linters) — only in CI, not installed locally on WSL
+# CI runs: golangci-lint run
+```
+
+## Format
+```bash
+C:/Go/bin/go.exe fmt ./...
+```
+
+## Tidy
+```bash
+C:/Go/bin/go.exe mod tidy
+```
+
+## CI Pipeline
+- GitHub Actions, Go 1.25 matrix
+- golangci-lint v2 (7 linters)
+- goreleaser v2: linux/darwin, amd64/arm64, CGO_ENABLED=0
+
+## Platform Notes
+- Go binary: `C:\Go\bin\go.exe` (Windows native, not WSL)
+- CRLF auto-fixed by PostToolUse hook (`.claude/hooks/fix-crlf.sh`)
+- gopls NOT installed locally — Serena LSP features unavailable

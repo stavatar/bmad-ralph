@@ -1,30 +1,27 @@
-# WSL/NTFS Environment Setup
+# Environment: Windows + WSL Setup
 
 ## Go Binary
-- Project uses Windows Go 1.26.0 for building: `"/mnt/c/Program Files/Go/bin/go.exe"`
-- For Serena/gopls: native Linux Go 1.25 installed at `~/.local/go/`
-- Symlink: `~/.local/bin/go` → `~/.local/go/bin/go` (native ELF)
-- Native gopls 0.21.1: `~/.local/bin/gopls` (ELF binary)
-- `~/.local/bin` is already in PATH
+- Path: `C:\Go\bin\go.exe` (Windows native)
+- From WSL/bash: `C:/Go/bin/go.exe` or `/mnt/c/Go/bin/go.exe`
+- go.exe cannot execute bash scripts — use self-reexec pattern for mock binaries
 
-## CRLF Handling
-- Write/Edit tools on NTFS create CRLF
-- Auto-fixed by PostToolUse hook: `.claude/hooks/fix-crlf.sh`
+## Claude CLI on Windows
+- `claude` CLI is `.cmd` npm shim → runs via `cmd.exe /c`
+- Multi-line positional arguments get truncated to first line
+- Fix: `session.go` uses `maxPromptArgLen = 0` → always delivers via stdin
+
+## Filesystem
+- Windows NTFS mounted via WSL
+- Write/Edit tools create CRLF → auto-fixed by PostToolUse hook
 - `.gitattributes` enforces LF on git add
-- Verify: `file <filename>` — must say "ASCII text" not "with CRLF"
+- `os.MkdirAll` on nonexistent root paths succeeds on WSL
+- `os.SameFile()` for path comparison (Windows 8.3 short names)
 
-## Serena MCP Server
-- Config: `.mcp.json` in project root
-- Launched via `uvx` from `git+https://github.com/oraios/serena`
-- `env.GOROOT` set to `/home/stepan/.local/go` in `.mcp.json`
-- Dashboard: http://127.0.0.1:24282/dashboard/
+## UserHomeDir
+- Windows Go: `os.UserHomeDir()` uses `USERPROFILE` not `HOME`
+- Tests: `t.Setenv` both `HOME` and `USERPROFILE`
+- Failure tests: also clear `HOMEDRIVE`/`HOMEPATH`
 
-## UserHomeDir in Tests
-- Windows Go `os.UserHomeDir()` uses USERPROFILE not HOME
-- Tests: `t.Setenv` both HOME and USERPROFILE
-- Failure tests: also clear HOMEDRIVE/HOMEPATH
-
-## Known Limitations
-- golangci-lint not available in WSL — only CI catches lint
-- Broken symlink + os.Stat may not work on WSL/NTFS
-- os.MkdirAll on nonexistent root paths succeeds on WSL
+## Tools Not Available Locally
+- gopls — NOT installed → Serena LSP features (get_symbols_overview, find_symbol, etc.) unavailable
+- golangci-lint — only in CI

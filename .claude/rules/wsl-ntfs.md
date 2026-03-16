@@ -11,6 +11,12 @@ globs: ["**/*.go", "Makefile", "*.sh"]
 - Full path required: `"/mnt/c/Program Files/Go/bin/go.exe"` (Windows Go, NOT in WSL PATH)
 - `go.exe` cannot execute bash scripts: use Go test binary self-reexec pattern (TestMain + env var + `os.Args[0]`)
 
+## Claude CLI on Windows
+
+- `claude` CLI is a `.cmd` npm shim → Go `exec.Command` runs it via `cmd.exe /c` → multi-line positional arguments get truncated to first line
+- Fix: `session/session.go` sets `maxPromptArgLen = 0` to ALWAYS deliver prompts via `cmd.Stdin`, never as positional arg `[session/session.go]`
+- Diagnosis: analyze Claude session JSONL files at `C:\Users\<user>\.claude\projects\<project-hash>\*.jsonl` — check `type: "user"` messages to see what Claude actually received
+
 ## File System
 
 - Write/Edit tools on NTFS create CRLF: auto-fixed by PostToolUse hook (`.claude/hooks/fix-crlf.sh`)

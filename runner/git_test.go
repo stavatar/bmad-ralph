@@ -381,6 +381,38 @@ func TestExecGitClient_LogOneline_Success(t *testing.T) {
 	}
 }
 
+// TestExecGitClient_LogOneline_BodyIncluded verifies that [task:hash] markers from the
+// commit body (not just subject) are discoverable via LogOneline (for PreFlightCheck).
+func TestExecGitClient_LogOneline_BodyIncluded(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not in PATH")
+	}
+	dir := initGitRepo(t)
+
+	// Commit with [task:abc123] in the body (not subject).
+	if err := os.WriteFile(filepath.Join(dir, "task.txt"), []byte("work\n"), 0644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	runGit(t, dir, "add", "task.txt")
+	runGit(t, dir, "commit", "-m", "feat: do the work\n\n[task:abc123]")
+
+	client := &ExecGitClient{Dir: dir}
+	lines, err := client.LogOneline(context.Background(), 5)
+	if err != nil {
+		t.Fatalf("LogOneline: %v", err)
+	}
+	found := false
+	for _, line := range lines {
+		if strings.Contains(line, "[task:abc123]") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("LogOneline: [task:abc123] from commit body not found in any line; lines: %v", lines)
+	}
+}
+
 // TestExecGitClient_LogOneline_NotARepo verifies error wrapping on non-repo directory (AC#3).
 func TestExecGitClient_LogOneline_NotARepo(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {

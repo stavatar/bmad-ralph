@@ -16,7 +16,7 @@ _Критические правила bmad-ralph. Только неочевид
 ## Technology Stack
 
 - **Go 1.25** в go.mod (совместимость с 1.25 + 1.26)
-- **Cobra** — CLI framework (subcommands `run`, `plan`; `bridge` удаляется в v2)
+- **Cobra** — CLI framework (subcommands `run`, `plan`)
 - **yaml.v3** — config parsing (без Viper, свой каскад)
 - **fatih/color** — цветной вывод (mattn/go-isatty — транзитивная, используется для spinner)
 - **text/template** + **strings.Replace** — двухэтапная prompt assembly
@@ -33,10 +33,7 @@ cmd/ralph
 │   ├── session
 │   ├── gates
 │   └── config
-├── plan          ← [NEW v2]
-│   ├── session
-│   └── config
-└── bridge        ← [DELETE v2]
+└── plan
     ├── session
     └── config
 ```
@@ -49,8 +46,7 @@ cmd/ralph
 
 | Package | Entry Point |
 |---------|-------------|
-| `plan` | `plan.Run(ctx, cfg, opts)` ← [NEW v2] |
-| `bridge` | `bridge.Run(ctx, cfg)` ← [DELETE v2] |
+| `plan` | `plan.Run(ctx, cfg, opts)` |
 | `runner` | `runner.Run(ctx, cfg)` |
 | `session` | `session.Execute(ctx, opts)` |
 | `gates` | `gates.Prompt(ctx, gate)` |
@@ -214,10 +210,36 @@ Jaccard similarity на множествах токенов (whitespace-split). 
 ### Архитектура plan/
 
 ```
-plan/plan.go      — Run(ctx, cfg, PlanOpts); writeAtomic(); единственная точка записи
+plan/plan.go      — Run(ctx, cfg, PlanOpts); writeAtomic(); MaxConcurrency, FRThreshold
+plan/count.go     — CountFRs(content []byte) int — FR regex counter
+plan/dag.go       — DAG struct, TopoSort(dag DAG) ([][]string, error) — Kahn's algorithm
+plan/epic.go      — ParseEpicPlan(content []byte) (*EpicPlan, DAG, error)
+plan/pool.go      — RunPool(ctx, tasks, fn, maxWorkers) ([]Result, error) — worker pool
+plan/state.go     — LoadState, SaveState, ScanEpicProgress, EpicState — crash recovery
 plan/merge.go     — MergeInto(existing, generated []byte) — pure fn, без I/O
 plan/size.go      — CheckSize(inputs []PlanInput) — pure fn, без I/O
-plan/prompts/     — plan.md (generator), review.md (reviewer) — text/template файлы
+plan/prompts/
+  plan.md         — single-phase generator prompt
+  review.md       — reviewer prompt (extended for multi-file)
+  epic-plan.md    — Phase 1 epic plan generator prompt
+  epic-tasks.md   — Phase 2 per-epic tasks generator prompt
+```
+
+### Sentinel Errors (plan/)
+
+```go
+var ErrCycleDetected    = errors.New("cycle detected in epic dependency graph")     // dag.go
+var ErrUnknownDependency = errors.New("epic depends on unknown epic id")            // dag.go
+var ErrInvalidEpicID    = errors.New("invalid epic id format")                      // epic.go
+var ErrDuplicateEpicID  = errors.New("duplicate epic id")                           // epic.go
+var ErrCorruptedState   = errors.New("epic state file corrupted")                   // state.go
+```
+
+### Exported Constants (plan/)
+
+```go
+const MaxConcurrency = 3   // max parallel Claude sessions in Phase 2
+const FRThreshold    = 50  // FR count above which auto mode switches to two-phase
 ```
 
 ### Типы
@@ -300,12 +322,6 @@ type templateData struct {
 ### Golden Files
 
 `plan/testdata/TestPlanPrompt_Generate.golden` и `TestPlanPrompt_Review.golden` — полный текст промпта (аналог `bridge/testdata/`). Флаг `-update` регенерирует.
-
-### Bridge Removal Order
-
-1. `plan/` полностью покрыт тестами (≥80%), CI зелёный
-2. **Отдельный коммит**: удалить `bridge/`, `cmd/ralph/bridge.go`, регистрацию в `root.go`
-3. `go build ./...` + полный test suite — 0 broken
 
 ## Runner Split Boundary
 

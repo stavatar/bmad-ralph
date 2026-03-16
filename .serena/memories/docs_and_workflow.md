@@ -1,27 +1,32 @@
 # Documentation & Workflow
 
-## Documentation Layout
-- `docs/project-context.md` — Condensed architecture context (primary reference)
-- `docs/prd/` — Product requirements documents
-- `docs/architecture/` — Architecture decisions
-- `docs/epics/` — Epic definitions: `epic-N-*.md`
-- `docs/sprint-artifacts/` — Sprint tracking + story files
-  - `sprint-status.yaml` — Sprint status tracker
-  - `<key>.md` — Individual story files (e.g., `6-1-fileknowledgewriter-learnings-md.md`)
-  - `epic-N-retro-*.md` — Epic retrospectives
-- `docs/research/` — Research documents (R1-R7)
-- `docs/reviews/` — Code review artifacts
-- `docs/analysis/` — Analysis documents
+## Key Documentation Files
+| File | Purpose |
+|------|---------|
+| `docs/project-context.md` | Architecture context (dependency rules, exit codes, conventions) |
+| `docs/prd.md` | Product Requirements Document (runner) |
+| `docs/prd-planner-v3.md` | PRD for Planner v3 (45 FR, 31 NFR) |
+| `docs/architecture.md` | System architecture |
+| `docs/epics.md` | Epic definitions (runner, Epics 1-10) |
+| `docs/epics-alignment.md` | Alignment epics (AL-1 through AL-3) |
+| `docs/epics-planner-v3.md` | Planner v3 epics (v3-1 through v3-5, 23 stories) |
+| `docs/test-design-system.md` | Test design specification |
 
-## BMad Workflow (via .bmad/ config)
-- Config: `.bmad/bmm/config.yaml` (user: Степан, lang: Русский)
-- Workflows: dev-story, code-review, create-story, sprint-planning, retrospective
-- 4-agent pipeline: creator → validator → developer → reviewer
+## Sprint Tracking
+- `docs/sprint-artifacts/sprint-status.yaml` — master status file
+- `docs/sprint-artifacts/<story-key>.md` — individual story files
+- Story lifecycle: backlog → drafted → ready-for-dev → in-progress → review → done
 
-## Project Status (as of 2026-03-05)
-- ALL 7 EPICS COMPLETE (FR1-FR56 delivered, roadmap finished)
-- Epics 1-7: DONE (62 stories implemented, reviewed)
-- Epic 7: Observability & Metrics (10 stories, 49 findings, 0 HIGH, 100% fix rate)
-- Total: ~275 findings across 52+ stories, 100% fix rate
-- Finding trend: 5.7 → 6.27 → 5.0 → 6.2 → 4.2 → 4.9 avg/story
-- ~137 testing/code quality patterns cataloged in .claude/rules/
+## BMad Method Workflow
+- Phase 0: Discovery (brainstorm, research, product brief)
+- Phase 1: Planning (PRD, validation)
+- Phase 2: Solutioning (architecture, epics, test design, readiness)
+- Phase 3: Implementation (sprint planning, dev stories, code review)
+- Communication language: Russian (per CLAUDE.md)
+
+## Code Review Knowledge Extraction
+After every code-review, update:
+1. `.claude/rules/<topic>.md` — new patterns
+2. `.claude/rules/wsl-ntfs.md` — WSL patterns
+3. `memory/MEMORY.md` — project status
+4. `.claude/violation-tracker.md` — violation counts

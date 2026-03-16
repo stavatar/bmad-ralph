@@ -1,46 +1,44 @@
 # bmad-ralph — Project Overview
 
-## Purpose
-Go CLI tool that orchestrates Claude Code sessions for autonomous development ("Ralph Loop").
-It manages iterative AI-driven development cycles with code review, human gates, and knowledge management.
+Go CLI tool (`ralph`) orchestrating Claude Code sessions for autonomous software development.
+Implements the "Ralph Loop" — iterative execute→review→fix cycle with human gates, knowledge management, and observability.
+
+## Key Commands
+- `ralph run` — Execute stories via Claude sessions (core loop: execute → review → gate → retry)
+- `ralph plan` — Generate development plans from PRDs via AI (Planner v3: deterministic validation, spec anchoring, incremental patch, interleaved execution)
+- `ralph distill` — Manual knowledge distillation override
+- `ralph init` — Initialize new project config
+- `ralph replan` — Regenerate plan preserving completed work
 
 ## Tech Stack
 - **Language**: Go 1.25
 - **Module**: `github.com/bmad-ralph/bmad-ralph`
-- **Dependencies** (only 3 direct): cobra (CLI), yaml.v3, fatih/color
-- **Build**: Makefile + goreleaser v2
-- **CI**: GitHub Actions, golangci-lint v2
+- **Dependencies** (only 3): cobra (CLI), yaml.v3 (config parsing), fatih/color (terminal colors)
+- **Build**: `make build` → `go build -o ralph ./cmd/ralph`
+- **CI**: GitHub Actions, golangci-lint v2, goreleaser v2
+- **Platform**: Windows 10 (NTFS via WSL), Go binary at `C:\Go\bin\go.exe`
 
-## Environment
-- **Platform**: WSL on Windows NTFS
-- **Go binary**: `"/mnt/c/Program Files/Go/bin/go.exe"` (Windows Go 1.26.0, NOT in WSL PATH)
-- CRLF auto-fixed by PostToolUse hook (`.claude/hooks/fix-crlf.sh`)
-- `.gitattributes` enforces LF on git add
-
-## Project Status
-Epics 1-9 complete (FR1-FR80): Foundation, Bridge, Core Loop, Code Review, Human Gates, Knowledge Management, Observability & Metrics, Serena Memory Sync, Ralph Run Robustness.
-Total: 78 stories, ~450+ acceptance criteria, ~137 testing/code quality patterns.
-
-Epic 10 (Context Window Observability): done (7 stories, FR81-FR92, 23 findings, 100% fix rate). ALL 10 EPICS COMPLETE — FR1-FR92 delivered.
-Key features: PreCompact hook for compaction counting, EstimateMaxContextFill formula, warning system, settings.json additive merge.
-
-Post-epic: Session log saving added — all Claude sessions (execute, review, resume, sync) write stdout/stderr to `.ralph/logs/sessions/<runID>/`.
-
-## Package Structure (dependency direction: top-down, cycles forbidden)
+## Package Structure (8 packages, strictly top-down deps)
 ```
-cmd/ralph/     → CLI entry point, exit codes, cobra commands (run, bridge, distill)
-runner/        → Core execution loop, prompts, git, scanning, knowledge mgmt, metrics, similarity, session logging
-bridge/        → Bridge mode (single-shot sessions)
-session/       → Claude session management, result parsing
-gates/         → Human gate prompts and decisions
-config/        → Configuration (leaf package, depends on nothing), pricing
-internal/testutil/ → Test infrastructure, mock Claude, mock git, scenarios
+cmd/ralph/  → CLI entry points, exit codes, cobra commands
+  ├→ runner/  → Core execution loop (execute, review, gates, knowledge, metrics, serena sync)
+  ├→ plan/    → Plan generation (prompts, validation, metrics, patch, merge, DAG, wave execution)
+  ├→ session/ → Claude CLI wrapper (exec, JSON parsing, resume)
+  ├→ gates/   → Human gate prompts (approve/reject/feedback)
+  ├→ config/  → Configuration (YAML parsing, defaults, constants, errors, pricing)
+  └→ knowledge/ → Knowledge file reading
+internal/testutil/ → Test infrastructure (mock Claude, mock Git, scenarios)
 ```
 
-## Key Architectural Rules
-- `cmd/ralph → runner → session, gates, config` / `cmd/ralph → bridge → session, config`
+## Architecture Rules
+- Dependency direction strictly top-down, cycles forbidden
 - `config` = leaf package (depends on nothing)
-- `session` and `gates` do NOT depend on each other
 - Exit codes ONLY in `cmd/ralph/`. Packages return errors, never `os.Exit`
 - `config.Config` parsed once, passed by pointer, NEVER mutated at runtime
-- `MetricsCollector` nil-safe injectable: nil receiver = no-op, no nil checks in callers
+- ≤3 direct dependencies (new deps require justification)
+
+## Current State (2026-03-13)
+- **Epics 1-10**: Done (Foundation → Context Window Observability)
+- **Epics 11-16**: Done (Plan Core → Replan/Init) — legacy alignment track
+- **Planner v3** (5 epics, 23 stories, 35 FR): All done
+- **Next**: Stack-agnostic prompts (plan in cached-wondering-harp.md)
