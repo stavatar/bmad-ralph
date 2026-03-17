@@ -988,6 +988,8 @@ func (r *Runner) execute(ctx context.Context) error {
 		taskStart = time.Now()
 		budgetWarned := false  // Story 7.7: budget warning logged once per task
 		hydraDetected := false // DESIGN-4: hydra escalation flag, reset per task (AC2)
+		taskEsc := TaskEscalation{} // Per-task escalation state (Story 22.7)
+		_ = taskEsc                 // Will be used by escalation handlers in Stories 23.x/24.x
 
 		// Story 9.7: pre-flight check — if a [task:<hash>] commit already exists and no findings,
 		// stop cleanly without marking the task done. ReconcileOnStartup on the next run will
