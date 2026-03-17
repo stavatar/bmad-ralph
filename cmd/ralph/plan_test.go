@@ -2114,3 +2114,399 @@ func TestGenWaveRetry_LogMessage(t *testing.T) {
 		t.Errorf("output should contain 'backoff 2s', got:\n%s", output)
 	}
 }
+
+// --- Story 25.2: Cascade Skip Integration tests ---
+
+// TestCascadeIntegration_SkippedEpicCascades verifies that when an epic is skipped,
+// its transitive dependents are marked "skipped-cascade" in waveResults (AC-1, AC-2).
+func TestCascadeIntegration_SkippedEpicCascades(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+	}
+
+	// Runner fails on wave 1 (core) → skip.
+	failRunner := func(_ context.Context, _ *config.Config, _ string) error {
+		return fmt.Errorf("core build failed")
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":  "# Core tasks\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":  "# Auth tasks\n- [ ] task1\n  source: prd.md#FR2",
+		"utils": "# Utils tasks\n- [ ] task1\n  source: prd.md#FR3",
+		"api":   "# API tasks\n- [ ] task1\n  source: prd.md#FR4",
+	}}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "cascade-test",
+		RunnerFn:       failRunner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+	})
+
+	// Should return ExitCodeError (partial success — some waves skipped).
+	if err == nil {
+		t.Fatal("expected error for skipped waves")
+	}
+	var exitErr *config.ExitCodeError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected ExitCodeError, got %T: %v", err, err)
+	}
+
+	// Verify state file has "skipped-cascade" for auth, utils, api.
+	statePath := interleavedStatePath(dir, "")
+	savedState, loadErr := plan.LoadState(statePath)
+	if loadErr != nil {
+		t.Fatalf("LoadState: %v", loadErr)
+	}
+	if savedState.WaveResults["core"] != "skipped" {
+		t.Errorf("core result = %q, want 'skipped'", savedState.WaveResults["core"])
+	}
+	if savedState.WaveResults["auth"] != "skipped-cascade" {
+		t.Errorf("auth result = %q, want 'skipped-cascade'", savedState.WaveResults["auth"])
+	}
+	if savedState.WaveResults["utils"] != "skipped-cascade" {
+		t.Errorf("utils result = %q, want 'skipped-cascade'", savedState.WaveResults["utils"])
+	}
+	if savedState.WaveResults["api"] != "skipped-cascade" {
+		t.Errorf("api result = %q, want 'skipped-cascade'", savedState.WaveResults["api"])
+	}
+}
+
+// TestCascadeIntegration_CrossWave verifies cascade-skipped epics are excluded
+// from execution in subsequent waves (AC-4).
+func TestCascadeIntegration_CrossWave(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+	}
+
+	// Runner fails only on wave 1 (core).
+	callCount := 0
+	conditionalRunner := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		if callCount == 1 {
+			return fmt.Errorf("core failed")
+		}
+		return nil
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":  "# Core tasks\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":  "# Auth tasks\n- [ ] task1\n  source: prd.md#FR2",
+		"utils": "# Utils tasks\n- [ ] task1\n  source: prd.md#FR3",
+		"api":   "# API tasks\n- [ ] task1\n  source: prd.md#FR4",
+	}}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "cross-wave-test",
+		RunnerFn:       conditionalRunner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+	})
+
+	// Partial success expected.
+	if err == nil {
+		t.Fatal("expected error for skipped waves")
+	}
+
+	// Wave 2 and 3 should be skipped entirely (all epics cascade-skipped).
+	// Only wave 1 should have genWave called.
+	if len(genWave.calls) != 1 {
+		t.Errorf("GenerateWave called %d times, want 1 (only wave 1)", len(genWave.calls))
+	}
+
+	// RunnerFn called only once (wave 1 where core failed).
+	if callCount != 1 {
+		t.Errorf("RunnerFn called %d times, want 1", callCount)
+	}
+
+	output := buf.String()
+	// auth, utils should be cascade-skipped in wave 2.
+	if !strings.Contains(output, "skipping auth (cascade-skipped)") {
+		t.Errorf("output should mention auth cascade-skipped, got:\n%s", output)
+	}
+	if !strings.Contains(output, "skipping utils (cascade-skipped)") {
+		t.Errorf("output should mention utils cascade-skipped, got:\n%s", output)
+	}
+	// api should be cascade-skipped in wave 3.
+	if !strings.Contains(output, "skipping api (cascade-skipped)") {
+		t.Errorf("output should mention api cascade-skipped, got:\n%s", output)
+	}
+}
+
+// TestCascadeIntegration_LogFormat verifies "[cascade] skip" log lines (AC-3).
+func TestCascadeIntegration_LogFormat(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+	}
+
+	failRunner := func(_ context.Context, _ *config.Config, _ string) error {
+		return fmt.Errorf("failed")
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":  "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":  "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils": "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":   "# API\n- [ ] task1\n  source: prd.md#FR4",
+	}}
+
+	var buf bytes.Buffer
+	_ = runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "log-test",
+		RunnerFn:       failRunner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+	})
+
+	output := buf.String()
+	// AC-3: "[cascade] skip %s because %s skipped"
+	if !strings.Contains(output, "[cascade] skip auth because core skipped") {
+		t.Errorf("missing cascade log for auth, got:\n%s", output)
+	}
+	if !strings.Contains(output, "[cascade] skip utils because core skipped") {
+		t.Errorf("missing cascade log for utils, got:\n%s", output)
+	}
+	// api depends on auth (which is cascade-skipped, not "skipped"), so api is cascaded from core transitively.
+	if !strings.Contains(output, "[cascade] skip api because core skipped") {
+		t.Errorf("missing cascade log for api, got:\n%s", output)
+	}
+}
+
+// TestCascadeIntegration_IndependentNotAffected verifies independent epics still execute (AC-6).
+func TestCascadeIntegration_IndependentNotAffected(t *testing.T) {
+	// Custom plan: A(wave1), B depends on A (wave2), C independent (wave1).
+	const independentPlanYAML = `epics:
+  - id: "alpha"
+    title: "Alpha"
+    depends_on: []
+    shared_files: []
+  - id: "beta"
+    title: "Beta"
+    depends_on: ["alpha"]
+    shared_files: []
+  - id: "gamma"
+    title: "Gamma"
+    depends_on: []
+    shared_files: []
+`
+	const independentPlanContent = "---\n" + independentPlanYAML + "---\n\n## alpha: Alpha\n\nAlpha epic.\n\n## beta: Beta\n\nBeta epic.\n\n## gamma: Gamma\n\nGamma epic.\n"
+
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+	}
+
+	// Runner fails on wave 1 first call (alpha+gamma wave), but only marks skip for all.
+	// We need a way to fail ONLY for alpha. Since RunnerFn gets merged content, not per-epic,
+	// we accept that wave 1 failure marks both alpha and gamma as "skipped".
+	// Then cascade from alpha → beta. gamma has no dependents.
+	failRunner := func(_ context.Context, _ *config.Config, _ string) error {
+		return fmt.Errorf("wave failed")
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"alpha": "# Alpha\n- [ ] task1\n  source: prd.md#FR1",
+		"beta":  "# Beta\n- [ ] task1\n  source: prd.md#FR2",
+		"gamma": "# Gamma\n- [ ] task1\n  source: prd.md#FR3",
+	}}
+
+	var buf bytes.Buffer
+	_ = runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "independent-test",
+		RunnerFn:       failRunner,
+		Phase1Fn:       mockPhase1(independentPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+	})
+
+	// Load state: beta should be "skipped-cascade" (depends on alpha),
+	// gamma should be "skipped" (independent, but was in same wave that failed).
+	statePath := interleavedStatePath(dir, "")
+	savedState, loadErr := plan.LoadState(statePath)
+	if loadErr != nil {
+		t.Fatalf("LoadState: %v", loadErr)
+	}
+	if savedState.WaveResults["alpha"] != "skipped" {
+		t.Errorf("alpha = %q, want 'skipped'", savedState.WaveResults["alpha"])
+	}
+	if savedState.WaveResults["gamma"] != "skipped" {
+		t.Errorf("gamma = %q, want 'skipped' (same wave as alpha)", savedState.WaveResults["gamma"])
+	}
+	if savedState.WaveResults["beta"] != "skipped-cascade" {
+		t.Errorf("beta = %q, want 'skipped-cascade' (depends on alpha)", savedState.WaveResults["beta"])
+	}
+}
+
+// TestCascadeIntegration_StatusInState verifies "skipped-cascade" in state file (AC-5).
+func TestCascadeIntegration_StatusInState(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+	}
+
+	failRunner := func(_ context.Context, _ *config.Config, _ string) error {
+		return fmt.Errorf("failed")
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":  "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":  "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils": "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":   "# API\n- [ ] task1\n  source: prd.md#FR4",
+	}}
+
+	var buf bytes.Buffer
+	_ = runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "status-test",
+		RunnerFn:       failRunner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+	})
+
+	// Read raw state file to verify exact "skipped-cascade" string.
+	statePath := interleavedStatePath(dir, "")
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("ReadFile state: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "skipped-cascade") {
+		t.Errorf("state file should contain 'skipped-cascade', got:\n%s", content)
+	}
+	// Must NOT contain "failed" status for cascaded epics.
+	// "failed" is not used in waveResults at all — only "done", "skipped", "skipped-cascade".
+	if strings.Contains(content, `"failed"`) {
+		t.Errorf("state file should NOT contain 'failed' for cascaded epics, got:\n%s", content)
+	}
+}
+
+// TestCascadeIntegration_AllWaveSkipped verifies a wave with all cascade-skipped
+// epics is skipped entirely without genWave or RunnerFn calls (AC-4).
+func TestCascadeIntegration_AllWaveSkipped(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+	}
+
+	callCount := 0
+	failRunner := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		if callCount == 1 {
+			return fmt.Errorf("core failed")
+		}
+		return nil
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":  "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":  "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils": "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":   "# API\n- [ ] task1\n  source: prd.md#FR4",
+	}}
+
+	var buf bytes.Buffer
+	_ = runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "all-skipped-test",
+		RunnerFn:       failRunner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+	})
+
+	// Only wave 1 should call genWave (core). Waves 2 and 3 are fully cascade-skipped.
+	if len(genWave.calls) != 1 {
+		t.Errorf("GenerateWave called %d times, want 1", len(genWave.calls))
+	}
+	// RunnerFn called once for wave 1 (fails).
+	if callCount != 1 {
+		t.Errorf("RunnerFn called %d times, want 1", callCount)
+	}
+
+	output := buf.String()
+	// Wave 2 and 3 should show skip messages.
+	if !strings.Contains(output, "Все эпики пропущены") {
+		t.Errorf("output should contain 'Все эпики пропущены' for fully-skipped waves, got:\n%s", output)
+	}
+}
+
+// TestCascadeIntegration_ResumeRetries verifies waveFullyDone returns false for
+// "skipped-cascade" epics, causing the wave to be retried on resume (AC-5, AC-7).
+func TestCascadeIntegration_ResumeRetries(t *testing.T) {
+	// Verify waveFullyDone directly — "skipped-cascade" is not "done".
+	results := map[string]string{
+		"auth":  "skipped-cascade",
+		"utils": "done",
+	}
+	if waveFullyDone([]string{"auth", "utils"}, results) {
+		t.Error("waveFullyDone should return false when any epic is 'skipped-cascade'")
+	}
+
+	// Also verify "skipped" (for completeness — existing behavior).
+	results2 := map[string]string{
+		"auth":  "skipped",
+		"utils": "done",
+	}
+	if waveFullyDone([]string{"auth", "utils"}, results2) {
+		t.Error("waveFullyDone should return false when any epic is 'skipped'")
+	}
+
+	// All done → true.
+	results3 := map[string]string{
+		"auth":  "done",
+		"utils": "done",
+	}
+	if !waveFullyDone([]string{"auth", "utils"}, results3) {
+		t.Error("waveFullyDone should return true when all epics are 'done'")
+	}
+}

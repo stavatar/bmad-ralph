@@ -629,8 +629,30 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 			// Fall through to re-execute this wave.
 		}
 
+		// Declare variables before goto target to avoid "jumps over declaration" error.
+		var activeEpics []string
+		var results map[string]string
+		var cacheHit bool
+		var currentPlanHash, currentCompletedHash string
+		var state *plan.EpicState
+
+		// Story 25.2 AC-4: filter out cascade-skipped epics before execution.
+		// Note: "skipped" epics are retried on resume (waveFullyDone returns false).
+		// Only "skipped-cascade" epics are excluded — they depend on a failed prerequisite.
+		for _, epicID := range waveEpics {
+			if waveResults[epicID] == "skipped-cascade" {
+				fmt.Fprintf(pw, "[wave-%d] skipping %s (cascade-skipped)\n", waveNum, epicID)
+			} else {
+				activeEpics = append(activeEpics, epicID)
+			}
+		}
+		if len(activeEpics) == 0 {
+			fmt.Fprintf(pw, "\n[wave-%d] === Все эпики пропущены, переход к следующей волне ===\n", waveNum)
+			goto waveEnd
+		}
+
 		// Save state before wave (AC-6.6.4).
-		state := &plan.EpicState{
+		state = &plan.EpicState{
 			Version:       1,
 			Wave:          waveNum,
 			Completed:     keysFromMap(completedEpics),
@@ -645,19 +667,18 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 		}
 
 		fmt.Fprintf(pw, "\n[wave-%d] === Генерация волны %d/%d (%d эпиков) ===\n",
-			waveNum, waveNum, len(waves), len(waveEpics))
+			waveNum, waveNum, len(waves), len(activeEpics))
 
 		// Cache check: reuse existing epic files if epic-plan and completed epics unchanged.
-		currentPlanHash := epicPlanHash(epicPlanData)
-		currentCompletedHash := completedEpicsHash(completedEpics)
+		currentPlanHash = epicPlanHash(epicPlanData)
+		currentCompletedHash = completedEpicsHash(completedEpics)
 
-		var results map[string]string
-		cacheHit := false
+		cacheHit = false
 
 		if existingState != nil &&
 			existingState.EpicPlanHash == currentPlanHash &&
 			existingState.CompletedHash == currentCompletedHash {
-			cached, ok := loadCachedWaveTasks(cfg.ProjectRoot, opts.OutputDir, waveEpics, epicNumber)
+			cached, ok := loadCachedWaveTasks(cfg.ProjectRoot, opts.OutputDir, activeEpics, epicNumber)
 			if ok {
 				results = cached
 				cacheHit = true
@@ -668,7 +689,7 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 
 		if !cacheHit {
 			// Cache miss: clean stale files for THIS wave only before regeneration.
-			for _, epicID := range waveEpics {
+			for _, epicID := range activeEpics {
 				n := epicNumber[epicID]
 				staleFile := filepath.Join(cfg.ProjectRoot, opts.OutputDir,
 					fmt.Sprintf("epic-%d-%s.md", n, epicID))
@@ -695,7 +716,7 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 					Inputs:             opts.Inputs,
 					EpicPlan:           epicPlan,
 					EpicBodies:         epicBodies,
-					WaveEpics:          waveEpics,
+					WaveEpics:          activeEpics,
 					WaveNumber:         waveNum,
 					CompletedEpics:     completedEpics,
 					CodeContextSummary: codeContext,
@@ -740,7 +761,7 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 				if opts.NoInteractive {
 					// Auto-skip in non-interactive mode (AC-6.6.2).
 					fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
-					for _, epicID := range waveEpics {
+					for _, epicID := range activeEpics {
 						waveResults[epicID] = "skipped"
 					}
 					skippedWaves++
@@ -753,7 +774,7 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 					goto runnerRetry
 				case ActionSkip:
 					fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
-					for _, epicID := range waveEpics {
+					for _, epicID := range activeEpics {
 						waveResults[epicID] = "skipped"
 					}
 					skippedWaves++
@@ -765,8 +786,8 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 			}
 		}
 
-		// Mark epics as done in wave results.
-		for _, epicID := range waveEpics {
+		// Mark epics as done in wave results (only active, not pre-skipped).
+		for _, epicID := range activeEpics {
 			waveResults[epicID] = "done"
 		}
 
@@ -779,6 +800,20 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 		createWaveTag(pw, cfg.ProjectRoot, runID, waveNum)
 
 	waveEnd:
+		// Story 25.2 AC-1: cascade skip for each skipped epic in this wave.
+		for _, epicID := range waveEpics {
+			if waveResults[epicID] != "skipped" {
+				continue
+			}
+			cascaded := plan.CascadeSkip(dag, epicID)
+			for _, cID := range cascaded {
+				if waveResults[cID] == "" || waveResults[cID] == "skipped-cascade" {
+					waveResults[cID] = "skipped-cascade" // AC-2, AC-5
+					fmt.Fprintf(pw, "[cascade] skip %s because %s skipped\n", cID, epicID) // AC-3
+				}
+			}
+		}
+
 		// Save state after wave (AC-6.6.4).
 		state = &plan.EpicState{
 			Version:       1,

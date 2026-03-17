@@ -351,13 +351,13 @@ development_status:
   epic-22-retrospective: optional
 
   # Epic 23: Stuck Recovery — Error Injection + Task Rewrite (6 stories)
-  epic-23: backlog
-  23-1-error-injection-step1-handlestuck: review
+  epic-23: in-progress
+  23-1-error-injection-step1-handlestuck: done
   23-2-haiku-rewrite-prompt-rewritetask: done
-  23-3-replacetask-step2-integration: review
-  23-4-handlerewrite-handlespinning: backlog
+  23-3-replacetask-step2-integration: done
+  23-4-handlerewrite-handlespinning: ready-for-dev
   23-5-spinning-trigger-integration-gatesenabled: backlog
-  23-6-m2-wasrewritten-fast-path-blocker-fast-path: backlog
+  23-6-m2-wasrewritten-fast-path-blocker-fast-path: ready-for-dev
   epic-23-retrospective: optional
 
   # Epic 24: Smart Diagnosis + Epic Regeneration (6 stories)
@@ -367,13 +367,13 @@ development_status:
   24-3-step0-integration-exhausted-trigger: backlog
   24-4-epic-regen-prompt-regenepic: done
   24-5-step3-integration-handleepicregen: backlog
-  24-6-model-fallback-api-errors: review
+  24-6-model-fallback-api-errors: done
   epic-24-retrospective: optional
 
   # Epic 25: Cascade Safety + Tail Replan (5 stories)
   epic-25: backlog
   25-1-cascadeskip-bfs-dag: done
-  25-2-cascade-skip-integration-wave-loop: ready-for-dev
+  25-2-cascade-skip-integration-wave-loop: review
   25-3-genwave-retry-exponential-backoff: done
   25-4-tail-replan-wave-loop-restructure-m5: backlog
   25-5-step5-cascade-finalization-taskescalation-persistence: backlog
