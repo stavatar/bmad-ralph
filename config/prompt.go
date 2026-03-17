@@ -35,6 +35,8 @@ type TemplateData struct {
 	HasLearnings      bool // true when validated LEARNINGS.md content is non-empty
 	HasCompletedTasks bool // true when completed tasks text is non-empty
 	HasVerifyOutput   bool // true when verify command output is non-empty (Story 24.4)
+	HasFileTree       bool // true when project file tree is non-empty (Story 23.2)
+	HasDirtyFiles     bool // true when dirty files list is non-empty (Story 24.2)
 
 	// Story 9.3: progressive review conditionals (FR72-FR76)
 	IncrementalDiff  bool // true for incremental review mode (cycle 3+)

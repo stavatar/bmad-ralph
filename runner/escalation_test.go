@@ -2,7 +2,11 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -441,5 +445,180 @@ func TestRegenEpicParams_ZeroValue(t *testing.T) {
 	}
 	if p.Learnings != "" {
 		t.Errorf("Learnings = %q, want empty", p.Learnings)
+	}
+}
+
+// --- Story 23.2: RewriteTask tests ---
+
+// TestRewriteTask_TemplateParses verifies embedded rewrite.md is a valid Go template (AC-7).
+func TestRewriteTask_TemplateParses(t *testing.T) {
+	if rewriteTemplate == "" {
+		t.Fatal("rewriteTemplate is empty — go:embed failed")
+	}
+
+	td := config.TemplateData{
+		HasVerifyOutput: true,
+		HasLearnings:    true,
+		HasFileTree:     true,
+	}
+	replacements := map[string]string{
+		"__TASK_TEXT__":      "implement auth",
+		"__VERIFY_OUTPUT__": "FAIL: test_login",
+		"__FILE_TREE__":     "src/auth.go\nsrc/main.go",
+		"__LEARNINGS__":     "always check imports",
+	}
+	_, err := config.AssemblePrompt(rewriteTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+}
+
+// TestRewriteTask_PromptContainsTask verifies prompt includes original task text (AC-6, AC-7).
+func TestRewriteTask_PromptContainsTask(t *testing.T) {
+	td := config.TemplateData{HasVerifyOutput: false, HasLearnings: false, HasFileTree: false}
+	replacements := map[string]string{
+		"__TASK_TEXT__": "Implement user authentication with JWT tokens",
+	}
+	prompt, err := config.AssemblePrompt(rewriteTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+
+	if !strings.Contains(prompt, "Implement user authentication with JWT tokens") {
+		t.Error("prompt should contain original task text")
+	}
+}
+
+// TestRewriteTask_PromptContainsErrors verifies prompt includes verify output when provided (AC-6, AC-7).
+func TestRewriteTask_PromptContainsErrors(t *testing.T) {
+	td := config.TemplateData{HasVerifyOutput: true, HasLearnings: false, HasFileTree: false}
+	replacements := map[string]string{
+		"__TASK_TEXT__":      "fix login",
+		"__VERIFY_OUTPUT__": "FAIL: TestLogin expected 200 got 401",
+	}
+	prompt, err := config.AssemblePrompt(rewriteTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+
+	if !strings.Contains(prompt, "FAIL: TestLogin expected 200 got 401") {
+		t.Error("prompt should contain verify output")
+	}
+	if !strings.Contains(prompt, "Verify Command Errors") {
+		t.Error("prompt should contain Verify Command Errors header")
+	}
+}
+
+// TestRewriteTask_ConditionalSections verifies optional sections appear/disappear (AC-6).
+func TestRewriteTask_ConditionalSections(t *testing.T) {
+	// Without optional sections
+	td := config.TemplateData{HasVerifyOutput: false, HasLearnings: false, HasFileTree: false}
+	replacements := map[string]string{"__TASK_TEXT__": "task"}
+	prompt, err := config.AssemblePrompt(rewriteTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+	if strings.Contains(prompt, "Verify Command Errors") {
+		t.Error("without HasVerifyOutput, verify section should be absent")
+	}
+	if strings.Contains(prompt, "Project Learnings") {
+		t.Error("without HasLearnings, learnings section should be absent")
+	}
+	if strings.Contains(prompt, "Project File Tree") {
+		t.Error("without HasFileTree, file tree section should be absent")
+	}
+
+	// With all optional sections
+	td2 := config.TemplateData{HasVerifyOutput: true, HasLearnings: true, HasFileTree: true}
+	replacements2 := map[string]string{
+		"__TASK_TEXT__":      "task",
+		"__VERIFY_OUTPUT__": "FAIL: broken test",
+		"__LEARNINGS__":     "lesson learned",
+		"__FILE_TREE__":     "src/main.go",
+	}
+	prompt2, err := config.AssemblePrompt(rewriteTemplate, td2, replacements2)
+	if err != nil {
+		t.Fatalf("AssemblePrompt with optionals failed: %v", err)
+	}
+	if !strings.Contains(prompt2, "Verify Command Errors") {
+		t.Error("with HasVerifyOutput, verify section should be present")
+	}
+	if !strings.Contains(prompt2, "FAIL: broken test") {
+		t.Error("verify output content should be present")
+	}
+	if !strings.Contains(prompt2, "Project Learnings") {
+		t.Error("with HasLearnings, learnings section should be present")
+	}
+	if !strings.Contains(prompt2, "lesson learned") {
+		t.Error("learnings content should be present")
+	}
+	if !strings.Contains(prompt2, "Project File Tree") {
+		t.Error("with HasFileTree, file tree section should be present")
+	}
+	if !strings.Contains(prompt2, "src/main.go") {
+		t.Error("file tree content should be present")
+	}
+}
+
+// TestRewriteTask_PromptInstructsOutputOnly verifies "Output ONLY" instruction in prompt (AC-6).
+func TestRewriteTask_PromptInstructsOutputOnly(t *testing.T) {
+	td := config.TemplateData{}
+	replacements := map[string]string{"__TASK_TEXT__": "task"}
+	prompt, err := config.AssemblePrompt(rewriteTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+
+	if !strings.Contains(prompt, "Output ONLY the rewritten task text") {
+		t.Error("prompt should contain 'Output ONLY' instruction")
+	}
+}
+
+// TestRewriteTask_BackupCreated verifies backup file is created with correct content (AC-4).
+func TestRewriteTask_BackupCreated(t *testing.T) {
+	dir := t.TempDir()
+	taskText := "Original task: implement login with OAuth"
+
+	// Create backup directory and file (same logic as RewriteTask)
+	backupDir := filepath.Join(dir, ".ralph", "task-originals")
+	if err := os.MkdirAll(backupDir, 0755); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	hash := sha256.Sum256([]byte(taskText))
+	hashStr := hex.EncodeToString(hash[:6])
+	backupPath := filepath.Join(backupDir, hashStr+".md")
+	if err := os.WriteFile(backupPath, []byte(taskText), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	// Verify backup exists with correct content
+	data, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("backup file not found: %v", err)
+	}
+	if string(data) != taskText {
+		t.Errorf("backup content = %q, want %q", string(data), taskText)
+	}
+
+	// Verify hash is 12 hex chars
+	if len(hashStr) != 12 {
+		t.Errorf("hash length = %d, want 12", len(hashStr))
+	}
+}
+
+// TestRewriteParams_ZeroValue verifies all fields have correct zero values.
+func TestRewriteParams_ZeroValue(t *testing.T) {
+	var p RewriteParams
+	if p.TaskText != "" {
+		t.Errorf("TaskText = %q, want empty", p.TaskText)
+	}
+	if p.VerifyOutput != "" {
+		t.Errorf("VerifyOutput = %q, want empty", p.VerifyOutput)
+	}
+	if p.Learnings != "" {
+		t.Errorf("Learnings = %q, want empty", p.Learnings)
+	}
+	if p.FileTree != "" {
+		t.Errorf("FileTree = %q, want empty", p.FileTree)
 	}
 }

@@ -2,9 +2,13 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -14,6 +18,9 @@ import (
 
 //go:embed prompts/regen-epic.md
 var regenEpicTemplate string
+
+//go:embed prompts/rewrite.md
+var rewriteTemplate string
 
 // blockerRE matches the BLOCKER signal in session output.
 // Format: [BLOCKER: reason description] — case-insensitive, lazy (first match).
@@ -142,6 +149,77 @@ func RegenEpic(ctx context.Context, cfg *config.Config, params RegenEpicParams) 
 	result, parseErr := session.ParseResult(raw, 0)
 	if parseErr != nil {
 		return "", fmt.Errorf("runner: regen epic: parse result: %w", parseErr)
+	}
+
+	return strings.TrimSpace(result.Output), nil
+}
+
+// RewriteParams holds parameters for task rewriting.
+type RewriteParams struct {
+	TaskText     string // original task text
+	VerifyOutput string // verify command output (optional)
+	Learnings    string // accumulated learnings (optional)
+	FileTree     string // project file tree (optional)
+}
+
+// RewriteTask rewrites a stuck task using Haiku for corrected file paths and approaches.
+// Backs up the original task to .ralph/task-originals/{sha256[:12]}.md before calling session.
+// Returns the rewritten task text (trimmed).
+func RewriteTask(ctx context.Context, cfg *config.Config, params RewriteParams) (string, error) {
+	// Backup original task before rewrite.
+	backupDir := filepath.Join(cfg.ProjectRoot, ".ralph", "task-originals")
+	if err := os.MkdirAll(backupDir, 0755); err != nil {
+		return "", fmt.Errorf("runner: rewrite task: create backup dir: %w", err)
+	}
+	hash := sha256.Sum256([]byte(params.TaskText))
+	hashStr := hex.EncodeToString(hash[:6]) // 12 hex chars
+	backupPath := filepath.Join(backupDir, hashStr+".md")
+	if err := os.WriteFile(backupPath, []byte(params.TaskText), 0644); err != nil {
+		return "", fmt.Errorf("runner: rewrite task: write backup: %w", err)
+	}
+
+	td := config.TemplateData{
+		HasVerifyOutput: params.VerifyOutput != "",
+		HasLearnings:    params.Learnings != "",
+		HasFileTree:     params.FileTree != "",
+	}
+
+	replacements := map[string]string{
+		"__TASK_TEXT__": params.TaskText,
+	}
+	if params.VerifyOutput != "" {
+		replacements["__VERIFY_OUTPUT__"] = params.VerifyOutput
+	}
+	if params.FileTree != "" {
+		replacements["__FILE_TREE__"] = params.FileTree
+	}
+	if params.Learnings != "" {
+		replacements["__LEARNINGS__"] = params.Learnings
+	}
+
+	prompt, promptErr := config.AssemblePrompt(rewriteTemplate, td, replacements)
+	if promptErr != nil {
+		return "", fmt.Errorf("runner: rewrite task: assemble prompt: %w", promptErr)
+	}
+
+	opts := session.Options{
+		Command:                    cfg.ClaudeCommand,
+		Dir:                        cfg.ProjectRoot,
+		Prompt:                     prompt,
+		MaxTurns:                   3,
+		Model:                      cfg.RewriteModel,
+		OutputJSON:                 true,
+		DangerouslySkipPermissions: true,
+	}
+
+	raw, execErr := session.Execute(ctx, opts)
+	if execErr != nil {
+		return "", fmt.Errorf("runner: rewrite task: %w", execErr)
+	}
+
+	result, parseErr := session.ParseResult(raw, 0)
+	if parseErr != nil {
+		return "", fmt.Errorf("runner: rewrite task: parse result: %w", parseErr)
 	}
 
 	return strings.TrimSpace(result.Output), nil
