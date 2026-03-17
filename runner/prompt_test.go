@@ -131,6 +131,10 @@ func TestPrompt_Execute_WithFindings(t *testing.T) {
 		{"task scope section", "Task Scope", true},
 		{"task scope only required files", "directly required by the current task", true},
 		{"task scope no drive-by", "no drive-by refactoring", true},
+		// BLOCKER Protocol (Story 22.6)
+		{"blocker signal section", "BLOCKER Signal", true},
+		{"blocker format", "[BLOCKER:", true},
+		{"blocker when not to use", "When NOT to use", true},
 	}
 	for _, c := range checks {
 		t.Run(c.name, func(t *testing.T) {

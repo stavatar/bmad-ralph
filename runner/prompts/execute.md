@@ -67,6 +67,20 @@ Violation of any rule is grounds for immediate session termination.
 - Пример: feat: add user validation [task:__TASK_HASH__]
 - The `[GATE]` tag in tasks is a signal for the orchestrator (Ralph), NOT for you. Do NOT pause or wait when you see `[GATE]`. Implement the task, run tests, and commit normally.
 
+## BLOCKER Signal
+
+If the task is **fundamentally impossible** due to missing prerequisites, broken dependencies, or architectural conflicts that cannot be resolved within this session, output the following marker:
+
+```
+[BLOCKER: reason description]
+```
+
+**When to use:** Missing API endpoints or modules that don't exist yet, circular dependencies that make implementation impossible, task requires changes to locked/frozen code.
+
+**When NOT to use:** Temporary test failures, unfamiliar code, complex debugging, performance issues — these should be worked through normally.
+
+The orchestrator will detect this marker and escalate to epic-level replanning. Do NOT use BLOCKER for difficulties that can be overcome with effort.
+
 ## SCOPE BOUNDARY (MANDATORY)
 
 Реализуй ТОЛЬКО текущую задачу: __TASK_CONTENT__

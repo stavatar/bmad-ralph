@@ -1210,6 +1210,13 @@ func (r *Runner) execute(ctx context.Context) error {
 						return fmt.Errorf("runner: parse result: %w", parseErr)
 					}
 					sessionID = sr.SessionID
+
+					// BLOCKER detection: check before findings evaluation.
+					// Full escalation integration (TaskEscalation, handleEpicRegen)
+					// will be wired in Stories 22.7 and Epic 24.
+					if reason := ParseBlocker(string(raw.Stdout)); reason != "" {
+						log.Warn("blocker detected", "reason", reason)
+					}
 					execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
 					if r.Metrics != nil {
 						resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
