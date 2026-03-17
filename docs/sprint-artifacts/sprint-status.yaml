@@ -345,7 +345,7 @@ development_status:
   22-2-progress-detection-progressfiles-fileschanged: done
   22-3-stuck-detection-refactor: ready-for-dev
   22-4-skip-resume-stuck-crash-detection: backlog
-  22-5-runverifycommand-verify-after-commit: ready-for-dev
+  22-5-runverifycommand-verify-after-commit: review
   22-6-parseblocker-blocker-protocol: done
   22-7-escalationaction-type-taskescalation-struct: review
   epic-22-retrospective: optional

@@ -2,13 +2,18 @@ package runner
 
 import (
 	"context"
+	"fmt"
+	"os/exec"
 	"regexp"
 	"strings"
+
+	"github.com/bmad-ralph/bmad-ralph/config"
 )
 
 // blockerRE matches the BLOCKER signal in session output.
-// Format: [BLOCKER: reason description] — case-insensitive, first match.
-var blockerRE = regexp.MustCompile(`(?i)\[BLOCKER:\s*(.+)\]`)
+// Format: [BLOCKER: reason description] — case-insensitive, lazy (first match).
+// Note: lazy .+? stops at first ], so nested brackets in reason are truncated.
+var blockerRE = regexp.MustCompile(`(?i)\[BLOCKER:\s*(.+?)\]`)
 
 // ParseBlocker extracts the blocker reason from raw session output.
 // Returns the trimmed reason string, or "" if no BLOCKER marker found.
@@ -46,6 +51,35 @@ type TaskEscalation struct {
 type DiagnosticResult struct {
 	Action string
 	Reason string
+}
+
+// RunVerifyCommand executes the user-configured verify command (e.g., "go test ./...")
+// and returns combined stdout+stderr output. Output is truncated to DefaultVerifyOutputMax
+// characters with a "[TRUNCATED]" marker appended when truncation occurs.
+// Returns ("", nil) when VerifyCommand is empty (no-op).
+// On command failure (non-zero exit), output is still returned (test failures produce useful output).
+// Only truly broken execution (command not found) returns an error.
+func RunVerifyCommand(ctx context.Context, cfg *config.Config) (string, error) {
+	if cfg.VerifyCommand == "" {
+		return "", nil
+	}
+
+	cmd := exec.CommandContext(ctx, "sh", "-c", cfg.VerifyCommand)
+	cmd.Dir = cfg.ProjectRoot
+	out, err := cmd.CombinedOutput()
+	output := string(out)
+
+	// Command not found or exec failure with no output — propagate error.
+	if err != nil && len(out) == 0 {
+		return "", fmt.Errorf("runner: verify command: %w", err)
+	}
+
+	// Truncate to DefaultVerifyOutputMax characters.
+	if len(output) > config.DefaultVerifyOutputMax {
+		output = output[:config.DefaultVerifyOutputMax] + "\n[TRUNCATED]"
+	}
+
+	return output, nil
 }
 
 // handleStuck processes a stuck task (no progress detected).

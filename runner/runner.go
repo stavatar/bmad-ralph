@@ -783,6 +783,7 @@ type Runner struct {
 	Logger                *RunLogger                                                                     // structured log writer; nil = NopLogger
 	Metrics               *MetricsCollector                                                              // accumulates session metrics; nil = no collection
 	Similarity            *SimilarityDetector                                                            // detects repeating diff patterns; nil = disabled (Story 7.8)
+	lastVerifyOutput      string                                                                         // output from last RunVerifyCommand after commit (Story 22.5)
 }
 
 // logger returns the Runner's logger, falling back to NopLogger when Logger is nil.
@@ -1326,7 +1327,17 @@ func (r *Runner) execute(ctx context.Context) error {
 							if r.Metrics != nil {
 								r.Metrics.RecordGitDiff(*diffStats)
 							}
-							// Story 7.8: similarity detection using Packages from DiffStats
+							// Story 22.5: run verify command after commit detection
+						verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+						if verifyErr != nil {
+							log.Warn("verify command failed", "error", verifyErr.Error())
+						} else {
+							r.lastVerifyOutput = verifyOutput
+							if len(verifyOutput) > 0 {
+								log.Info("verify_command output available", "length", fmt.Sprintf("%d", len(verifyOutput)))
+							}
+						}
+						// Story 7.8: similarity detection using Packages from DiffStats
 							if r.Similarity != nil {
 								r.Similarity.Push(diffStats.Packages)
 								simLevel, simScore := r.Similarity.Check()
