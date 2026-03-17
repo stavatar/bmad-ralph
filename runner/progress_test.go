@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -189,5 +190,84 @@ func TestProgressFiles_Integration(t *testing.T) {
 	}
 	if !filesChanged(prev, current) {
 		t.Errorf("new file added, should detect change: prev=%v, current=%v", prev, current)
+	}
+}
+
+// TestGetFileTree_ReturnsFileList verifies getFileTree returns committed filenames (AC-1).
+func TestGetFileTree_ReturnsFileList(t *testing.T) {
+	dir := setupGitRepo(t)
+
+	// Add a second file
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", "main.go")
+	runGit(t, dir, "commit", "-m", "add main.go")
+
+	got := getFileTree(context.Background(), dir)
+	if got == "" {
+		t.Fatal("getFileTree returned empty string for repo with files")
+	}
+	if !strings.Contains(got, "README.md") {
+		t.Errorf("getFileTree output should contain README.md, got: %q", got)
+	}
+	if !strings.Contains(got, "main.go") {
+		t.Errorf("getFileTree output should contain main.go, got: %q", got)
+	}
+}
+
+// TestGetFileTree_ErrorReturnsEmpty verifies getFileTree returns "" on invalid path (AC-2).
+func TestGetFileTree_ErrorReturnsEmpty(t *testing.T) {
+	got := getFileTree(context.Background(), filepath.Join(t.TempDir(), "nonexistent"))
+	if got != "" {
+		t.Errorf("getFileTree on invalid path should return empty, got: %q", got)
+	}
+}
+
+// TestGetFileTree_EmptyRepo verifies getFileTree returns "" for repo with no committed files (AC-1, AC-2).
+func TestGetFileTree_EmptyRepo(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init")
+	// git ls-files on repo with no commits returns empty
+	got := getFileTree(context.Background(), dir)
+	if got != "" {
+		t.Errorf("getFileTree on empty repo should return empty, got: %q", got)
+	}
+}
+
+// TestGetLearningsContent_ReadsFile verifies content is returned when LEARNINGS.md exists (AC-3).
+func TestGetLearningsContent_ReadsFile(t *testing.T) {
+	dir := t.TempDir()
+	content := "## Learnings\n- lesson 1\n- lesson 2\n"
+	if err := os.WriteFile(filepath.Join(dir, "LEARNINGS.md"), []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := getLearningsContent(dir)
+	if got != content {
+		t.Errorf("getLearningsContent = %q, want %q", got, content)
+	}
+}
+
+// TestGetLearningsContent_MissingReturnsEmpty verifies "" returned when file absent (AC-4).
+func TestGetLearningsContent_MissingReturnsEmpty(t *testing.T) {
+	dir := t.TempDir()
+	got := getLearningsContent(dir)
+	if got != "" {
+		t.Errorf("getLearningsContent with no file should return empty, got: %q", got)
+	}
+}
+
+// TestGetLearningsContent_DirectoryInsteadOfFile verifies "" returned when LEARNINGS.md is a directory (AC-4).
+func TestGetLearningsContent_DirectoryInsteadOfFile(t *testing.T) {
+	dir := t.TempDir()
+	learningsDir := filepath.Join(dir, "LEARNINGS.md")
+	if err := os.MkdirAll(learningsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := getLearningsContent(dir)
+	if got != "" {
+		t.Errorf("getLearningsContent with directory should return empty, got: %q", got)
 	}
 }

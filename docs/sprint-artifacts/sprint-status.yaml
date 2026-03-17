@@ -343,10 +343,10 @@ development_status:
   epic-22: in-progress
   22-1-escalation-config-fields-defaults-validation: done
   22-2-progress-detection-progressfiles-fileschanged: done
-  22-3-stuck-detection-refactor: backlog
+  22-3-stuck-detection-refactor: ready-for-dev
   22-4-skip-resume-stuck-crash-detection: backlog
   22-5-runverifycommand-verify-after-commit: ready-for-dev
-  22-6-parseblocker-blocker-protocol: review
+  22-6-parseblocker-blocker-protocol: done
   22-7-escalationaction-type-taskescalation-struct: review
   epic-22-retrospective: optional
 
@@ -362,10 +362,10 @@ development_status:
 
   # Epic 24: Smart Diagnosis + Epic Regeneration (6 stories)
   epic-24: backlog
-  24-1-getfiletree-getlearningscontent-helpers: ready-for-dev
+  24-1-getfiletree-getlearningscontent-helpers: review
   24-2-haiku-diagnostic-prompt-rundiagnostic: backlog
   24-3-step0-integration-exhausted-trigger: backlog
-  24-4-epic-regen-prompt-regenepic: backlog
+  24-4-epic-regen-prompt-regenepic: ready-for-dev
   24-5-step3-integration-handleepicregen: backlog
   24-6-model-fallback-api-errors: backlog
   epic-24-retrospective: optional

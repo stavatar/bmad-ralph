@@ -2250,6 +2250,28 @@ func progressFiles(ctx context.Context, projectRoot string) ([]string, error) {
 	return files, nil
 }
 
+// getFileTree returns the list of tracked files in projectRoot via git ls-files.
+// On any error, returns "" (graceful degradation for escalation prompts).
+func getFileTree(ctx context.Context, projectRoot string) string {
+	cmd := exec.CommandContext(ctx, "git", "ls-files")
+	cmd.Dir = projectRoot
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// getLearningsContent reads LEARNINGS.md from projectRoot and returns its content.
+// Returns "" if the file does not exist or on any other error (graceful degradation).
+func getLearningsContent(projectRoot string) string {
+	data, err := os.ReadFile(filepath.Join(projectRoot, "LEARNINGS.md"))
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
 // filesChanged compares two sorted file slices and returns true if contents differ.
 // nil and empty slices are treated as equivalent (both mean "no files").
 func filesChanged(prev, current []string) bool {
