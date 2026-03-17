@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
@@ -455,6 +456,7 @@ type interleavedOpts struct {
 	GenerateWaveFn  GenerateWaveFn // nil → plan.GenerateWave
 	ProgressWriter  io.Writer
 	StdinReader     io.Reader      // nil → os.Stdin
+	SleepFn         func(time.Duration) // nil → time.Sleep; injectable for testable backoff (Story 25.3)
 }
 
 // codeContextBudget is the character limit for extractCodeContext output.
@@ -591,6 +593,10 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 	if ccFn == nil {
 		ccFn = extractCodeContext
 	}
+	sleepFn := opts.SleepFn
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
 
 	// Populate completedEpics from recovery state.
 	if resumeWave > 0 && existingState != nil {
@@ -669,24 +675,45 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 				os.Remove(staleFile) // best-effort
 			}
 
-			var genErr error
-			results, _, genErr = genWave(ctx, cfg, plan.WaveOpts{
-				Inputs:             opts.Inputs,
-				EpicPlan:           epicPlan,
-				EpicBodies:         epicBodies,
-				WaveEpics:          waveEpics,
-				WaveNumber:         waveNum,
-				CompletedEpics:     completedEpics,
-				CodeContextSummary: codeContext,
-				KnowledgeSummary:   knowledgeSummary,
-				Stack:              opts.Stack,
-				OutputDir:          opts.OutputDir,
-				MaxRetries:         opts.MaxRetries,
-				NoReview:           opts.NoReview,
-				ProgressWriter:     pw,
-			})
-			if genErr != nil {
-				return fmt.Errorf("ralph: interleaved: wave %d: %w", waveNum, genErr)
+			// Story 25.3: retry genWave with exponential backoff on transient errors.
+			var lastGenErr error
+			maxAttempts := opts.MaxRetries + 1 // MaxRetries = additional retries beyond initial attempt
+			if maxAttempts < 1 {
+				maxAttempts = 1
+			}
+			for attempt := 0; attempt < maxAttempts; attempt++ {
+				if attempt > 0 {
+					backoff := time.Duration(1<<uint(attempt-1)) * time.Second
+					fmt.Fprintf(pw, "[wave-%d] GenWave retry %d/%d, backoff %v\n", waveNum, attempt, opts.MaxRetries, backoff)
+					sleepFn(backoff)
+					if ctx.Err() != nil {
+						return fmt.Errorf("ralph: interleaved: wave %d: context cancelled during retry: %w", waveNum, ctx.Err())
+					}
+				}
+				var genErr error
+				results, _, genErr = genWave(ctx, cfg, plan.WaveOpts{
+					Inputs:             opts.Inputs,
+					EpicPlan:           epicPlan,
+					EpicBodies:         epicBodies,
+					WaveEpics:          waveEpics,
+					WaveNumber:         waveNum,
+					CompletedEpics:     completedEpics,
+					CodeContextSummary: codeContext,
+					KnowledgeSummary:   knowledgeSummary,
+					Stack:              opts.Stack,
+					OutputDir:          opts.OutputDir,
+					MaxRetries:         opts.MaxRetries,
+					NoReview:           opts.NoReview,
+					ProgressWriter:     pw,
+				})
+				if genErr == nil {
+					lastGenErr = nil
+					break
+				}
+				lastGenErr = genErr
+			}
+			if lastGenErr != nil {
+				return fmt.Errorf("ralph: interleaved: wave %d: %w", waveNum, lastGenErr)
 			}
 		}
 

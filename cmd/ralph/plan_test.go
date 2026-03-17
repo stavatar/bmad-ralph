@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -1843,5 +1844,273 @@ func TestSmartMergeStatus_Idempotent(t *testing.T) {
 	second := runner.SmartMergeStatus(first, new)
 	if first != second {
 		t.Errorf("SmartMergeStatus not idempotent:\n  first:  %q\n  second: %q", first, second)
+	}
+}
+
+// --- Story 25.3: GenWave retry + exponential backoff tests ---
+
+// singleEpicPlanContent is a 1-epic plan producing 1 wave for retry tests.
+const singleEpicPlanContent = `---
+epics:
+  - id: "svc"
+    title: "Service"
+    depends_on: []
+    shared_files: []
+---
+
+## svc: Service
+
+Build the service layer.
+`
+
+// failNTimesGenWave returns a GenerateWaveFn that fails the first N calls then succeeds.
+func failNTimesGenWave(failCount int, successResults map[string]string) GenerateWaveFn {
+	mu := &sync.Mutex{}
+	callNum := 0
+	return func(_ context.Context, _ *config.Config, opts plan.WaveOpts) (map[string]string, []plan.PhaseResult, error) {
+		mu.Lock()
+		n := callNum
+		callNum++
+		mu.Unlock()
+
+		if n < failCount {
+			return nil, nil, fmt.Errorf("transient API error (attempt %d)", n)
+		}
+
+		results := make(map[string]string, len(opts.WaveEpics))
+		var phaseResults []plan.PhaseResult
+		for _, epicID := range opts.WaveEpics {
+			content := successResults[epicID]
+			if content == "" {
+				content = fmt.Sprintf("# Tasks for %s\n- [ ] task1\n  source: prd.md#FR1", epicID)
+			}
+			results[epicID] = content
+			phaseResults = append(phaseResults, plan.PhaseResult{
+				Phase:  fmt.Sprintf("tasks-%s", epicID),
+				EpicID: epicID,
+			})
+		}
+		return results, phaseResults, nil
+	}
+}
+
+// alwaysFailGenWave returns a GenerateWaveFn that always fails.
+func alwaysFailGenWave() GenerateWaveFn {
+	return func(_ context.Context, _ *config.Config, _ plan.WaveOpts) (map[string]string, []plan.PhaseResult, error) {
+		return nil, nil, fmt.Errorf("persistent API error")
+	}
+}
+
+// trackingSleepFn records durations passed to sleep without actually sleeping.
+type trackingSleepFn struct {
+	mu        sync.Mutex
+	durations []time.Duration
+}
+
+func (ts *trackingSleepFn) fn() func(time.Duration) {
+	return func(d time.Duration) {
+		ts.mu.Lock()
+		defer ts.mu.Unlock()
+		ts.durations = append(ts.durations, d)
+	}
+}
+
+func (ts *trackingSleepFn) getDurations() []time.Duration {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return append([]time.Duration{}, ts.durations...)
+}
+
+// TestGenWaveRetry_FailThenSucceed verifies retry recovers from a transient failure (AC-1, AC-5).
+func TestGenWaveRetry_FailThenSucceed(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{ProjectRoot: dir}
+
+	tracker := &trackingRunner{}
+	sleep := &trackingSleepFn{}
+	genWave := failNTimesGenWave(1, map[string]string{"svc": "# svc tasks\n- [ ] build service"})
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     2,
+		RunnerFn:       tracker.fn(),
+		Phase1Fn:       mockPhase1(singleEpicPlanContent),
+		GenerateWaveFn: genWave,
+		CodeContextFn:  (&waveCodeContext{results: []string{"ctx"}}).fn(),
+		ProgressWriter: &buf,
+		SleepFn:        sleep.fn(),
+	})
+	if err != nil {
+		t.Fatalf("runInterleaved error: %v", err)
+	}
+
+	// Verify RunnerFn was called (wave succeeded after retry).
+	if len(tracker.calls) != 1 {
+		t.Errorf("RunnerFn called %d times, want 1", len(tracker.calls))
+	}
+
+	// Verify sleep was called once (1 retry = 1 backoff).
+	durations := sleep.getDurations()
+	if len(durations) != 1 {
+		t.Fatalf("sleep called %d times, want 1", len(durations))
+	}
+	if durations[0] != 1*time.Second {
+		t.Errorf("first backoff = %v, want 1s", durations[0])
+	}
+}
+
+// TestGenWaveRetry_AllFail verifies error is returned when all retries exhausted (AC-4, AC-5).
+func TestGenWaveRetry_AllFail(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{ProjectRoot: dir}
+
+	sleep := &trackingSleepFn{}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     2,
+		RunnerFn:       (&trackingRunner{}).fn(),
+		Phase1Fn:       mockPhase1(singleEpicPlanContent),
+		GenerateWaveFn: alwaysFailGenWave(),
+		CodeContextFn:  (&waveCodeContext{results: []string{"ctx"}}).fn(),
+		ProgressWriter: &buf,
+		SleepFn:        sleep.fn(),
+	})
+	if err == nil {
+		t.Fatal("expected error when all retries fail, got nil")
+	}
+
+	// Error should contain wave number and the underlying error.
+	if !strings.Contains(err.Error(), "wave 1") {
+		t.Errorf("error should contain 'wave 1', got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "persistent API error") {
+		t.Errorf("error should contain inner cause 'persistent API error', got: %v", err)
+	}
+
+	// Verify sleep was called twice (MaxRetries=2 = 2 retries = 2 backoffs).
+	durations := sleep.getDurations()
+	if len(durations) != 2 {
+		t.Fatalf("sleep called %d times, want 2", len(durations))
+	}
+}
+
+// TestGenWaveRetry_ExponentialBackoff verifies backoff durations follow 1s, 2s, 4s pattern (AC-2).
+func TestGenWaveRetry_ExponentialBackoff(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{ProjectRoot: dir}
+
+	sleep := &trackingSleepFn{}
+	// Fail 3 times, then succeed on 4th attempt. MaxRetries=3 = 4 total attempts.
+	genWave := failNTimesGenWave(3, map[string]string{"svc": "# svc tasks"})
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     3,
+		RunnerFn:       (&trackingRunner{}).fn(),
+		Phase1Fn:       mockPhase1(singleEpicPlanContent),
+		GenerateWaveFn: genWave,
+		CodeContextFn:  (&waveCodeContext{results: []string{"ctx"}}).fn(),
+		ProgressWriter: &buf,
+		SleepFn:        sleep.fn(),
+	})
+	if err != nil {
+		t.Fatalf("runInterleaved error: %v", err)
+	}
+
+	durations := sleep.getDurations()
+	wantDurations := []time.Duration{1 * time.Second, 2 * time.Second, 4 * time.Second}
+	if len(durations) != len(wantDurations) {
+		t.Fatalf("sleep called %d times, want %d", len(durations), len(wantDurations))
+	}
+	for i, want := range wantDurations {
+		if durations[i] != want {
+			t.Errorf("backoff[%d] = %v, want %v", i, durations[i], want)
+		}
+	}
+}
+
+// TestGenWaveRetry_MaxRetriesZero verifies no retry on MaxRetries=0 (AC-1).
+func TestGenWaveRetry_MaxRetriesZero(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{ProjectRoot: dir}
+
+	sleep := &trackingSleepFn{}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		RunnerFn:       (&trackingRunner{}).fn(),
+		Phase1Fn:       mockPhase1(singleEpicPlanContent),
+		GenerateWaveFn: alwaysFailGenWave(),
+		CodeContextFn:  (&waveCodeContext{results: []string{"ctx"}}).fn(),
+		ProgressWriter: &buf,
+		SleepFn:        sleep.fn(),
+	})
+	if err == nil {
+		t.Fatal("expected error with MaxRetries=0 and failing genWave, got nil")
+	}
+	if !strings.Contains(err.Error(), "persistent API error") {
+		t.Errorf("error should contain inner cause, got: %v", err)
+	}
+
+	// No sleep should have been called (single attempt, no retries).
+	durations := sleep.getDurations()
+	if len(durations) != 0 {
+		t.Errorf("sleep called %d times, want 0 (no retries)", len(durations))
+	}
+}
+
+// TestGenWaveRetry_LogMessage verifies retry log format (AC-3).
+func TestGenWaveRetry_LogMessage(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{ProjectRoot: dir}
+
+	sleep := &trackingSleepFn{}
+	genWave := failNTimesGenWave(2, map[string]string{"svc": "# svc tasks"})
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     2,
+		RunnerFn:       (&trackingRunner{}).fn(),
+		Phase1Fn:       mockPhase1(singleEpicPlanContent),
+		GenerateWaveFn: genWave,
+		CodeContextFn:  (&waveCodeContext{results: []string{"ctx"}}).fn(),
+		ProgressWriter: &buf,
+		SleepFn:        sleep.fn(),
+	})
+	if err != nil {
+		t.Fatalf("runInterleaved error: %v", err)
+	}
+
+	output := buf.String()
+
+	// Verify retry log messages with correct format: "[wave-N] GenWave retry X/Y, backoff Zs"
+	if !strings.Contains(output, "[wave-1] GenWave retry 1/2") {
+		t.Errorf("output should contain first retry log, got:\n%s", output)
+	}
+	if !strings.Contains(output, "[wave-1] GenWave retry 2/2") {
+		t.Errorf("output should contain second retry log, got:\n%s", output)
+	}
+	if !strings.Contains(output, "backoff 1s") {
+		t.Errorf("output should contain 'backoff 1s', got:\n%s", output)
+	}
+	if !strings.Contains(output, "backoff 2s") {
+		t.Errorf("output should contain 'backoff 2s', got:\n%s", output)
 	}
 }
