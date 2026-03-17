@@ -22,6 +22,15 @@ var regenEpicTemplate string
 //go:embed prompts/rewrite.md
 var rewriteTemplate string
 
+//go:embed prompts/diagnostic.md
+var diagnosticTemplate string
+
+// actionRE matches "ACTION: continue|rewrite|prerequisite" (case-insensitive).
+var actionRE = regexp.MustCompile(`(?i)ACTION:\s*(continue|rewrite|prerequisite)`)
+
+// reasonRE matches "REASON: explanation" (case-insensitive, greedy to end of line).
+var reasonRE = regexp.MustCompile(`(?i)REASON:\s*(.+)`)
+
 // blockerRE matches the BLOCKER signal in session output.
 // Format: [BLOCKER: reason description] — case-insensitive, lazy (first match).
 // Note: lazy .+? stops at first ], so nested brackets in reason are truncated.
@@ -223,6 +232,88 @@ func RewriteTask(ctx context.Context, cfg *config.Config, params RewriteParams) 
 	}
 
 	return strings.TrimSpace(result.Output), nil
+}
+
+// DiagnosticParams holds parameters for the Haiku diagnostic session.
+type DiagnosticParams struct {
+	TaskText     string // task description
+	VerifyOutput string // verify command output (optional)
+	Learnings    string // accumulated learnings (optional)
+	FileTree     string // project file tree (optional)
+	DirtyFiles   string // uncommitted file list (optional)
+}
+
+// RunDiagnostic runs a Haiku diagnostic session to determine the best recovery action.
+// Returns DiagnosticResult with Action ("continue", "rewrite", or "prerequisite") and Reason.
+// On unparseable response, defaults to Action="rewrite" (conservative fallback).
+func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) {
+	td := config.TemplateData{
+		HasVerifyOutput: params.VerifyOutput != "",
+		HasLearnings:    params.Learnings != "",
+		HasFileTree:     params.FileTree != "",
+		HasDirtyFiles:   params.DirtyFiles != "",
+	}
+
+	replacements := map[string]string{
+		"__TASK_TEXT__": params.TaskText,
+	}
+	if params.VerifyOutput != "" {
+		replacements["__VERIFY_OUTPUT__"] = params.VerifyOutput
+	}
+	if params.FileTree != "" {
+		replacements["__FILE_TREE__"] = params.FileTree
+	}
+	if params.Learnings != "" {
+		replacements["__LEARNINGS__"] = params.Learnings
+	}
+	if params.DirtyFiles != "" {
+		replacements["__DIRTY_FILES__"] = params.DirtyFiles
+	}
+
+	prompt, promptErr := config.AssemblePrompt(diagnosticTemplate, td, replacements)
+	if promptErr != nil {
+		return nil, fmt.Errorf("runner: run diagnostic: assemble prompt: %w", promptErr)
+	}
+
+	opts := session.Options{
+		Command:                    cfg.ClaudeCommand,
+		Dir:                        cfg.ProjectRoot,
+		Prompt:                     prompt,
+		MaxTurns:                   2,
+		Model:                      cfg.DiagnosticModel,
+		OutputJSON:                 true,
+		DangerouslySkipPermissions: true,
+		AllowedTools:               "Read Glob Grep",
+	}
+
+	raw, execErr := session.Execute(ctx, opts)
+	if execErr != nil {
+		return nil, fmt.Errorf("runner: run diagnostic: %w", execErr)
+	}
+
+	result, parseErr := session.ParseResult(raw, 0)
+	if parseErr != nil {
+		return nil, fmt.Errorf("runner: run diagnostic: parse result: %w", parseErr)
+	}
+
+	output := result.Output
+
+	// Parse action from response.
+	actionMatch := actionRE.FindStringSubmatch(output)
+	if actionMatch == nil {
+		return &DiagnosticResult{
+			Action: "rewrite",
+			Reason: "unparseable diagnostic output",
+		}, nil
+	}
+
+	action := strings.ToLower(actionMatch[1])
+	reason := "no reason provided"
+	if reasonMatch := reasonRE.FindStringSubmatch(output); reasonMatch != nil {
+		reason = strings.TrimSpace(reasonMatch[1])
+	}
+
+	return &DiagnosticResult{Action: action, Reason: reason}, nil
 }
 
 // handleStuck processes a stuck task (no progress detected).

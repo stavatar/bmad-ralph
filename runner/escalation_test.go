@@ -622,3 +622,246 @@ func TestRewriteParams_ZeroValue(t *testing.T) {
 		t.Errorf("FileTree = %q, want empty", p.FileTree)
 	}
 }
+
+// --- Story 24.2: RunDiagnostic tests ---
+
+// TestRunDiagnostic_TemplateParses verifies embedded diagnostic.md is a valid Go template (AC-7).
+func TestRunDiagnostic_TemplateParses(t *testing.T) {
+	if diagnosticTemplate == "" {
+		t.Fatal("diagnosticTemplate is empty — go:embed failed")
+	}
+
+	td := config.TemplateData{
+		HasVerifyOutput: true,
+		HasLearnings:    true,
+		HasFileTree:     true,
+		HasDirtyFiles:   true,
+	}
+	replacements := map[string]string{
+		"__TASK_TEXT__":      "implement login",
+		"__VERIFY_OUTPUT__": "FAIL: test_auth",
+		"__FILE_TREE__":     "src/auth.go",
+		"__LEARNINGS__":     "check imports",
+		"__DIRTY_FILES__":   "src/auth.go\nsrc/main.go",
+	}
+	_, err := config.AssemblePrompt(diagnosticTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+}
+
+// TestRunDiagnostic_ActionParsing verifies regex parsing for all actions + case + unparseable (AC-3, AC-4, AC-7, AC-8).
+func TestRunDiagnostic_ActionParsing(t *testing.T) {
+	tests := []struct {
+		name       string
+		output     string
+		wantAction string
+		wantReason string
+	}{
+		{
+			"action continue",
+			"ACTION: continue\nREASON: making progress on the task",
+			"continue",
+			"making progress on the task",
+		},
+		{
+			"action rewrite",
+			"ACTION: rewrite\nREASON: wrong file paths in task description",
+			"rewrite",
+			"wrong file paths in task description",
+		},
+		{
+			"action prerequisite",
+			"ACTION: prerequisite\nREASON: missing auth module dependency",
+			"prerequisite",
+			"missing auth module dependency",
+		},
+		{
+			"case insensitive uppercase",
+			"ACTION: CONTINUE\nREASON: task is progressing",
+			"continue",
+			"task is progressing",
+		},
+		{
+			"case insensitive mixed",
+			"Action: Rewrite\nReason: approach is wrong",
+			"rewrite",
+			"approach is wrong",
+		},
+		{
+			"unparseable garbage",
+			"I think the task needs more work, maybe try again later",
+			"rewrite",
+			"unparseable diagnostic output",
+		},
+		{
+			"empty output",
+			"",
+			"rewrite",
+			"unparseable diagnostic output",
+		},
+		{
+			"action without reason",
+			"ACTION: prerequisite",
+			"prerequisite",
+			"no reason provided",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Test regex parsing directly (same logic as RunDiagnostic output parsing).
+			actionMatch := actionRE.FindStringSubmatch(tt.output)
+			if actionMatch == nil {
+				if tt.wantAction != "rewrite" || tt.wantReason != "unparseable diagnostic output" {
+					t.Fatalf("expected action match for %q", tt.output)
+				}
+				return // Default fallback case validated
+			}
+
+			action := strings.ToLower(actionMatch[1])
+			if action != tt.wantAction {
+				t.Errorf("action = %q, want %q", action, tt.wantAction)
+			}
+
+			reason := "no reason provided"
+			if reasonMatch := reasonRE.FindStringSubmatch(tt.output); reasonMatch != nil {
+				reason = strings.TrimSpace(reasonMatch[1])
+			}
+			if reason != tt.wantReason {
+				t.Errorf("reason = %q, want %q", reason, tt.wantReason)
+			}
+		})
+	}
+}
+
+// TestRunDiagnostic_PromptContainsContext verifies prompt includes task text and file tree (AC-6, AC-7).
+func TestRunDiagnostic_PromptContainsContext(t *testing.T) {
+	td := config.TemplateData{HasFileTree: true}
+	replacements := map[string]string{
+		"__TASK_TEXT__": "Build REST API for user management",
+		"__FILE_TREE__": "src/api/routes.go\nsrc/models/user.go",
+	}
+	prompt, err := config.AssemblePrompt(diagnosticTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+
+	if !strings.Contains(prompt, "Build REST API for user management") {
+		t.Error("prompt should contain task text")
+	}
+	if !strings.Contains(prompt, "src/api/routes.go") {
+		t.Error("prompt should contain file tree")
+	}
+}
+
+// TestRunDiagnostic_ConditionalSections verifies optional sections appear/disappear (AC-6).
+func TestRunDiagnostic_ConditionalSections(t *testing.T) {
+	// Without optional sections
+	td := config.TemplateData{}
+	replacements := map[string]string{"__TASK_TEXT__": "task"}
+	prompt, err := config.AssemblePrompt(diagnosticTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+	if strings.Contains(prompt, "Verify Command Errors") {
+		t.Error("without HasVerifyOutput, verify section should be absent")
+	}
+	if strings.Contains(prompt, "Project Learnings") {
+		t.Error("without HasLearnings, learnings section should be absent")
+	}
+	if strings.Contains(prompt, "Project File Tree") {
+		t.Error("without HasFileTree, file tree section should be absent")
+	}
+	if strings.Contains(prompt, "Dirty Files") {
+		t.Error("without HasDirtyFiles, dirty files section should be absent")
+	}
+
+	// With all optional sections
+	td2 := config.TemplateData{HasVerifyOutput: true, HasLearnings: true, HasFileTree: true, HasDirtyFiles: true}
+	replacements2 := map[string]string{
+		"__TASK_TEXT__":      "task",
+		"__VERIFY_OUTPUT__": "test errors here",
+		"__LEARNINGS__":     "learned something",
+		"__FILE_TREE__":     "file-tree.txt",
+		"__DIRTY_FILES__":   "modified.go",
+	}
+	prompt2, err := config.AssemblePrompt(diagnosticTemplate, td2, replacements2)
+	if err != nil {
+		t.Fatalf("AssemblePrompt with optionals failed: %v", err)
+	}
+	if !strings.Contains(prompt2, "Verify Command Errors") {
+		t.Error("with HasVerifyOutput, verify section should be present")
+	}
+	if !strings.Contains(prompt2, "test errors here") {
+		t.Error("verify output content should be present")
+	}
+	if !strings.Contains(prompt2, "Project Learnings") {
+		t.Error("with HasLearnings, learnings section should be present")
+	}
+	if !strings.Contains(prompt2, "learned something") {
+		t.Error("learnings content should be present")
+	}
+	if !strings.Contains(prompt2, "Project File Tree") {
+		t.Error("with HasFileTree, file tree section should be present")
+	}
+	if !strings.Contains(prompt2, "Dirty Files") {
+		t.Error("with HasDirtyFiles, dirty files section should be present")
+	}
+	if !strings.Contains(prompt2, "modified.go") {
+		t.Error("dirty files content should be present")
+	}
+}
+
+// TestRunDiagnostic_PromptContainsResponseFormat verifies response format specification (AC-6).
+func TestRunDiagnostic_PromptContainsResponseFormat(t *testing.T) {
+	td := config.TemplateData{}
+	replacements := map[string]string{"__TASK_TEXT__": "task"}
+	prompt, err := config.AssemblePrompt(diagnosticTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+
+	if !strings.Contains(prompt, "ACTION: continue|rewrite|prerequisite") {
+		t.Error("prompt should contain response format specification")
+	}
+	if !strings.Contains(prompt, "REASON:") {
+		t.Error("prompt should contain REASON format specification")
+	}
+}
+
+// TestDiagnosticParams_ZeroValue verifies all fields have correct zero values.
+func TestDiagnosticParams_ZeroValue(t *testing.T) {
+	var p DiagnosticParams
+	if p.TaskText != "" {
+		t.Errorf("TaskText = %q, want empty", p.TaskText)
+	}
+	if p.VerifyOutput != "" {
+		t.Errorf("VerifyOutput = %q, want empty", p.VerifyOutput)
+	}
+	if p.Learnings != "" {
+		t.Errorf("Learnings = %q, want empty", p.Learnings)
+	}
+	if p.FileTree != "" {
+		t.Errorf("FileTree = %q, want empty", p.FileTree)
+	}
+	if p.DirtyFiles != "" {
+		t.Errorf("DirtyFiles = %q, want empty", p.DirtyFiles)
+	}
+}
+
+// TestActionRE_PackageScopeVar verifies regex compiles and matches correctly (AC-3).
+func TestActionRE_PackageScopeVar(t *testing.T) {
+	m := actionRE.FindStringSubmatch("ACTION: continue")
+	if m == nil || m[1] != "continue" {
+		t.Errorf("actionRE failed to match 'ACTION: continue', got %v", m)
+	}
+}
+
+// TestReasonRE_PackageScopeVar verifies regex compiles and matches correctly (AC-3).
+func TestReasonRE_PackageScopeVar(t *testing.T) {
+	m := reasonRE.FindStringSubmatch("REASON: the task needs more work")
+	if m == nil || strings.TrimSpace(m[1]) != "the task needs more work" {
+		t.Errorf("reasonRE failed to match, got %v", m)
+	}
+}
