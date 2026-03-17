@@ -5671,9 +5671,11 @@ func TestRunner_Execute_GatePromptIncludesCost(t *testing.T) {
 // Story 7.5: Stuck Detection tests (AC1-AC6)
 // =============================================================================
 
-// TestRunner_Execute_StuckDetectionFeedbackInjected verifies that 2 consecutive no-commit
-// attempts trigger InjectFeedback with stuck message (AC2, AC6).
-func TestRunner_Execute_StuckDetectionFeedbackInjected(t *testing.T) {
+// TestRunner_Execute_StuckDetectionHandleStuckCalled verifies that consecutiveNoCommit >= threshold
+// triggers handleStuck (Story 23.1) and stuck is recorded in metrics.
+// After handleStuck, consecutiveNoCommit resets to 0 (AC-2), so subsequent iterations
+// don't re-trigger until threshold is reached again.
+func TestRunner_Execute_StuckDetectionHandleStuckCalled(t *testing.T) {
 	tmpDir := t.TempDir()
 	scenario := testutil.Scenario{
 		Name: "stuck-feedback",
@@ -5686,10 +5688,10 @@ func TestRunner_Execute_StuckDetectionFeedbackInjected(t *testing.T) {
 	mock := &testutil.MockGitClient{
 		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "aaa", "aaa"},
 	}
-	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r, stateDir := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
 	r.Cfg.MaxIterations = 3
 	r.Cfg.StuckThreshold = 2
-	r.Metrics = runner.NewMetricsCollector("stuck-run", nil) // exercise RecordRetry("stuck") positive path
+	r.Metrics = runner.NewMetricsCollector("stuck-run", nil)
 
 	rm, err := r.Execute(context.Background())
 	if err == nil {
@@ -5702,26 +5704,25 @@ func TestRunner_Execute_StuckDetectionFeedbackInjected(t *testing.T) {
 		t.Fatal("RunMetrics: want non-nil when Metrics set, got nil")
 	}
 
-	content, readErr := os.ReadFile(r.TasksFile)
-	if readErr != nil {
-		t.Fatalf("ReadFile tasks: %v", readErr)
+	// Story 23.1: handleStuck injects via --append-system-prompt (not tasks file).
+	// Verify the 3rd invocation (after stuck triggers) has --append-system-prompt.
+	args := testutil.ReadInvocationArgs(t, stateDir, 2) // step 2 = 3rd session
+	found := false
+	for _, a := range args {
+		if strings.Contains(a, "Task is stuck") {
+			found = true
+			break
+		}
 	}
-	taskContent := string(content)
-	// With deduplication, only the latest count survives (3 after 3 iterations).
-	if !strings.Contains(taskContent, "No commit in last 3 attempts") {
-		t.Errorf("tasks file missing 'No commit in last 3 attempts', got:\n%s", taskContent)
-	}
-	if !strings.Contains(taskContent, "Consider a different approach") {
-		t.Errorf("tasks file missing 'Consider a different approach', got:\n%s", taskContent)
-	}
-	if !strings.Contains(taskContent, config.FeedbackPrefix) {
-		t.Errorf("tasks file missing FeedbackPrefix %q", config.FeedbackPrefix)
+	if !found {
+		t.Errorf("3rd invocation args missing 'Task is stuck' injection, args = %v", args)
 	}
 }
 
 // TestRunner_Execute_StuckCounterResetsOnCommit verifies that consecutive no-commit counter
 // resets to 0 on successful commit (AC3). Cross-task scope: task 1 has 1 no-commit then commit
 // (reset), task 2 needs 2 fresh no-commits to trigger stuck — proves counter was reset.
+// Story 23.1: handleStuck injects via --append-system-prompt (not tasks file).
 func TestRunner_Execute_StuckCounterResetsOnCommit(t *testing.T) {
 	tmpDir := t.TempDir()
 	scenario := testutil.Scenario{
@@ -5730,8 +5731,8 @@ func TestRunner_Execute_StuckCounterResetsOnCommit(t *testing.T) {
 			{Type: "execute", ExitCode: 0, SessionID: "sr-001"}, // task 1: no commit
 			{Type: "execute", ExitCode: 0, SessionID: "sr-002"}, // task 1: commit
 			{Type: "execute", ExitCode: 0, SessionID: "sr-003"}, // task 2: no commit
-			{Type: "execute", ExitCode: 0, SessionID: "sr-004"}, // task 2: no commit (stuck)
-			{Type: "execute", ExitCode: 0, SessionID: "sr-005"}, // task 2: no commit (maxiter)
+			{Type: "execute", ExitCode: 0, SessionID: "sr-004"}, // task 2: no commit (stuck, count=2 → handleStuck → reset to 0)
+			{Type: "execute", ExitCode: 0, SessionID: "sr-005"}, // task 2: retry after stuck (maxiter exhausted)
 		},
 	}
 	mock := &testutil.MockGitClient{
@@ -5739,12 +5740,12 @@ func TestRunner_Execute_StuckCounterResetsOnCommit(t *testing.T) {
 			"aaa", "aaa", // task 1 attempt 1: no commit (count=1)
 			"aaa", "bbb", // task 1 attempt 2: commit (count→0)
 			"bbb", "bbb", // task 2 attempt 1: no commit (count=1)
-			"bbb", "bbb", // task 2 attempt 2: no commit (count=2 → stuck)
-			"bbb", "bbb", // task 2 attempt 3: no commit (count=3 → maxiter)
+			"bbb", "bbb", // task 2 attempt 2: no commit (count=2 → stuck → reset to 0)
+			"bbb", "bbb", // task 2 attempt 3: no commit (count=1, maxiter)
 		},
 	}
 	reviewCount := 0
-	r, _ := setupRunnerIntegration(t, tmpDir, threeOpenTasks, scenario, mock)
+	r, stateDir := setupRunnerIntegration(t, tmpDir, threeOpenTasks, scenario, mock)
 	r.Cfg.MaxIterations = 3
 	r.Cfg.StuckThreshold = 2
 
@@ -5765,19 +5766,17 @@ func TestRunner_Execute_StuckCounterResetsOnCommit(t *testing.T) {
 		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
 	}
 
-	content, readErr := os.ReadFile(r.TasksFile)
-	if readErr != nil {
-		t.Fatalf("ReadFile tasks: %v", readErr)
+	// Story 23.1: handleStuck injects via --append-system-prompt on step 5 (index 4).
+	args := testutil.ReadInvocationArgs(t, stateDir, 4) // step 5 = after stuck trigger
+	found := false
+	for _, a := range args {
+		if strings.Contains(a, "Task is stuck") {
+			found = true
+			break
+		}
 	}
-	taskContent := string(content)
-	// Counter reset at commit: task 2 reaches max count 3 (not 5+ which would occur without reset).
-	// With deduplication only the latest count survives, so "3 attempts" is the final state.
-	if !strings.Contains(taskContent, "No commit in last 3 attempts") {
-		t.Errorf("want 'No commit in last 3 attempts' (counter reset at commit), got:\n%s", taskContent)
-	}
-	// Exactly 1 feedback line — deduplication ensures only the latest count is kept.
-	if cnt := strings.Count(taskContent, config.FeedbackPrefix); cnt != 1 {
-		t.Errorf("strings.Count(FeedbackPrefix) = %d, want 1 (deduplication proof)", cnt)
+	if !found {
+		t.Errorf("step 5 args missing 'Task is stuck' injection, args = %v", args)
 	}
 	if reviewCount < 1 {
 		t.Errorf("reviewCount = %d, want >= 1 (task 1 committed)", reviewCount)
@@ -5851,7 +5850,8 @@ func TestRunner_Execute_StuckDoesNotTerminateLoop(t *testing.T) {
 }
 
 // TestRunner_Execute_StuckNilMetricsNoPanic verifies stuck detection works when Metrics is nil
-// — no panic from RecordRetry nil guard (AC2).
+// — no panic from RecordRetry nil guard (AC2). Story 23.1: handleStuck injects via
+// --append-system-prompt, verified by checking mock invocation args.
 func TestRunner_Execute_StuckNilMetricsNoPanic(t *testing.T) {
 	tmpDir := t.TempDir()
 	scenario := testutil.Scenario{
@@ -5859,13 +5859,14 @@ func TestRunner_Execute_StuckNilMetricsNoPanic(t *testing.T) {
 		Steps: []testutil.ScenarioStep{
 			{Type: "execute", ExitCode: 0, SessionID: "snm-001"},
 			{Type: "execute", ExitCode: 0, SessionID: "snm-002"},
+			{Type: "execute", ExitCode: 0, SessionID: "snm-003"},
 		},
 	}
 	mock := &testutil.MockGitClient{
-		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa"},
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "aaa", "aaa"},
 	}
-	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
-	r.Cfg.MaxIterations = 2
+	r, stateDir := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 3
 	r.Cfg.StuckThreshold = 2
 	r.Metrics = nil
 
@@ -5874,28 +5875,34 @@ func TestRunner_Execute_StuckNilMetricsNoPanic(t *testing.T) {
 		t.Fatalf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
 	}
 
-	content, readErr := os.ReadFile(r.TasksFile)
-	if readErr != nil {
-		t.Fatalf("ReadFile tasks: %v", readErr)
+	// Story 23.1: handleStuck fires at count=2 (step 2), injects into step 3 args.
+	args := testutil.ReadInvocationArgs(t, stateDir, 2) // step 3 (index 2)
+	found := false
+	for _, a := range args {
+		if strings.Contains(a, "Task is stuck") {
+			found = true
+			break
+		}
 	}
-	if !strings.Contains(string(content), "No commit in last 2 attempts") {
-		t.Errorf("stuck feedback should be injected even with nil Metrics")
+	if !found {
+		t.Errorf("step 3 args missing 'Task is stuck' injection (nil Metrics should not panic), args = %v", args)
 	}
 }
 
 // TestRunner_Execute_StuckExecErrorDoesNotAffectCounter verifies that exec errors (non-zero exit)
 // do NOT increment or reset the consecutive no-commit counter. Exec-error path skips headAfter
 // check entirely, so counter stays unchanged.
+// Story 23.1: handleStuck injects via --append-system-prompt.
 func TestRunner_Execute_StuckExecErrorDoesNotAffectCounter(t *testing.T) {
 	tmpDir := t.TempDir()
-	// Sequence: no-commit → exec-error → no-commit → stuck fires (count=2)
+	// Sequence: no-commit → exec-error → no-commit(stuck, reset→0) → no-commit (maxiter)
 	scenario := testutil.Scenario{
 		Name: "stuck-exec-error",
 		Steps: []testutil.ScenarioStep{
-			{Type: "execute", ExitCode: 0, SessionID: "see-001"}, // no commit
-			{Type: "execute", ExitCode: 1, SessionID: "see-002"}, // exec error
-			{Type: "execute", ExitCode: 0, SessionID: "see-003"}, // no commit
-			{Type: "execute", ExitCode: 0, SessionID: "see-004"}, // no commit (maxiter)
+			{Type: "execute", ExitCode: 0, SessionID: "see-001"}, // no commit (count=1)
+			{Type: "execute", ExitCode: 1, SessionID: "see-002"}, // exec error (count unchanged)
+			{Type: "execute", ExitCode: 0, SessionID: "see-003"}, // no commit (count=2 → stuck → reset to 0)
+			{Type: "execute", ExitCode: 0, SessionID: "see-004"}, // no commit (count=1, maxiter)
 		},
 	}
 	// HeadCommit calls: step 1 (before+after), step 2 (before only),
@@ -5904,11 +5911,11 @@ func TestRunner_Execute_StuckExecErrorDoesNotAffectCounter(t *testing.T) {
 		HeadCommits: []string{
 			"aaa", "aaa", // step 1: before+after, no commit (count=1)
 			"aaa",        // step 2: before only (exec error skips after)
-			"aaa", "aaa", // step 3: before+after, no commit (count=2 → stuck)
-			"aaa", "aaa", // step 4: before+after, no commit (count=3 → maxiter)
+			"aaa", "aaa", // step 3: before+after, no commit (count=2 → stuck → reset to 0)
+			"aaa", "aaa", // step 4: before+after, no commit (count=1 → maxiter)
 		},
 	}
-	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r, stateDir := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
 	r.Cfg.MaxIterations = 4
 	r.Cfg.StuckThreshold = 2
 
@@ -5917,18 +5924,22 @@ func TestRunner_Execute_StuckExecErrorDoesNotAffectCounter(t *testing.T) {
 		t.Fatalf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
 	}
 
-	content, readErr := os.ReadFile(r.TasksFile)
-	if readErr != nil {
-		t.Fatalf("ReadFile tasks: %v", readErr)
+	// handleStuck fires at step 3 (count=2), injects into step 4 (index 3).
+	args := testutil.ReadInvocationArgs(t, stateDir, 3) // step 4
+	found := false
+	for _, a := range args {
+		if strings.Contains(a, "Task is stuck") {
+			found = true
+			break
+		}
 	}
-	// Final count is 3 (exec-error at step 2 didn't increment counter, so: 1→skip→2→3).
-	// With deduplication only the latest count survives.
-	if !strings.Contains(string(content), "No commit in last 3 attempts") {
-		t.Errorf("want 'No commit in last 3 attempts' (exec-error doesn't affect counter), got:\n%s", string(content))
+	if !found {
+		t.Errorf("step 4 args missing 'Task is stuck' injection (exec error shouldn't affect counter), args = %v", args)
 	}
 }
 
-// TestRunner_Execute_StuckFeedbackMessageContent verifies exact feedback message format (AC6).
+// TestRunner_Execute_StuckFeedbackMessageContent verifies handleStuck injects generic feedback
+// via --append-system-prompt when VerifyCommand is empty (Story 23.1 AC-5).
 func TestRunner_Execute_StuckFeedbackMessageContent(t *testing.T) {
 	tmpDir := t.TempDir()
 	scenario := testutil.Scenario{
@@ -5942,7 +5953,7 @@ func TestRunner_Execute_StuckFeedbackMessageContent(t *testing.T) {
 	mock := &testutil.MockGitClient{
 		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "aaa", "aaa"},
 	}
-	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r, stateDir := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
 	r.Cfg.MaxIterations = 3
 	r.Cfg.StuckThreshold = 2
 
@@ -5954,22 +5965,24 @@ func TestRunner_Execute_StuckFeedbackMessageContent(t *testing.T) {
 		t.Errorf("Execute: want ErrMaxRetries, got %v", err)
 	}
 
-	content, readErr := os.ReadFile(r.TasksFile)
-	if readErr != nil {
-		t.Fatalf("ReadFile tasks: %v", readErr)
+	// Story 23.1: handleStuck fires at count=2 (step 2), injects into step 3 (index 2).
+	// With empty VerifyCommand, generic "Task is stuck" message is used.
+	args := testutil.ReadInvocationArgs(t, stateDir, 2) // step 3
+	foundStuck := false
+	foundDifferent := false
+	for _, a := range args {
+		if strings.Contains(a, "Task is stuck") {
+			foundStuck = true
+		}
+		if strings.Contains(a, "fundamentally different approach") {
+			foundDifferent = true
+		}
 	}
-	taskContent := string(content)
-
-	// With deduplication, step 3 (count=3) replaces step 2 (count=2).
-	// Final state: only "3 attempts" survives.
-	wantLine := config.FeedbackPrefix + " No commit in last 3 attempts. Consider a different approach."
-	if !strings.Contains(taskContent, wantLine) {
-		t.Errorf("feedback line mismatch\nwant substring: %q\ngot:\n%s", wantLine, taskContent)
+	if !foundStuck {
+		t.Errorf("step 3 args missing 'Task is stuck' injection, args = %v", args)
 	}
-
-	// "2 attempts" must be absent — replaced by "3 attempts" via deduplication
-	if strings.Contains(taskContent, "No commit in last 2 attempts") {
-		t.Errorf("old feedback 'No commit in last 2 attempts' should be replaced, got:\n%s", taskContent)
+	if !foundDifferent {
+		t.Errorf("step 3 args missing 'fundamentally different approach' message, args = %v", args)
 	}
 }
 
@@ -7647,6 +7660,9 @@ func TestRunner_Execute_WorktreeChangesPreventStuck(t *testing.T) {
 
 // TestRunner_Execute_UnchangedWorktreeStillTriggersStuck verifies that identical dirty files
 // across iterations still trigger stuck detection (Story 22.3 AC-2).
+// Story 23.1: handleStuck injects via --append-system-prompt.
+// Note: step 1 has worktreeChanged=true (nil→files), so stuck fires at step 3 (count=2).
+// The injection is consumed by step 4.
 func TestRunner_Execute_UnchangedWorktreeStillTriggersStuck(t *testing.T) {
 	tmpDir := t.TempDir()
 	initGitRepo(t, tmpDir)
@@ -7659,13 +7675,14 @@ func TestRunner_Execute_UnchangedWorktreeStillTriggersStuck(t *testing.T) {
 			{Type: "execute", ExitCode: 0, SessionID: "ws-001", WriteFiles: map[string]string{"same.txt": "same"}},
 			{Type: "execute", ExitCode: 0, SessionID: "ws-002", WriteFiles: map[string]string{"same.txt": "same"}},
 			{Type: "execute", ExitCode: 0, SessionID: "ws-003", WriteFiles: map[string]string{"same.txt": "same"}},
+			{Type: "execute", ExitCode: 0, SessionID: "ws-004", WriteFiles: map[string]string{"same.txt": "same"}},
 		},
 	}
 	mock := &testutil.MockGitClient{
-		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "aaa", "aaa"},
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "aaa", "aaa", "aaa", "aaa"},
 	}
-	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
-	r.Cfg.MaxIterations = 3
+	r, stateDir := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 4
 	r.Cfg.StuckThreshold = 2
 
 	_, err := r.Execute(context.Background())
@@ -7676,14 +7693,20 @@ func TestRunner_Execute_UnchangedWorktreeStillTriggersStuck(t *testing.T) {
 		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
 	}
 
-	// Dirty files don't change → stuck feedback should be injected
-	content, readErr := os.ReadFile(r.TasksFile)
-	if readErr != nil {
-		t.Fatalf("ReadFile tasks: %v", readErr)
+	// Step 1: worktreeChanged=true (nil→files), count stays 0.
+	// Step 2: worktreeChanged=false (same files), count=1.
+	// Step 3: worktreeChanged=false, count=2 → stuck → handleStuck → reset to 0.
+	// Step 4 (index 3): injection consumed → "Task is stuck" in args.
+	args := testutil.ReadInvocationArgs(t, stateDir, 3) // step 4
+	found := false
+	for _, a := range args {
+		if strings.Contains(a, "Task is stuck") {
+			found = true
+			break
+		}
 	}
-	taskContent := string(content)
-	if !strings.Contains(taskContent, "No commit in last") {
-		t.Errorf("stuck feedback should be injected when worktree unchanged, got:\n%s", taskContent)
+	if !found {
+		t.Errorf("step 4 args missing 'Task is stuck' injection (unchanged worktree), args = %v", args)
 	}
 }
 

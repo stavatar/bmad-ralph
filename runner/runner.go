@@ -784,6 +784,7 @@ type Runner struct {
 	Metrics               *MetricsCollector                                                              // accumulates session metrics; nil = no collection
 	Similarity            *SimilarityDetector                                                            // detects repeating diff patterns; nil = disabled (Story 7.8)
 	lastVerifyOutput      string                                                                         // output from last RunVerifyCommand after commit (Story 22.5)
+	nextAppendSysPrompt   string                                                                         // one-shot injection for next session.Execute (Story 23.1)
 }
 
 // logger returns the Runner's logger, falling back to NopLogger when Logger is nil.
@@ -806,8 +807,8 @@ func (r *Runner) logger() *RunLogger {
 // Execute retry: session.Execute → check commit → retry on no-commit or non-zero
 // exit up to Cfg.MaxIterations per review cycle.
 // Stuck detection (Story 7.5): tracks consecutive no-commit attempts across tasks.
-// When consecutiveNoCommit >= StuckThreshold (and threshold > 0), injects feedback
-// via InjectFeedback and logs warning. Counter resets to 0 on successful commit.
+// When consecutiveNoCommit >= StuckThreshold (and threshold > 0), calls handleStuck
+// for escalation (Story 23.1). Counter resets to 0 after handleStuck and on successful commit.
 // StuckThreshold == 0 disables detection. Stuck does NOT terminate the loop.
 // At exhaustion points (execute attempts or review cycles), when GatesEnabled and
 // EmergencyGatePromptFn is set, shows emergency gate instead of returning error.
@@ -1144,6 +1145,16 @@ func (r *Runner) execute(ctx context.Context) error {
 						opts.Env["RALPH_COMPACT_COUNTER"] = counterPath
 					}
 
+					// Story 23.1: consume one-shot injection from handleStuck.
+					if r.nextAppendSysPrompt != "" {
+						merged := r.nextAppendSysPrompt
+						if opts.AppendSystemPrompt != nil {
+							merged = *opts.AppendSystemPrompt + "\n\n" + r.nextAppendSysPrompt
+						}
+						opts.AppendSystemPrompt = &merged
+						r.nextAppendSysPrompt = "" // consumed: one-shot
+					}
+
 					start := time.Now()
 					raw, execErr := session.Execute(ctx, opts)
 					elapsed := time.Since(start)
@@ -1159,6 +1170,7 @@ func (r *Runner) execute(ctx context.Context) error {
 					}
 
 					needsRetry := false
+					stuckThisIteration := false // Story 23.1: tracks stuck for skip-resume (Story 22.4)
 					var sessionID string
 					sessionNumTurns := -1 // -1 = unknown (not parsed); 0+ = actual turns
 
@@ -1321,13 +1333,15 @@ func (r *Runner) execute(ctx context.Context) error {
 								)
 								consecutiveNoCommit++
 								if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
-									stuckMsg := fmt.Sprintf("No commit in last %d attempts. Consider a different approach.", consecutiveNoCommit)
+									stuckThisIteration = true
 									log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
-									// Non-fatal: feedback injection failure is logged but does not abort the loop.
-									// InjectFeedback error paths covered by TestInjectFeedback_Scenarios.
-									if err := InjectFeedback(r.TasksFile, taskDescription(taskText), stuckMsg); err != nil {
-										log.Warn("stuck feedback injection failed", "error", err.Error())
+									// Story 23.1: delegate to handleStuck for escalation ladder.
+									action, stuckErr := r.handleStuck(ctx, &taskEsc)
+									if stuckErr != nil {
+										return fmt.Errorf("runner: handle stuck: %w", stuckErr)
 									}
+									_ = action // escalation action consumed by retry loop (future stories wire skip/regen)
+									consecutiveNoCommit = 0 // AC-2: reset after handleStuck
 									if r.Metrics != nil {
 										r.Metrics.RecordRetry("stuck")
 									}
@@ -1482,7 +1496,8 @@ func (r *Runner) execute(ctx context.Context) error {
 						)
 
 						// Story 22.4 AC-1: skip resume extraction when stuck (no progress).
-						if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
+						// Uses stuckThisIteration flag because consecutiveNoCommit resets to 0 after handleStuck (Story 23.1).
+						if stuckThisIteration {
 							log.Info("skipping resume: task stuck, no progress")
 						} else {
 							if reErr := r.ResumeExtractFn(ctx, rc, sessionID); reErr != nil {

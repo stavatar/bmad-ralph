@@ -317,8 +317,39 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 }
 
 // handleStuck processes a stuck task (no progress detected).
-// Stub: returns escalationRetry.
+// Escalation order: M-2 fast path → Step 2 (rewrite) → Step 1 (error injection).
+// Step 1 injects verify_command errors into nextAppendSysPrompt for the next session.
+// When VerifyCommand is empty, uses generic "task is stuck" feedback.
+// Increments ErrorInjectionRetries and signals the caller to reset consecutiveNoCommit.
 func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
+	// M-2 fast path: task was already rewritten and is stuck again → skip Steps 1-2.
+	if taskEsc.WasRewritten {
+		return r.handleEpicRegen(ctx, taskEsc)
+	}
+
+	// Step 2: error injection retries exhausted → escalate to rewrite.
+	if taskEsc.ErrorInjectionRetries >= 2 {
+		return r.handleRewrite(ctx, taskEsc)
+	}
+
+	// Step 1: inject verify_command errors (or generic feedback).
+	var injection string
+	if r.Cfg.VerifyCommand != "" {
+		verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+		if verifyErr != nil {
+			r.logger().Warn("verify command error during stuck handling", "error", verifyErr.Error())
+		}
+		if verifyOutput != "" {
+			injection = "[KNOWN ERRORS from verify_command:]\n" + verifyOutput
+		}
+	}
+	if injection == "" {
+		injection = fmt.Sprintf("Task is stuck — no commit in recent attempts. Try a fundamentally different approach.")
+	}
+
+	r.nextAppendSysPrompt = injection
+	taskEsc.ErrorInjectionRetries++
+
 	return escalationRetry, nil
 }
 

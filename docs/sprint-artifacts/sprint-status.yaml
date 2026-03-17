@@ -340,11 +340,11 @@ development_status:
   # ═══════════════════════════════════════════════════════════════
 
   # Epic 22: Foundation — Config, Progress Detection, Verify (7 stories)
-  epic-22: in-progress
+  epic-22: done
   22-1-escalation-config-fields-defaults-validation: done
   22-2-progress-detection-progressfiles-fileschanged: done
   22-3-stuck-detection-refactor: done
-  22-4-skip-resume-stuck-crash-detection: review
+  22-4-skip-resume-stuck-crash-detection: done
   22-5-runverifycommand-verify-after-commit: done
   22-6-parseblocker-blocker-protocol: done
   22-7-escalationaction-type-taskescalation-struct: done
@@ -352,7 +352,7 @@ development_status:
 
   # Epic 23: Stuck Recovery — Error Injection + Task Rewrite (6 stories)
   epic-23: backlog
-  23-1-error-injection-step1-handlestuck: ready-for-dev
+  23-1-error-injection-step1-handlestuck: review
   23-2-haiku-rewrite-prompt-rewritetask: done
   23-3-replacetask-step2-integration: ready-for-dev
   23-4-handlerewrite-handlespinning: backlog

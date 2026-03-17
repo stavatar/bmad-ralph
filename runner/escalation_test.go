@@ -257,7 +257,8 @@ func TestRunVerifyCommand_InvalidProjectRoot(t *testing.T) {
 	}
 }
 
-// TestRunner_HandleStubs verifies all 5 handler stubs return (escalationRetry, nil) (AC-4, AC-5, AC-7).
+// TestRunner_HandleStubs verifies remaining 4 handler stubs return (escalationRetry, nil) (AC-4, AC-5, AC-7).
+// handleStuck is tested separately (Story 23.1) since it has real implementation.
 func TestRunner_HandleStubs(t *testing.T) {
 	r := &Runner{}
 	ctx := context.Background()
@@ -267,7 +268,6 @@ func TestRunner_HandleStubs(t *testing.T) {
 		name string
 		fn   func(context.Context, *TaskEscalation) (escalationAction, error)
 	}{
-		{"handleStuck", r.handleStuck},
 		{"handleExhausted", r.handleExhausted},
 		{"handleSpinning", r.handleSpinning},
 		{"handleRewrite", r.handleRewrite},
@@ -863,5 +863,129 @@ func TestReasonRE_PackageScopeVar(t *testing.T) {
 	m := reasonRE.FindStringSubmatch("REASON: the task needs more work")
 	if m == nil || strings.TrimSpace(m[1]) != "the task needs more work" {
 		t.Errorf("reasonRE failed to match, got %v", m)
+	}
+}
+
+// --- Story 23.1: handleStuck tests ---
+
+// TestHandleStuck_InjectsVerifyOutput verifies that verify_command output is stored
+// in nextAppendSysPrompt with the expected prefix (AC-1).
+func TestHandleStuck_InjectsVerifyOutput(t *testing.T) {
+	r := &Runner{
+		Cfg: &config.Config{
+			VerifyCommand: "echo test-compilation-error",
+			ProjectRoot:   t.TempDir(),
+		},
+	}
+	te := &TaskEscalation{}
+
+	action, err := r.handleStuck(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleStuck returned error: %v", err)
+	}
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (%d)", action, escalationRetry)
+	}
+	if !strings.Contains(r.nextAppendSysPrompt, "[KNOWN ERRORS from verify_command:]") {
+		t.Errorf("nextAppendSysPrompt missing prefix, got: %q", r.nextAppendSysPrompt)
+	}
+	if !strings.Contains(r.nextAppendSysPrompt, "test-compilation-error") {
+		t.Errorf("nextAppendSysPrompt missing verify output, got: %q", r.nextAppendSysPrompt)
+	}
+}
+
+// TestHandleStuck_RetriesIncrement verifies ErrorInjectionRetries is incremented (AC-2).
+func TestHandleStuck_RetriesIncrement(t *testing.T) {
+	r := &Runner{Cfg: &config.Config{}}
+	te := &TaskEscalation{}
+
+	if _, err := r.handleStuck(context.Background(), te); err != nil {
+		t.Fatalf("first call error: %v", err)
+	}
+	if te.ErrorInjectionRetries != 1 {
+		t.Errorf("after first call: ErrorInjectionRetries = %d, want 1", te.ErrorInjectionRetries)
+	}
+
+	if _, err := r.handleStuck(context.Background(), te); err != nil {
+		t.Fatalf("second call error: %v", err)
+	}
+	if te.ErrorInjectionRetries != 2 {
+		t.Errorf("after second call: ErrorInjectionRetries = %d, want 2", te.ErrorInjectionRetries)
+	}
+}
+
+// TestHandleStuck_EscalatesToRewrite verifies ErrorInjectionRetries>=2 escalates to handleRewrite (AC-3).
+func TestHandleStuck_EscalatesToRewrite(t *testing.T) {
+	r := &Runner{Cfg: &config.Config{}}
+	te := &TaskEscalation{ErrorInjectionRetries: 2}
+
+	action, err := r.handleStuck(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleStuck returned error: %v", err)
+	}
+	// handleRewrite is still a stub returning escalationRetry.
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (delegated to handleRewrite)", action)
+	}
+	// ErrorInjectionRetries should NOT be incremented (delegation path).
+	if te.ErrorInjectionRetries != 2 {
+		t.Errorf("ErrorInjectionRetries = %d, want 2 (unchanged after delegation)", te.ErrorInjectionRetries)
+	}
+}
+
+// TestHandleStuck_M2FastPath verifies WasRewritten=true escalates directly to handleEpicRegen (AC-4).
+func TestHandleStuck_M2FastPath(t *testing.T) {
+	r := &Runner{Cfg: &config.Config{}}
+	te := &TaskEscalation{WasRewritten: true}
+
+	action, err := r.handleStuck(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleStuck returned error: %v", err)
+	}
+	// handleEpicRegen is still a stub returning escalationRetry.
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (delegated to handleEpicRegen)", action)
+	}
+	// ErrorInjectionRetries should NOT be incremented (M-2 fast path skips Step 1).
+	if te.ErrorInjectionRetries != 0 {
+		t.Errorf("ErrorInjectionRetries = %d, want 0 (M-2 fast path)", te.ErrorInjectionRetries)
+	}
+}
+
+// TestHandleStuck_EmptyVerifyCommand verifies generic feedback when no verify command (AC-5).
+func TestHandleStuck_EmptyVerifyCommand(t *testing.T) {
+	r := &Runner{Cfg: &config.Config{VerifyCommand: ""}}
+	te := &TaskEscalation{}
+
+	action, err := r.handleStuck(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleStuck returned error: %v", err)
+	}
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry", action)
+	}
+	if !strings.Contains(r.nextAppendSysPrompt, "Task is stuck") {
+		t.Errorf("nextAppendSysPrompt missing generic feedback, got: %q", r.nextAppendSysPrompt)
+	}
+	if strings.Contains(r.nextAppendSysPrompt, "[KNOWN ERRORS") {
+		t.Errorf("nextAppendSysPrompt should NOT contain verify prefix when no verify command, got: %q", r.nextAppendSysPrompt)
+	}
+}
+
+// TestHandleStuck_M2BeforeRetryCheck verifies M-2 takes priority over ErrorInjectionRetries>=2 (AC-4).
+func TestHandleStuck_M2BeforeRetryCheck(t *testing.T) {
+	r := &Runner{Cfg: &config.Config{}}
+	te := &TaskEscalation{WasRewritten: true, ErrorInjectionRetries: 5}
+
+	action, err := r.handleStuck(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleStuck returned error: %v", err)
+	}
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry", action)
+	}
+	// M-2 fast path should NOT increment retries.
+	if te.ErrorInjectionRetries != 5 {
+		t.Errorf("ErrorInjectionRetries = %d, want 5 (unchanged)", te.ErrorInjectionRetries)
 	}
 }
