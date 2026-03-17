@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -2210,4 +2211,46 @@ func RunReview(ctx context.Context, rc RunConfig) error {
 	}
 
 	return nil
+}
+
+// progressFiles returns a sorted list of dirty and untracked file paths
+// in the given project root. Ignored files (!! status) are excluded.
+// Returns nil, nil for a clean worktree.
+func progressFiles(ctx context.Context, projectRoot string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
+	cmd.Dir = projectRoot
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("runner: progress files: %w", err)
+	}
+
+	lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
+	var files []string
+	for _, line := range lines {
+		line = strings.TrimRight(line, "\r")
+		if len(line) < 4 {
+			continue
+		}
+		// Exclude ignored files (!! prefix)
+		if line[0] == '!' && line[1] == '!' {
+			continue
+		}
+		files = append(files, line[3:])
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+// filesChanged compares two sorted file slices and returns true if contents differ.
+// nil and empty slices are treated as equivalent (both mean "no files").
+func filesChanged(prev, current []string) bool {
+	if len(prev) != len(current) {
+		return true
+	}
+	for i := range prev {
+		if prev[i] != current[i] {
+			return true
+		}
+	}
+	return false
 }

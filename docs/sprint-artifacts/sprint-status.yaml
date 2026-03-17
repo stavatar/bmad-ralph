@@ -342,7 +342,7 @@ development_status:
   # Epic 22: Foundation — Config, Progress Detection, Verify (7 stories)
   epic-22: in-progress
   22-1-escalation-config-fields-defaults-validation: review
-  22-2-progress-detection-progressfiles-fileschanged: ready-for-dev
+  22-2-progress-detection-progressfiles-fileschanged: review
   22-3-stuck-detection-refactor: backlog
   22-4-skip-resume-stuck-crash-detection: backlog
   22-5-runverifycommand-verify-after-commit: backlog
