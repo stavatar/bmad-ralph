@@ -30,6 +30,12 @@ serena_sync_enabled: false
 serena_sync_max_turns: 5
 serena_sync_trigger: "task"
 findings_chunk_size: 0
+min_progress_turns: 3
+diagnostic_model: "claude-haiku-4-5"
+rewrite_model: "claude-haiku-4-5"
+regen_model: "claude-sonnet-4-6"
+tail_replan_max: 1
+escalation_budget_usd: 2.0
 plan_validation_enabled: true
 plan_knowledge_bridge_enabled: true
 plan_interleaved: true

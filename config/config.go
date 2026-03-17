@@ -70,6 +70,13 @@ type Config struct {
 	PlanKnowledgeBridgeEnabled bool            `yaml:"plan_knowledge_bridge_enabled"`
 	PlanNoInteractive      bool               `yaml:"plan_no_interactive"`
 	PlanMaxWaves           int                `yaml:"plan_max_waves"`
+	VerifyCommand          string             `yaml:"verify_command"`
+	MinProgressTurns       int                `yaml:"min_progress_turns"`
+	DiagnosticModel        string             `yaml:"diagnostic_model"`
+	RewriteModel           string             `yaml:"rewrite_model"`
+	RegenModel             string             `yaml:"regen_model"`
+	TailReplanMax          int                `yaml:"tail_replan_max"`
+	EscalationBudgetUSD    float64            `yaml:"escalation_budget_usd"`
 	FindingsChunkSize      int                `yaml:"findings_chunk_size"`
 	LogDir              string             `yaml:"log_dir"`
 	StoriesDir          string             `yaml:"stories_dir"`
@@ -103,6 +110,15 @@ const (
 	DefaultPlanMetricsOutput     = "plan-metrics.jsonl"
 	DefaultPlanMaxRetries        = 1
 	DefaultFindingsChunkSize     = 0 // 0 = disabled, >=2 = chunk size
+
+	// Escalation ladder defaults.
+	DefaultMinProgressTurns  = 3
+	DefaultDiagnosticModel   = "claude-haiku-4-5"
+	DefaultRewriteModel      = "claude-haiku-4-5"
+	DefaultRegenModel        = "claude-sonnet-4-6"
+	DefaultTailReplanMax     = 1
+	DefaultEscalationBudgetUSD float64 = 2.0
+	DefaultVerifyOutputMax   = 2000
 )
 
 func defaultConfig() *Config {
@@ -140,6 +156,30 @@ func applyPlanDefaults(cfg *Config) {
 	}
 	if cfg.PlanMetricsOutput == "" {
 		cfg.PlanMetricsOutput = DefaultPlanMetricsOutput
+	}
+}
+
+// applyEscalationDefaults sets default values for escalation ladder fields
+// when they are zero value after YAML parsing.
+// VerifyCommand has no default — empty string means feature disabled.
+func applyEscalationDefaults(cfg *Config) {
+	if cfg.MinProgressTurns == 0 {
+		cfg.MinProgressTurns = DefaultMinProgressTurns
+	}
+	if cfg.DiagnosticModel == "" {
+		cfg.DiagnosticModel = DefaultDiagnosticModel
+	}
+	if cfg.RewriteModel == "" {
+		cfg.RewriteModel = DefaultRewriteModel
+	}
+	if cfg.RegenModel == "" {
+		cfg.RegenModel = DefaultRegenModel
+	}
+	if cfg.TailReplanMax == 0 {
+		cfg.TailReplanMax = DefaultTailReplanMax
+	}
+	if cfg.EscalationBudgetUSD == 0 {
+		cfg.EscalationBudgetUSD = DefaultEscalationBudgetUSD
 	}
 }
 
@@ -196,6 +236,7 @@ func Load(flags CLIFlags) (*Config, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			applyPlanDefaults(cfg)
+			applyEscalationDefaults(cfg)
 			applyCLIFlags(cfg, flags)
 			if vErr := cfg.Validate(); vErr != nil {
 				return nil, vErr
@@ -214,6 +255,7 @@ func Load(flags CLIFlags) (*Config, error) {
 	}
 	if len(probe) == 0 {
 		applyPlanDefaults(cfg)
+		applyEscalationDefaults(cfg)
 		applyCLIFlags(cfg, flags)
 		if vErr := cfg.Validate(); vErr != nil {
 			return nil, vErr
@@ -226,6 +268,7 @@ func Load(flags CLIFlags) (*Config, error) {
 	}
 
 	applyPlanDefaults(cfg)
+	applyEscalationDefaults(cfg)
 	applyCLIFlags(cfg, flags)
 
 	if err := cfg.Validate(); err != nil {
@@ -338,6 +381,15 @@ func (c *Config) Validate() error {
 	}
 	if c.ReviewLightMaxLines <= 0 {
 		return fmt.Errorf("config: validate: review_light_max_lines must be > 0, got %d", c.ReviewLightMaxLines)
+	}
+	if c.MinProgressTurns < 0 {
+		return fmt.Errorf("config: validate: min_progress_turns must be >= 0, got %d", c.MinProgressTurns)
+	}
+	if c.TailReplanMax < 1 {
+		return fmt.Errorf("config: validate: tail_replan_max must be >= 1, got %d", c.TailReplanMax)
+	}
+	if c.EscalationBudgetUSD < 0 {
+		return fmt.Errorf("config: validate: escalation_budget_usd must be >= 0, got %.2f", c.EscalationBudgetUSD)
 	}
 	if c.FindingsChunkSize == 1 {
 		return fmt.Errorf("config: validate: findings_chunk_size must be 0 (disabled) or >= 2, got 1")

@@ -1176,6 +1176,7 @@ func TestConfig_Validate_HappyPath(t *testing.T) {
 		ContextCriticalPct:   65,
 		ReviewLightMaxFiles:  5,
 		ReviewLightMaxLines:  50,
+		TailReplanMax:        1,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: unexpected error: %v", err)
@@ -1199,6 +1200,7 @@ func TestConfig_Validate_Errors(t *testing.T) {
 		ContextCriticalPct:   65,
 		ReviewLightMaxFiles:  5,
 		ReviewLightMaxLines:  50,
+		TailReplanMax:        1,
 	}
 
 	tests := []struct {
@@ -1459,6 +1461,7 @@ func TestConfig_Validate_SimilarityDisabledSkipsThresholdValidation(t *testing.T
 		ContextCriticalPct:  65,
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: similarity disabled should skip threshold validation, got: %v", err)
@@ -1482,6 +1485,7 @@ func TestConfig_Validate_SimilarityEnabledValid(t *testing.T) {
 		ContextCriticalPct:  65,
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: valid similarity config should pass, got: %v", err)
@@ -1505,6 +1509,7 @@ func TestConfig_Validate_EmptySeverity(t *testing.T) {
 		ContextCriticalPct:  65,
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: empty severity should be valid, got: %v", err)
@@ -1528,6 +1533,7 @@ func TestConfig_Validate_SerenaSyncTrigger(t *testing.T) {
 		SerenaSyncMaxTurns:  5,
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
 	}
 
 	tests := []struct {
@@ -1581,6 +1587,7 @@ func TestConfig_Validate_SerenaSyncMaxTurns(t *testing.T) {
 		SerenaSyncTrigger:   "task",
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
 	}
 
 	tests := []struct {
@@ -1987,5 +1994,285 @@ func TestLoad_V1YamlBackwardCompat(t *testing.T) {
 	}
 	if cfg.PlanMode != "auto" {
 		t.Errorf("PlanMode = %q, want %q", cfg.PlanMode, "auto")
+	}
+}
+
+// --- Story 22.1: Escalation Config Fields ---
+
+// TestEscalationDefaults_Values verifies all 7 exported escalation default constants (AC-2).
+func TestEscalationDefaults_Values(t *testing.T) {
+	tests := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"DefaultMinProgressTurns", DefaultMinProgressTurns, 3},
+		{"DefaultDiagnosticModel", DefaultDiagnosticModel, "claude-haiku-4-5"},
+		{"DefaultRewriteModel", DefaultRewriteModel, "claude-haiku-4-5"},
+		{"DefaultRegenModel", DefaultRegenModel, "claude-sonnet-4-6"},
+		{"DefaultTailReplanMax", DefaultTailReplanMax, 1},
+		{"DefaultEscalationBudgetUSD", DefaultEscalationBudgetUSD, 2.0},
+		{"DefaultVerifyOutputMax", DefaultVerifyOutputMax, 2000},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.got != tt.want {
+				t.Errorf("%s = %v, want %v", tt.name, tt.got, tt.want)
+			}
+		})
+	}
+}
+
+// TestConfig_ApplyEscalationDefaults_ZeroValues verifies zero-values get defaults applied (AC-3).
+func TestConfig_ApplyEscalationDefaults_ZeroValues(t *testing.T) {
+	cfg := &Config{}
+	applyEscalationDefaults(cfg)
+
+	if cfg.MinProgressTurns != DefaultMinProgressTurns {
+		t.Errorf("MinProgressTurns = %d, want %d", cfg.MinProgressTurns, DefaultMinProgressTurns)
+	}
+	if cfg.DiagnosticModel != DefaultDiagnosticModel {
+		t.Errorf("DiagnosticModel = %q, want %q", cfg.DiagnosticModel, DefaultDiagnosticModel)
+	}
+	if cfg.RewriteModel != DefaultRewriteModel {
+		t.Errorf("RewriteModel = %q, want %q", cfg.RewriteModel, DefaultRewriteModel)
+	}
+	if cfg.RegenModel != DefaultRegenModel {
+		t.Errorf("RegenModel = %q, want %q", cfg.RegenModel, DefaultRegenModel)
+	}
+	if cfg.TailReplanMax != DefaultTailReplanMax {
+		t.Errorf("TailReplanMax = %d, want %d", cfg.TailReplanMax, DefaultTailReplanMax)
+	}
+	if cfg.EscalationBudgetUSD != DefaultEscalationBudgetUSD {
+		t.Errorf("EscalationBudgetUSD = %f, want %f", cfg.EscalationBudgetUSD, DefaultEscalationBudgetUSD)
+	}
+	if cfg.VerifyCommand != "" {
+		t.Errorf("VerifyCommand = %q, want empty string (no default)", cfg.VerifyCommand)
+	}
+}
+
+// TestConfig_ApplyEscalationDefaults_ExplicitValues verifies non-zero values are preserved (AC-3).
+func TestConfig_ApplyEscalationDefaults_ExplicitValues(t *testing.T) {
+	cfg := &Config{
+		MinProgressTurns:    5,
+		DiagnosticModel:     "custom-model",
+		RewriteModel:        "custom-rewrite",
+		RegenModel:          "custom-regen",
+		TailReplanMax:       3,
+		EscalationBudgetUSD: 10.0,
+		VerifyCommand:       "go test ./...",
+	}
+	applyEscalationDefaults(cfg)
+
+	if cfg.MinProgressTurns != 5 {
+		t.Errorf("MinProgressTurns = %d, want 5 (preserved)", cfg.MinProgressTurns)
+	}
+	if cfg.DiagnosticModel != "custom-model" {
+		t.Errorf("DiagnosticModel = %q, want %q (preserved)", cfg.DiagnosticModel, "custom-model")
+	}
+	if cfg.RewriteModel != "custom-rewrite" {
+		t.Errorf("RewriteModel = %q, want %q (preserved)", cfg.RewriteModel, "custom-rewrite")
+	}
+	if cfg.RegenModel != "custom-regen" {
+		t.Errorf("RegenModel = %q, want %q (preserved)", cfg.RegenModel, "custom-regen")
+	}
+	if cfg.TailReplanMax != 3 {
+		t.Errorf("TailReplanMax = %d, want 3 (preserved)", cfg.TailReplanMax)
+	}
+	if cfg.EscalationBudgetUSD != 10.0 {
+		t.Errorf("EscalationBudgetUSD = %f, want 10.0 (preserved)", cfg.EscalationBudgetUSD)
+	}
+	if cfg.VerifyCommand != "go test ./..." {
+		t.Errorf("VerifyCommand = %q, want %q (preserved)", cfg.VerifyCommand, "go test ./...")
+	}
+}
+
+// TestConfig_Validate_InvalidMinProgressTurns verifies negative MinProgressTurns fails (AC-4).
+func TestConfig_Validate_InvalidMinProgressTurns(t *testing.T) {
+	cfg := Config{
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
+		MaxTurns:            50,
+		MaxIterations:       3,
+		MaxReviewIterations: 3,
+		DistillCooldown:     5,
+		DistillTimeout:      600,
+		LearningsBudget:     200,
+		ContextWarnPct:      55,
+		ContextCriticalPct:  65,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
+		MinProgressTurns:    -1,
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected validation error for negative MinProgressTurns, got nil")
+	}
+	if !strings.Contains(err.Error(), "min_progress_turns must be >= 0") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "min_progress_turns must be >= 0")
+	}
+}
+
+// TestConfig_Validate_InvalidTailReplanMax verifies TailReplanMax < 1 fails (AC-4).
+func TestConfig_Validate_InvalidTailReplanMax(t *testing.T) {
+	tests := []struct {
+		name  string
+		value int
+	}{
+		{"zero", 0},
+		{"negative", -1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{
+				ClaudeCommand:       "claude",
+				ModelExecute:        "claude-opus-4-6",
+				ModelReview:         "claude-sonnet-4-6",
+				MaxTurns:            50,
+				MaxIterations:       3,
+				MaxReviewIterations: 3,
+				DistillCooldown:     5,
+				DistillTimeout:      600,
+				LearningsBudget:     200,
+				ContextWarnPct:      55,
+				ContextCriticalPct:  65,
+				ReviewLightMaxFiles: 5,
+				ReviewLightMaxLines: 50,
+				TailReplanMax:       tt.value,
+			}
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("expected validation error for TailReplanMax=%d, got nil", tt.value)
+			}
+			if !strings.Contains(err.Error(), "tail_replan_max must be >= 1") {
+				t.Errorf("error = %q, want containing %q", err.Error(), "tail_replan_max must be >= 1")
+			}
+		})
+	}
+}
+
+// TestConfig_Validate_InvalidEscalationBudgetUSD verifies negative budget fails (AC-4).
+func TestConfig_Validate_InvalidEscalationBudgetUSD(t *testing.T) {
+	cfg := Config{
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
+		MaxTurns:            50,
+		MaxIterations:       3,
+		MaxReviewIterations: 3,
+		DistillCooldown:     5,
+		DistillTimeout:      600,
+		LearningsBudget:     200,
+		ContextWarnPct:      55,
+		ContextCriticalPct:  65,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
+		EscalationBudgetUSD: -1.0,
+	}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("expected validation error for negative EscalationBudgetUSD, got nil")
+	}
+	if !strings.Contains(err.Error(), "escalation_budget_usd must be >= 0") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "escalation_budget_usd must be >= 0")
+	}
+}
+
+// TestConfig_Validate_ValidEscalationFields verifies valid escalation fields pass (AC-4).
+func TestConfig_Validate_ValidEscalationFields(t *testing.T) {
+	cfg := Config{
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
+		MaxTurns:            50,
+		MaxIterations:       3,
+		MaxReviewIterations: 3,
+		DistillCooldown:     5,
+		DistillTimeout:      600,
+		LearningsBudget:     200,
+		ContextWarnPct:      55,
+		ContextCriticalPct:  65,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
+		MinProgressTurns:    3,
+		TailReplanMax:       1,
+		EscalationBudgetUSD: 2.0,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: unexpected error: %v", err)
+	}
+}
+
+// TestConfig_Load_EscalationYAMLRoundtrip verifies YAML roundtrip for escalation fields (AC-1, AC-5).
+func TestConfig_Load_EscalationYAMLRoundtrip(t *testing.T) {
+	dir := t.TempDir()
+	yaml := `verify_command: "npm test"
+min_progress_turns: 5
+diagnostic_model: "custom-diag"
+rewrite_model: "custom-rewrite"
+regen_model: "custom-regen"
+tail_replan_max: 3
+escalation_budget_usd: 5.5
+`
+	writeConfigYAML(t, dir, yaml)
+	t.Chdir(dir)
+
+	cfg, err := Load(CLIFlags{})
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	if cfg.VerifyCommand != "npm test" {
+		t.Errorf("VerifyCommand = %q, want %q", cfg.VerifyCommand, "npm test")
+	}
+	if cfg.MinProgressTurns != 5 {
+		t.Errorf("MinProgressTurns = %d, want 5", cfg.MinProgressTurns)
+	}
+	if cfg.DiagnosticModel != "custom-diag" {
+		t.Errorf("DiagnosticModel = %q, want %q", cfg.DiagnosticModel, "custom-diag")
+	}
+	if cfg.RewriteModel != "custom-rewrite" {
+		t.Errorf("RewriteModel = %q, want %q", cfg.RewriteModel, "custom-rewrite")
+	}
+	if cfg.RegenModel != "custom-regen" {
+		t.Errorf("RegenModel = %q, want %q", cfg.RegenModel, "custom-regen")
+	}
+	if cfg.TailReplanMax != 3 {
+		t.Errorf("TailReplanMax = %d, want 3", cfg.TailReplanMax)
+	}
+	if cfg.EscalationBudgetUSD != 5.5 {
+		t.Errorf("EscalationBudgetUSD = %f, want 5.5", cfg.EscalationBudgetUSD)
+	}
+}
+
+// TestConfig_Load_MinProgressTurnsZeroOverwrite verifies 0 is overwritten to default (AC-6).
+func TestConfig_Load_MinProgressTurnsZeroOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigYAML(t, dir, "min_progress_turns: 0\n")
+	t.Chdir(dir)
+
+	cfg, err := Load(CLIFlags{})
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	if cfg.MinProgressTurns != DefaultMinProgressTurns {
+		t.Errorf("MinProgressTurns = %d, want %d (default applied for zero)", cfg.MinProgressTurns, DefaultMinProgressTurns)
+	}
+}
+
+// TestConfig_Load_VerifyCommandEmpty verifies empty verify_command has no default (AC-1).
+func TestConfig_Load_VerifyCommandEmpty(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigYAML(t, dir, "# no verify_command set\n")
+	t.Chdir(dir)
+
+	cfg, err := Load(CLIFlags{})
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	if cfg.VerifyCommand != "" {
+		t.Errorf("VerifyCommand = %q, want empty string (no default)", cfg.VerifyCommand)
 	}
 }

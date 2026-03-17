@@ -1,4 +1,4 @@
-# generated: 2026-03-06
+# generated: 2026-03-17
 # project: bmad-ralph
 # tracking_system: file-system
 # story_location: docs/sprint-artifacts
@@ -16,7 +16,7 @@
 #   - ready-for-dev: Draft approved and story context created by *story-ready
 #   - in-progress: Developer actively working on implementation by *dev-story
 #   - review: Implementation complete, ready for review by *code-review
-#   - done: Story completed by *story-dolпер
+#   - done: Story completed
 #   - optional: Can be completed but not required
 #   - completed: Retrospective has been done by *retrospective
 #
@@ -26,12 +26,18 @@
 # - SM typically drafts next story ONLY after previous one is 'done' to incorporate learnings
 # - Dev moves story to 'review', dev reviews, then Dev moves to 'done'
 
-generated: 2026-03-06
+generated: 2026-03-17
 project: bmad-ralph
 tracking_system: file-system
 story_location: docs/sprint-artifacts
 
 development_status:
+  # ═══════════════════════════════════════════════════════════════
+  # ORIGINAL PRD — docs/prd.md + docs/architecture.md
+  # Core ralph run functionality
+  # Epics: docs/epics.md (Epics 1-10)
+  # ═══════════════════════════════════════════════════════════════
+
   # Epic 1: Foundation & Project Infrastructure (13 stories)
   epic-1: done
   1-1-project-scaffold: done
@@ -97,7 +103,7 @@ development_status:
   5-6-gates-integration-test: done
   epic-5-retrospective: done
 
-  # Epic 6: Knowledge Management & Polish (11 stories, 84 AC, v6 architecture redesign)
+  # Epic 6: Knowledge Management & Polish (11 stories)
   epic-6: done
   6-1-fileknowledgewriter-learnings-md: done
   6-2-knowledge-injection-into-prompts: done
@@ -111,7 +117,7 @@ development_status:
   6-8-final-integration-test: done
   epic-6-retrospective: optional
 
-  # Epic 7: Observability & Metrics (10 stories, FR42-FR56)
+  # Epic 7: Observability & Metrics (10 stories)
   epic-7: done
   7-1-metrics-foundation: done
   7-2-git-diff-stats: done
@@ -125,7 +131,7 @@ development_status:
   7-10-run-summary-report: done
   epic-7-retrospective: done
 
-  # Epic 8: Serena Memory Sync (7 stories, FR57-FR66)
+  # Epic 8: Serena Memory Sync (7 stories)
   epic-8: done
   8-1-config-cli-flags: done
   8-2-sync-prompt-template: done
@@ -136,7 +142,7 @@ development_status:
   8-7-integration-tests: done
   epic-8-retrospective: done
 
-  # Epic 9: Ralph Run Robustness (9 stories, FR67-FR80)
+  # Epic 9: Ralph Run Robustness (9 stories)
   epic-9: done
   9-1-progressive-review-types-config-default: done
   9-2-severity-filtering-findings-budget: done
@@ -149,7 +155,7 @@ development_status:
   9-9-agent-stats-review-findings: done
   epic-9-retrospective: optional
 
-  # Epic 10: Context Window Observability (7 stories, FR81-FR92)
+  # Epic 10: Context Window Observability (7 stories)
   epic-10: done
   10-1-config-fields-max-turns-default: done
   10-2-sessionmetrics-contextwindow-parsing: done
@@ -160,84 +166,89 @@ development_status:
   10-7-warning-system-summary-session-log: done
   epic-10-retrospective: optional
 
-  # Epic 11: ralph plan — Core Generation (9 stories, FR1-3,7,9-13,18-22)
-  epic-11: in-progress
-  11-1-config-plan-fields: review
-  11-2-session-inject-feedback: review
-  11-3-plan-size-check: review
-  11-4-plan-prompt-generator: review
-  11-5-plan-core-generate-flow: review
-  11-6-role-mapping-typed-headers: review
-  11-7-bmad-autodiscovery-single-doc: review
-  11-8-cmd-plan-cli-wiring: review
-  11-9-progress-output-summary: review
+  # ═══════════════════════════════════════════════════════════════
+  # RALPH PLAN — docs/prd-plan-improvement.md + docs/architecture-plan-improvement.md
+  # Single-pass plan generation (ralph plan)
+  # Epics: docs/epics.md (Epics 11-16)
+  # ═══════════════════════════════════════════════════════════════
 
-  # Epic 12: ralph plan — AI Review & Gates (4 stories, FR6,8,14-17)
-  epic-12: in-progress
-  12-1-plan-prompt-review: review
-  12-2-review-flow-gate: review
-  12-3-retry-inject-feedback: review
-  12-4-no-review-force-flags: review
+  # Epic 11: ralph plan — Core Generation (9 stories)
+  epic-11: done
+  11-1-config-plan-fields: done
+  11-2-session-inject-feedback: done
+  11-3-plan-size-check: done
+  11-4-plan-prompt-generator: done
+  11-5-plan-core-generate-flow: done
+  11-6-role-mapping-typed-headers: done
+  11-7-bmad-autodiscovery-single-doc: done
+  11-8-cmd-plan-cli-wiring: done
+  11-9-progress-output-summary: done
+  epic-11-retrospective: optional
 
-  # Epic 13: ralph plan — Merge Mode (2 stories, FR4-5)
-  epic-13: in-progress
-  13-1-merge-pure-function: review
-  13-2-merge-integration: review
+  # Epic 12: ralph plan — AI Review & Gates (4 stories)
+  epic-12: done
+  12-1-plan-prompt-review: done
+  12-2-review-flow-gate: done
+  12-3-retry-inject-feedback: done
+  12-4-no-review-force-flags: done
+  epic-12-retrospective: optional
 
-  # Epic 14: Bridge Deprecation & Removal (2 stories, FR23, NFR19)
-  epic-14: in-progress
-  14-1-bridge-deprecation-warning: review
-  14-2-bridge-deletion: review
+  # Epic 13: ralph plan — Merge Mode (2 stories)
+  epic-13: done
+  13-1-merge-pure-function: done
+  13-2-merge-integration: done
+  epic-13-retrospective: optional
+
+  # Epic 14: Bridge Deprecation & Removal (2 stories)
+  epic-14: done
+  14-1-bridge-deprecation-warning: done
+  14-2-bridge-deletion: done
+  epic-14-retrospective: optional
 
   # Epic 15: Growth — Acceptance Test & Research (2 stories)
-  epic-15: in-progress
-  15-1-acceptance-test-learnpracticsCodePlatform: ready-for-dev
-  15-2-research-plan-quality-metrics: review
+  epic-15: done
+  15-1-acceptance-test-learnpracticsCodePlatform: done
+  15-2-research-plan-quality-metrics: done
+  epic-15-retrospective: optional
 
-  # Epic 16: Growth — Replan & Init (2 stories, FR28-29)
-  epic-16: in-progress
-  16-1-ralph-replan: review
-  16-2-ralph-init: review
+  # Epic 16: Growth — Replan & Init (2 stories)
+  epic-16: done
+  16-1-ralph-replan: done
+  16-2-ralph-init: done
+  epic-16-retrospective: optional
 
   # ═══════════════════════════════════════════════════════════════
   # ALIGNMENT PRD — docs/prd-alignment.md + docs/architecture-alignment.md
-  # Приведение кодовой базы в соответствие с final-architecture-analysis
-  # Epics: docs/epics-alignment.md
+  # Epics: docs/epics-alignment.md (AL-1 through AL-3, realized as v3-*)
   # ═══════════════════════════════════════════════════════════════
 
   # Epic AL-1: Foundation (3 stories — DAG, Counter, Parser)
-  epic-al-1: in-progress
-  al-1-1-dag-toposort: ready-for-dev
-  al-1-2-fr-counter: ready-for-dev
-  al-1-3-epic-plan-parser: ready-for-dev
+  epic-al-1: done
+  al-1-1-dag-toposort: done
+  al-1-2-fr-counter: done
+  al-1-3-epic-plan-parser: done
   epic-al-1-retrospective: optional
 
   # Epic AL-2: Two-Phase Planning (3 stories — Pool, Prompts, Flow)
-  epic-al-2: in-progress
-  al-2-1-worker-pool: ready-for-dev
-  al-2-2-phase-prompts: ready-for-dev
-  al-2-3-two-phase-plan-flow: ready-for-dev
+  epic-al-2: done
+  al-2-1-worker-pool: done
+  al-2-2-phase-prompts: done
+  al-2-3-two-phase-plan-flow: done
   epic-al-2-retrospective: optional
 
   # Epic AL-3: Wave Execution & Housekeeping (3 stories — State, Orchestrator, Docs)
-  epic-al-3: in-progress
-  al-3-1-epic-state: ready-for-dev
-  al-3-2-epic-orchestrator: ready-for-dev
-  al-3-3-housekeeping: ready-for-dev
+  epic-al-3: done
+  al-3-1-epic-state: done
+  al-3-2-epic-orchestrator: done
+  al-3-3-housekeeping: done
   epic-al-3-retrospective: optional
-
-# Growth Decision (Story 15.2)
-# Based on plan-quality-metrics research: proceed with Growth features
-# Condition: Story 15.1 acceptance test passes + L1 thresholds met
-growth_decision: proceed
 
   # ═══════════════════════════════════════════════════════════════
   # PLANNER v3 — docs/prd-planner-v3.md + docs/sprint-artifacts/tech-spec-planner-v3.md
-  # Детерминистическая валидация, smart flow, observability, interleaved execution
-  # Epics: docs/epics-planner-v3.md (5 эпиков, 23 стори, 35 FR)
+  # Epics: docs/epics-planner-v3.md (v3-1 through v3-5)
   # ═══════════════════════════════════════════════════════════════
 
-  # Epic v3-1: Deterministic Validation & Config Foundation (5 stories, FR8-12/18/38)
+  # Epic v3-1: Deterministic Validation & Config Foundation (5 stories)
   epic-v3-1: done
   v3-1-1-validate-epic-plan: done
   v3-1-2-validate-tasks-plan: done
@@ -246,7 +257,7 @@ growth_decision: proceed
   v3-1-5-reasoning-level-session: done
   epic-v3-1-retrospective: optional
 
-  # Epic v3-2: Smart Planning Flow with Patch (5 stories, FR1-2/13-17/43)
+  # Epic v3-2: Smart Planning Flow with Patch (5 stories)
   epic-v3-2: done
   v3-2-1-run-phase-dry-cycle: done
   v3-2-2-spec-anchoring: done
@@ -255,7 +266,7 @@ growth_decision: proceed
   v3-2-5-prompt-minimization: done
   epic-v3-2-retrospective: optional
 
-  # Epic v3-3: Exhaustive Observability (4 stories, FR28-33/36-37)
+  # Epic v3-3: Exhaustive Observability (4 stories)
   epic-v3-3: done
   v3-3-1-phase-result-run-metrics: done
   v3-3-2-structural-metrics: done
@@ -263,7 +274,7 @@ growth_decision: proceed
   v3-3-4-terminal-summary-metrics-cli: done
   epic-v3-3-retrospective: optional
 
-  # Epic v3-4: Interleaved Execution (7 stories, FR21-27/40-42/45)
+  # Epic v3-4: Interleaved Execution (7 stories)
   epic-v3-4: done
   v3-4-1-knowledge-package: done
   v3-4-2-knowledge-bridge: done
@@ -274,8 +285,96 @@ growth_decision: proceed
   v3-4-7-interleaved-cli-flags: done
   epic-v3-4-retrospective: optional
 
-  # Epic v3-5: Production Readiness (2 stories, FR44)
+  # Epic v3-5: Production Readiness (2 stories)
   epic-v3-5: done
   v3-5-1-legacy-artifact-detection: done
   v3-5-2-integration-tests: done
   epic-v3-5-retrospective: optional
+
+  # ═══════════════════════════════════════════════════════════════
+  # TWO-PHASE PLANNING — docs/prd-plan-improvement.md (v2)
+  # Epics: docs/epics-plan-improvement.md (Epics 17-21, 16 stories)
+  # All completed 2026-03-10
+  # ═══════════════════════════════════════════════════════════════
+
+  # Epic 17: Фундамент — конфигурация, модель данных и валидация (4 stories)
+  epic-17: done
+  17-1-assembleprompt-dry-refactoring: done
+  17-2-config-plan-fields-validation: done
+  17-3-epicplan-types-parseepicplan: done
+  17-4-go-validator-dag-topowaves: done
+  epic-17-retrospective: optional
+
+  # Epic 18: Phase 1 — генерация плана эпиков с ревью (3 stories)
+  epic-18: done
+  18-1-runtwophase-phase1-generation: done
+  18-2-review1-retry-auto-accept: done
+  18-3-phase1-skip-existing: done
+  epic-18-retrospective: optional
+
+  # Epic 19: Phase 2 — параллельная генерация задач по волнам (4 stories)
+  epic-19: done
+  19-1-progress-reporter: done
+  19-2-worker-pool-runwave: done
+  19-3-phase2-prompt-per-epic-session: done
+  19-4-phase2-orchestration-epics-filtering: done
+  epic-19-retrospective: optional
+
+  # Epic 20: Кросс-эпик контроль качества (2 stories)
+  epic-20: done
+  20-1-epic-summary-build: done
+  20-2-runreview2-retry-auto-accept: done
+  epic-20-retrospective: optional
+
+  # Epic 21: Обратная совместимость и CLI-интеграция (3 stories)
+  epic-21: done
+  21-1-detect-format: done
+  21-2-cli-flags-mode-dispatch: done
+  21-3-runner-epic-scanner-conflict-warning: done
+  epic-21-retrospective: optional
+
+  # ═══════════════════════════════════════════════════════════════
+  # ESCALATION LADDER — docs/sprint-artifacts/tech-spec-escalation-ladder.md
+  # Unified escalation ladder: 3 triggers, Steps 0-5
+  # Epics: docs/epics-escalation-ladder.md (Epics 22-25, 24 stories)
+  # ═══════════════════════════════════════════════════════════════
+
+  # Epic 22: Foundation — Config, Progress Detection, Verify (7 stories)
+  epic-22: in-progress
+  22-1-escalation-config-fields-defaults-validation: review
+  22-2-progress-detection-progressfiles-fileschanged: ready-for-dev
+  22-3-stuck-detection-refactor: backlog
+  22-4-skip-resume-stuck-crash-detection: backlog
+  22-5-runverifycommand-verify-after-commit: backlog
+  22-6-parseblocker-blocker-protocol: ready-for-dev
+  22-7-escalationaction-type-taskescalation-struct: ready-for-dev
+  epic-22-retrospective: optional
+
+  # Epic 23: Stuck Recovery — Error Injection + Task Rewrite (6 stories)
+  epic-23: backlog
+  23-1-error-injection-step1-handlestuck: backlog
+  23-2-haiku-rewrite-prompt-rewritetask: backlog
+  23-3-replacetask-step2-integration: backlog
+  23-4-handlerewrite-handlespinning: backlog
+  23-5-spinning-trigger-integration-gatesenabled: backlog
+  23-6-m2-wasrewritten-fast-path-blocker-fast-path: backlog
+  epic-23-retrospective: optional
+
+  # Epic 24: Smart Diagnosis + Epic Regeneration (6 stories)
+  epic-24: backlog
+  24-1-getfiletree-getlearningscontent-helpers: ready-for-dev
+  24-2-haiku-diagnostic-prompt-rundiagnostic: backlog
+  24-3-step0-integration-exhausted-trigger: backlog
+  24-4-epic-regen-prompt-regenepic: backlog
+  24-5-step3-integration-handleepicregen: backlog
+  24-6-model-fallback-api-errors: backlog
+  epic-24-retrospective: optional
+
+  # Epic 25: Cascade Safety + Tail Replan (5 stories)
+  epic-25: backlog
+  25-1-cascadeskip-bfs-dag: ready-for-dev
+  25-2-cascade-skip-integration-wave-loop: backlog
+  25-3-genwave-retry-exponential-backoff: ready-for-dev
+  25-4-tail-replan-wave-loop-restructure-m5: backlog
+  25-5-step5-cascade-finalization-taskescalation-persistence: backlog
+  epic-25-retrospective: optional
