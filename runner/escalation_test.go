@@ -282,3 +282,164 @@ func TestRunner_HandleStubs(t *testing.T) {
 		})
 	}
 }
+
+// TestRegenEpic_TemplateParses verifies embedded regen-epic.md is a valid Go template (AC-7).
+func TestRegenEpic_TemplateParses(t *testing.T) {
+	// regenEpicTemplate is package-level var populated by go:embed
+	if regenEpicTemplate == "" {
+		t.Fatal("regenEpicTemplate is empty — go:embed failed")
+	}
+
+	// Assemble with all conditionals enabled to exercise full template
+	td := config.TemplateData{
+		HasVerifyOutput: true,
+		HasLearnings:    true,
+	}
+	replacements := map[string]string{
+		"__EPIC_DESC__":       "test epic",
+		"__COMPLETED_TASKS__": "- [x] task one",
+		"__FAILED_TASK__":     "task two",
+		"__FAILURE_REASON__":  "timeout",
+		"__VERIFY_OUTPUT__":   "FAIL test_foo",
+		"__LEARNINGS__":       "lesson learned",
+	}
+	_, err := config.AssemblePrompt(regenEpicTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+}
+
+// TestRegenEpic_PromptContainsCompletedTasks verifies prompt includes completed tasks (AC-4, AC-7).
+func TestRegenEpic_PromptContainsCompletedTasks(t *testing.T) {
+	td := config.TemplateData{HasVerifyOutput: false, HasLearnings: false}
+	replacements := map[string]string{
+		"__EPIC_DESC__":       "Build auth module",
+		"__COMPLETED_TASKS__": "- [x] Implement login endpoint",
+		"__FAILED_TASK__":     "- [ ] Add OAuth support",
+		"__FAILURE_REASON__":  "API timeout after 5 retries",
+	}
+	prompt, err := config.AssemblePrompt(regenEpicTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+
+	if !strings.Contains(prompt, "Implement login endpoint") {
+		t.Error("prompt should contain completed tasks text")
+	}
+	if !strings.Contains(prompt, "Build auth module") {
+		t.Error("prompt should contain epic description")
+	}
+}
+
+// TestRegenEpic_PromptContainsFailureReason verifies prompt includes failure reason (AC-4, AC-7).
+func TestRegenEpic_PromptContainsFailureReason(t *testing.T) {
+	td := config.TemplateData{HasVerifyOutput: false, HasLearnings: false}
+	replacements := map[string]string{
+		"__EPIC_DESC__":       "epic",
+		"__COMPLETED_TASKS__": "none",
+		"__FAILED_TASK__":     "task X",
+		"__FAILURE_REASON__":  "database migration failed with constraint violation",
+	}
+	prompt, err := config.AssemblePrompt(regenEpicTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+
+	if !strings.Contains(prompt, "database migration failed with constraint violation") {
+		t.Error("prompt should contain failure reason")
+	}
+	if !strings.Contains(prompt, "task X") {
+		t.Error("prompt should contain failed task")
+	}
+}
+
+// TestRegenEpic_PromptInstructsDifferentApproach verifies "NOT generate identical" instruction (AC-5, AC-7).
+func TestRegenEpic_PromptInstructsDifferentApproach(t *testing.T) {
+	td := config.TemplateData{HasVerifyOutput: false, HasLearnings: false}
+	replacements := map[string]string{
+		"__EPIC_DESC__":       "epic",
+		"__COMPLETED_TASKS__": "none",
+		"__FAILED_TASK__":     "task",
+		"__FAILURE_REASON__":  "reason",
+	}
+	prompt, err := config.AssemblePrompt(regenEpicTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+
+	if !strings.Contains(prompt, "NOT generate identical") {
+		t.Error("prompt should contain instruction to not generate identical tasks")
+	}
+}
+
+// TestRegenEpic_ConditionalSections verifies optional sections appear/disappear (AC-4).
+func TestRegenEpic_ConditionalSections(t *testing.T) {
+	// Without optional sections
+	td := config.TemplateData{HasVerifyOutput: false, HasLearnings: false}
+	replacements := map[string]string{
+		"__EPIC_DESC__":       "epic",
+		"__COMPLETED_TASKS__": "none",
+		"__FAILED_TASK__":     "task",
+		"__FAILURE_REASON__":  "reason",
+	}
+	prompt, err := config.AssemblePrompt(regenEpicTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt failed: %v", err)
+	}
+	if strings.Contains(prompt, "Verify Command Output") {
+		t.Error("without HasVerifyOutput, verify section should be absent")
+	}
+	if strings.Contains(prompt, "Project Learnings") {
+		t.Error("without HasLearnings, learnings section should be absent")
+	}
+
+	// With optional sections
+	td2 := config.TemplateData{HasVerifyOutput: true, HasLearnings: true}
+	replacements2 := map[string]string{
+		"__EPIC_DESC__":       "epic",
+		"__COMPLETED_TASKS__": "none",
+		"__FAILED_TASK__":     "task",
+		"__FAILURE_REASON__":  "reason",
+		"__VERIFY_OUTPUT__":   "FAIL: test broken",
+		"__LEARNINGS__":       "always check imports",
+	}
+	prompt2, err := config.AssemblePrompt(regenEpicTemplate, td2, replacements2)
+	if err != nil {
+		t.Fatalf("AssemblePrompt with optionals failed: %v", err)
+	}
+	if !strings.Contains(prompt2, "Verify Command Output") {
+		t.Error("with HasVerifyOutput, verify section should be present")
+	}
+	if !strings.Contains(prompt2, "FAIL: test broken") {
+		t.Error("verify output content should be present")
+	}
+	if !strings.Contains(prompt2, "Project Learnings") {
+		t.Error("with HasLearnings, learnings section should be present")
+	}
+	if !strings.Contains(prompt2, "always check imports") {
+		t.Error("learnings content should be present")
+	}
+}
+
+// TestRegenEpicParams_ZeroValue verifies all fields have correct zero values.
+func TestRegenEpicParams_ZeroValue(t *testing.T) {
+	var p RegenEpicParams
+	if p.EpicDesc != "" {
+		t.Errorf("EpicDesc = %q, want empty", p.EpicDesc)
+	}
+	if p.CompletedTasks != "" {
+		t.Errorf("CompletedTasks = %q, want empty", p.CompletedTasks)
+	}
+	if p.FailedTask != "" {
+		t.Errorf("FailedTask = %q, want empty", p.FailedTask)
+	}
+	if p.FailureReason != "" {
+		t.Errorf("FailureReason = %q, want empty", p.FailureReason)
+	}
+	if p.VerifyOutput != "" {
+		t.Errorf("VerifyOutput = %q, want empty", p.VerifyOutput)
+	}
+	if p.Learnings != "" {
+		t.Errorf("Learnings = %q, want empty", p.Learnings)
+	}
+}

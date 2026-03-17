@@ -362,10 +362,10 @@ development_status:
 
   # Epic 24: Smart Diagnosis + Epic Regeneration (6 stories)
   epic-24: backlog
-  24-1-getfiletree-getlearningscontent-helpers: review
+  24-1-getfiletree-getlearningscontent-helpers: done
   24-2-haiku-diagnostic-prompt-rundiagnostic: backlog
   24-3-step0-integration-exhausted-trigger: backlog
-  24-4-epic-regen-prompt-regenepic: ready-for-dev
+  24-4-epic-regen-prompt-regenepic: review
   24-5-step3-integration-handleepicregen: backlog
   24-6-model-fallback-api-errors: backlog
   epic-24-retrospective: optional

@@ -2,13 +2,18 @@ package runner
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"strings"
 
 	"github.com/bmad-ralph/bmad-ralph/config"
+	"github.com/bmad-ralph/bmad-ralph/session"
 )
+
+//go:embed prompts/regen-epic.md
+var regenEpicTemplate string
 
 // blockerRE matches the BLOCKER signal in session output.
 // Format: [BLOCKER: reason description] — case-insensitive, lazy (first match).
@@ -80,6 +85,66 @@ func RunVerifyCommand(ctx context.Context, cfg *config.Config) (string, error) {
 	}
 
 	return output, nil
+}
+
+// RegenEpicParams holds parameters for epic regeneration.
+type RegenEpicParams struct {
+	EpicDesc       string // epic description/goal
+	CompletedTasks string // completed tasks text (- [x] items)
+	FailedTask     string // task that failed
+	FailureReason  string // why it failed
+	VerifyOutput   string // verify command output (optional)
+	Learnings      string // accumulated learnings (optional)
+}
+
+// RegenEpic generates new remaining tasks for an epic after recovery failures.
+// Assembles prompt from embedded regen-epic.md template and calls session.Execute
+// with cfg.RegenModel. Returns the generated task list text.
+func RegenEpic(ctx context.Context, cfg *config.Config, params RegenEpicParams) (string, error) {
+	td := config.TemplateData{
+		HasVerifyOutput: params.VerifyOutput != "",
+		HasLearnings:    params.Learnings != "",
+	}
+
+	replacements := map[string]string{
+		"__EPIC_DESC__":       params.EpicDesc,
+		"__COMPLETED_TASKS__": params.CompletedTasks,
+		"__FAILED_TASK__":     params.FailedTask,
+		"__FAILURE_REASON__":  params.FailureReason,
+	}
+	if params.VerifyOutput != "" {
+		replacements["__VERIFY_OUTPUT__"] = params.VerifyOutput
+	}
+	if params.Learnings != "" {
+		replacements["__LEARNINGS__"] = params.Learnings
+	}
+
+	prompt, promptErr := config.AssemblePrompt(regenEpicTemplate, td, replacements)
+	if promptErr != nil {
+		return "", fmt.Errorf("runner: regen epic: assemble prompt: %w", promptErr)
+	}
+
+	opts := session.Options{
+		Command:                    cfg.ClaudeCommand,
+		Dir:                        cfg.ProjectRoot,
+		Prompt:                     prompt,
+		MaxTurns:                   5,
+		Model:                      cfg.RegenModel,
+		OutputJSON:                 true,
+		DangerouslySkipPermissions: true,
+	}
+
+	raw, execErr := session.Execute(ctx, opts)
+	if execErr != nil {
+		return "", fmt.Errorf("runner: regen epic: %w", execErr)
+	}
+
+	result, parseErr := session.ParseResult(raw, 0)
+	if parseErr != nil {
+		return "", fmt.Errorf("runner: regen epic: parse result: %w", parseErr)
+	}
+
+	return strings.TrimSpace(result.Output), nil
 }
 
 // handleStuck processes a stuck task (no progress detected).

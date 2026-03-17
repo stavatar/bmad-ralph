@@ -34,6 +34,7 @@ type TemplateData struct {
 	HasFindings       bool // execute findings mode
 	HasLearnings      bool // true when validated LEARNINGS.md content is non-empty
 	HasCompletedTasks bool // true when completed tasks text is non-empty
+	HasVerifyOutput   bool // true when verify command output is non-empty (Story 24.4)
 
 	// Story 9.3: progressive review conditionals (FR72-FR76)
 	IncrementalDiff  bool // true for incremental review mode (cycle 3+)
