@@ -354,7 +354,7 @@ development_status:
   epic-23: backlog
   23-1-error-injection-step1-handlestuck: review
   23-2-haiku-rewrite-prompt-rewritetask: done
-  23-3-replacetask-step2-integration: ready-for-dev
+  23-3-replacetask-step2-integration: review
   23-4-handlerewrite-handlespinning: backlog
   23-5-spinning-trigger-integration-gatesenabled: backlog
   23-6-m2-wasrewritten-fast-path-blocker-fast-path: backlog

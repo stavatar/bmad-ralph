@@ -2,6 +2,7 @@ package runner
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/bmad-ralph/bmad-ralph/config"
@@ -67,4 +68,28 @@ func ScanTasks(content string) (ScanResult, error) {
 	}
 
 	return result, nil
+}
+
+// ReplaceTask replaces an open task line in tasksFile with a rewritten version.
+// Searches for "- [ ] <oldText>" and replaces first match with "- [ ] [REWRITTEN] <newText>".
+// Returns error if the old task is not found or if file I/O fails.
+func ReplaceTask(tasksFile, oldText, newText string) error {
+	content, err := os.ReadFile(tasksFile)
+	if err != nil {
+		return fmt.Errorf("runner: replace task: read: %w", err)
+	}
+
+	search := "- [ ] " + oldText
+	replacement := "- [ ] [REWRITTEN] " + newText
+	updated := strings.Replace(string(content), search, replacement, 1)
+
+	if updated == string(content) {
+		return fmt.Errorf("runner: replace task: task not found in file")
+	}
+
+	if err := os.WriteFile(tasksFile, []byte(updated), 0644); err != nil {
+		return fmt.Errorf("runner: replace task: write: %w", err)
+	}
+
+	return nil
 }
