@@ -367,7 +367,7 @@ development_status:
   24-3-step0-integration-exhausted-trigger: backlog
   24-4-epic-regen-prompt-regenepic: done
   24-5-step3-integration-handleepicregen: backlog
-  24-6-model-fallback-api-errors: ready-for-dev
+  24-6-model-fallback-api-errors: review
   epic-24-retrospective: optional
 
   # Epic 25: Cascade Safety + Tail Replan (5 stories)
