@@ -372,7 +372,7 @@ development_status:
 
   # Epic 25: Cascade Safety + Tail Replan (5 stories)
   epic-25: backlog
-  25-1-cascadeskip-bfs-dag: ready-for-dev
+  25-1-cascadeskip-bfs-dag: review
   25-2-cascade-skip-integration-wave-loop: backlog
   25-3-genwave-retry-exponential-backoff: ready-for-dev
   25-4-tail-replan-wave-loop-restructure-m5: backlog
