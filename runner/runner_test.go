@@ -7686,3 +7686,187 @@ func TestRunner_Execute_UnchangedWorktreeStillTriggersStuck(t *testing.T) {
 		t.Errorf("stuck feedback should be injected when worktree unchanged, got:\n%s", taskContent)
 	}
 }
+
+// --- Story 22.4: Skip Resume + Crash Detection ---
+
+// TestRunner_Execute_SkipResumeStuckThresholdReached verifies that ResumeExtractFn is NOT called
+// when consecutiveNoCommit >= StuckThreshold (AC-1). StuckThreshold=1 so even first retry skips resume.
+func TestRunner_Execute_SkipResumeStuckThresholdReached(t *testing.T) {
+	tmpDir := t.TempDir()
+	scenario := testutil.Scenario{
+		Name: "skip-resume-stuck",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "sr-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "sr-002"},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa"},
+	}
+	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 2
+	r.Cfg.StuckThreshold = 1
+
+	re := &trackingResumeExtract{}
+	r.ResumeExtractFn = re.fn
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error, got nil")
+	}
+	if !errors.Is(err, config.ErrMaxRetries) {
+		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	}
+	if re.count != 0 {
+		t.Errorf("ResumeExtractFn count = %d, want 0 (stuck should skip resume)", re.count)
+	}
+}
+
+// TestRunner_Execute_SkipResumeNormalRetry verifies that ResumeExtractFn IS called
+// when consecutiveNoCommit < StuckThreshold (AC-2). StuckThreshold=0 (disabled).
+func TestRunner_Execute_SkipResumeNormalRetry(t *testing.T) {
+	tmpDir := t.TempDir()
+	scenario := testutil.Scenario{
+		Name: "normal-resume",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "nr-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "nr-002"},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa"},
+	}
+	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 2
+	r.Cfg.StuckThreshold = 0 // disabled — resume always called
+
+	re := &trackingResumeExtract{}
+	r.ResumeExtractFn = re.fn
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error, got nil")
+	}
+	if !errors.Is(err, config.ErrMaxRetries) {
+		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	}
+	if re.count != 1 {
+		t.Errorf("ResumeExtractFn count = %d, want 1 (normal retry should call resume)", re.count)
+	}
+}
+
+// TestRunner_Execute_CrashDetectionLowEffortNotCounted verifies that sessions with
+// NumTurns < MinProgressTurns do NOT increment executeAttempts (AC-3, AC-5).
+// Two low-effort sessions (turns=1) followed by a normal session with commit.
+// If attempts were counted, MaxIterations=2 would exhaust before the commit.
+func TestRunner_Execute_CrashDetectionLowEffortNotCounted(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Usage map required so ParseResult creates Metrics (otherwise NumTurns is ignored).
+	minUsage := map[string]int{"input_tokens": 100, "output_tokens": 50}
+	scenario := testutil.Scenario{
+		Name: "crash-low-effort",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "cl-001", NumTurns: 1, Usage: minUsage},
+			{Type: "execute", ExitCode: 0, SessionID: "cl-002", NumTurns: 1, Usage: minUsage},
+			{Type: "execute", ExitCode: 0, SessionID: "cl-003", NumTurns: 5, Usage: minUsage},
+		},
+	}
+	// First 2 iterations: no commit (same SHA). Third: commit (different SHA).
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "bbb", "ccc"},
+	}
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 2) // would exhaust if low-effort sessions counted
+	cfg.MinProgressTurns = 3
+	r := &runner.Runner{
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ReviewFn:        reviewAndMarkDoneFn(tasksPath, nil), // marks task done after commit
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want success (low-effort not counted), got error: %v", err)
+	}
+}
+
+// TestRunner_Execute_CrashDetectionNormalSessionCounted verifies that sessions with
+// NumTurns >= MinProgressTurns DO increment executeAttempts normally (AC-3 inverse).
+func TestRunner_Execute_CrashDetectionNormalSessionCounted(t *testing.T) {
+	tmpDir := t.TempDir()
+	minUsage := map[string]int{"input_tokens": 100, "output_tokens": 50}
+	scenario := testutil.Scenario{
+		Name: "crash-normal",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "cn-001", NumTurns: 5, Usage: minUsage},
+			{Type: "execute", ExitCode: 0, SessionID: "cn-002", NumTurns: 5, Usage: minUsage},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa"},
+	}
+	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 2
+	r.Cfg.MinProgressTurns = 3
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error (attempts exhausted), got nil")
+	}
+	if !errors.Is(err, config.ErrMaxRetries) {
+		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	}
+}
+
+// TestRunner_Execute_StuckPlusCrashCombined verifies that stuck + crash detection work together:
+// stuck skips resume AND low-effort doesn't count attempt (Story 22.4 AC-1 + AC-3).
+func TestRunner_Execute_StuckPlusCrashCombined(t *testing.T) {
+	tmpDir := t.TempDir()
+	// 3 low-effort sessions, then 1 normal session with commit.
+	minUsage := map[string]int{"input_tokens": 100, "output_tokens": 50}
+	scenario := testutil.Scenario{
+		Name: "stuck-crash-combined",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "sc-001", NumTurns: 1, Usage: minUsage},
+			{Type: "execute", ExitCode: 0, SessionID: "sc-002", NumTurns: 1, Usage: minUsage},
+			{Type: "execute", ExitCode: 0, SessionID: "sc-003", NumTurns: 1, Usage: minUsage},
+			{Type: "execute", ExitCode: 0, SessionID: "sc-004", NumTurns: 5, Usage: minUsage},
+		},
+	}
+	// First 3: no commit. Fourth: commit.
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "aaa", "aaa", "bbb", "ccc"},
+	}
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 2) // would exhaust if low-effort sessions counted
+	cfg.MinProgressTurns = 3
+	cfg.StuckThreshold = 1 // skip resume from first retry
+
+	re := &trackingResumeExtract{}
+	r := &runner.Runner{
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ReviewFn:        reviewAndMarkDoneFn(tasksPath, nil), // marks task done after commit
+		ResumeExtractFn: re.fn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want success, got error: %v", err)
+	}
+	// Stuck threshold=1 means ALL retries skip resume.
+	// Iterations 1-3 have no commit → stuck → skip resume.
+	// Iteration 4 commits → no retry.
+	if re.count != 0 {
+		t.Errorf("ResumeExtractFn count = %d, want 0 (stuck should skip all resumes)", re.count)
+	}
+}

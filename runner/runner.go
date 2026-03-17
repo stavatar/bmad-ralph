@@ -567,10 +567,10 @@ func ResumeExtraction(ctx context.Context, cfg *config.Config, kw KnowledgeWrite
 	defer resumeCounterCleanup()
 
 	opts := session.Options{
-		Command:                    cfg.ClaudeCommand,
-		Dir:                        cfg.ProjectRoot,
-		Resume:                     sessionID,
-		Prompt:                     resumeExtractionPrompt,
+		Command: cfg.ClaudeCommand,
+		Dir:     cfg.ProjectRoot,
+		Resume:  sessionID,
+		Prompt:  resumeExtractionPrompt,
 		// No MaxTurns for resume — extraction prompt is short and must run to natural
 		// completion. Capping at cfg.MaxTurns caused resume sessions to exhaust all
 		// turns trying to continue the work instead of just extracting insights.
@@ -990,8 +990,8 @@ func (r *Runner) execute(ctx context.Context) error {
 
 		taskText := result.OpenTasks[0].Text
 		taskStart = time.Now()
-		budgetWarned := false  // Story 7.7: budget warning logged once per task
-		hydraDetected := false // DESIGN-4: hydra escalation flag, reset per task (AC2)
+		budgetWarned := false       // Story 7.7: budget warning logged once per task
+		hydraDetected := false      // DESIGN-4: hydra escalation flag, reset per task (AC2)
 		taskEsc := TaskEscalation{} // Per-task escalation state (Story 22.7)
 		_ = taskEsc                 // Will be used by escalation handlers in Stories 23.x/24.x
 
@@ -1026,7 +1026,7 @@ func (r *Runner) execute(ctx context.Context) error {
 
 		// Review cycle loop: per-task counter, resets when clean (AC3, AC4)
 		reviewCycles := 0
-		reviewFailedCount := 0      // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
+		reviewFailedCount := 0       // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
 		prevFindingsText := ""       // Story 9.3: previous cycle findings for incremental review context
 		wasSkipped := false          // Story 5.5: emergency skip exits without completedTasks++ or gate check
 		reviewExhausted := false     // BUG-2: review exhaust continues to next task instead of aborting
@@ -1040,151 +1040,211 @@ func (r *Runner) execute(ctx context.Context) error {
 			progParams := ProgressiveParams(reviewCycles+1, r.Cfg.MaxReviewIterations)
 
 			if !skipExecutePhase {
-			// Read findings file: absent = empty (normal first-execute case)
-			findingsContent := ""
-			findingsPath := filepath.Join(r.Cfg.ProjectRoot, "review-findings.md")
-			findingsData, findingsErr := os.ReadFile(findingsPath)
-			if findingsErr != nil && !errors.Is(findingsErr, os.ErrNotExist) {
-				return fmt.Errorf("runner: read findings: %w", findingsErr)
-			}
-			if findingsErr == nil {
-				findingsContent = string(findingsData)
-			}
-
-			executeReplacements := map[string]string{
-				"__FORMAT_CONTRACT__":  config.SprintTasksFormat(),
-				"__FINDINGS_CONTENT__": findingsContent,
-				"__SERENA_HINT__":      serenaHint,
-				"__TASK_CONTENT__":     taskText,
-				"__TASK_HASH__":        TaskHash(taskText),
-			}
-			for k, v := range knowledgeReplacements {
-				executeReplacements[k] = v
-			}
-
-			prompt, err := config.AssemblePrompt(
-				executeTemplate,
-				buildTemplateData(r.Cfg, serenaHint, len(strings.TrimSpace(findingsContent)) > 0, hasLearnings),
-				executeReplacements,
-			)
-			if err != nil {
-				return fmt.Errorf("runner: assemble prompt: %w", err)
-			}
-
-			// Story 9.3: effort escalation via CLAUDE_CODE_EFFORT_LEVEL env (FR76).
-			var execEnv map[string]string
-			if progParams.HighEffort {
-				execEnv = map[string]string{"CLAUDE_CODE_EFFORT_LEVEL": "high"}
-			}
-
-			opts := session.Options{
-				Command:                    r.Cfg.ClaudeCommand,
-				Dir:                        r.Cfg.ProjectRoot,
-				Prompt:                     prompt,
-				MaxTurns:                   r.Cfg.MaxTurns,
-				Model:                      r.Cfg.ModelExecute,
-				OutputJSON:                 true,
-				DangerouslySkipPermissions: true,
-				AppendSystemPrompt:         appendSysPrompt,
-				Env:                        execEnv,
-			}
-			// Per-review-cycle retry loop: executeAttempts resets each cycle
-			executeAttempts := 0
-			skipTask := false // Story 5.5: set by emergency gate skip to break out of review cycle loop
-
-			// Capture SHA once before the execute retry loop (cycle start).
-			// Used for cross-attempt commit detection: if cycleStartSHA != headAfter,
-			// a commit was made during this cycle even if it happened between attempts
-			// (e.g. leaked session from a previous run committed after the check).
-			// headBefore is initialized to cycleStartSHA so the first attempt reuses
-			// the measurement without an extra HeadCommit call.
-			cycleStartSHAv, cycleStartErr := r.Git.HeadCommit(ctx)
-			if cycleStartErr != nil {
-				if r.Metrics != nil {
-					r.Metrics.RecordError(CategorizeError(cycleStartErr), cycleStartErr.Error())
+				// Read findings file: absent = empty (normal first-execute case)
+				findingsContent := ""
+				findingsPath := filepath.Join(r.Cfg.ProjectRoot, "review-findings.md")
+				findingsData, findingsErr := os.ReadFile(findingsPath)
+				if findingsErr != nil && !errors.Is(findingsErr, os.ErrNotExist) {
+					return fmt.Errorf("runner: read findings: %w", findingsErr)
 				}
-				return fmt.Errorf("runner: head commit cycle start: %w", cycleStartErr)
-			}
-			cycleStartSHA := cycleStartSHAv
-			headBefore := cycleStartSHA // first iteration reuses cycleStart (no extra HeadCommit call)
-			isFirstIteration := true   // reset to false immediately in loop body
-
-			for {
-				// Re-measure headBefore for every iteration except the very first.
-				// isFirstIteration is false-d immediately, so emergency retry does NOT
-				// bypass re-measurement on subsequent iterations.
-				if !isFirstIteration {
-					gitT0 := time.Now()
-					var hErr error
-					headBefore, hErr = r.Git.HeadCommit(ctx)
-					if r.Metrics != nil {
-						r.Metrics.RecordLatency(LatencyBreakdown{GitMs: time.Since(gitT0).Milliseconds()})
-					}
-					if hErr != nil {
-						if r.Metrics != nil {
-							r.Metrics.RecordError(CategorizeError(hErr), hErr.Error())
-						}
-						return fmt.Errorf("runner: head commit before: %w", hErr)
-					}
+				if findingsErr == nil {
+					findingsContent = string(findingsData)
 				}
-				isFirstIteration = false
 
-				log.Info("execute session started",
-					"task", taskText,
-					"review_cycle", fmt.Sprintf("%d", reviewCycles+1),
-					"execute_attempt", fmt.Sprintf("%d", executeAttempts+1),
+				executeReplacements := map[string]string{
+					"__FORMAT_CONTRACT__":  config.SprintTasksFormat(),
+					"__FINDINGS_CONTENT__": findingsContent,
+					"__SERENA_HINT__":      serenaHint,
+					"__TASK_CONTENT__":     taskText,
+					"__TASK_HASH__":        TaskHash(taskText),
+				}
+				for k, v := range knowledgeReplacements {
+					executeReplacements[k] = v
+				}
+
+				prompt, err := config.AssemblePrompt(
+					executeTemplate,
+					buildTemplateData(r.Cfg, serenaHint, len(strings.TrimSpace(findingsContent)) > 0, hasLearnings),
+					executeReplacements,
 				)
-
-				// Story 10.6 AC3: compaction counter lifecycle per execute attempt.
-				counterPath, counterCleanup := CreateCompactCounter()
-				if counterPath != "" {
-					if opts.Env == nil {
-						opts.Env = make(map[string]string)
-					}
-					opts.Env["RALPH_COMPACT_COUNTER"] = counterPath
+				if err != nil {
+					return fmt.Errorf("runner: assemble prompt: %w", err)
 				}
 
-				start := time.Now()
-				raw, execErr := session.Execute(ctx, opts)
-				elapsed := time.Since(start)
-
-				// Read compactions before cleanup.
-				execCompactions := CountCompactions(counterPath)
-				counterCleanup()
-				if r.Logger != nil {
-					r.Logger.SaveSession("execute", raw, raw.ExitCode, elapsed, execCompactions, 0.0)
-				}
-				if r.Metrics != nil {
-					r.Metrics.RecordLatency(LatencyBreakdown{SessionMs: elapsed.Milliseconds()})
+				// Story 9.3: effort escalation via CLAUDE_CODE_EFFORT_LEVEL env (FR76).
+				var execEnv map[string]string
+				if progParams.HighEffort {
+					execEnv = map[string]string{"CLAUDE_CODE_EFFORT_LEVEL": "high"}
 				}
 
-				needsRetry := false
-				var sessionID string
+				opts := session.Options{
+					Command:                    r.Cfg.ClaudeCommand,
+					Dir:                        r.Cfg.ProjectRoot,
+					Prompt:                     prompt,
+					MaxTurns:                   r.Cfg.MaxTurns,
+					Model:                      r.Cfg.ModelExecute,
+					OutputJSON:                 true,
+					DangerouslySkipPermissions: true,
+					AppendSystemPrompt:         appendSysPrompt,
+					Env:                        execEnv,
+				}
+				// Per-review-cycle retry loop: executeAttempts resets each cycle
+				executeAttempts := 0
+				skipTask := false // Story 5.5: set by emergency gate skip to break out of review cycle loop
 
-				if execErr != nil {
+				// Capture SHA once before the execute retry loop (cycle start).
+				// Used for cross-attempt commit detection: if cycleStartSHA != headAfter,
+				// a commit was made during this cycle even if it happened between attempts
+				// (e.g. leaked session from a previous run committed after the check).
+				// headBefore is initialized to cycleStartSHA so the first attempt reuses
+				// the measurement without an extra HeadCommit call.
+				cycleStartSHAv, cycleStartErr := r.Git.HeadCommit(ctx)
+				if cycleStartErr != nil {
 					if r.Metrics != nil {
-						r.Metrics.RecordError(CategorizeError(execErr), execErr.Error())
+						r.Metrics.RecordError(CategorizeError(cycleStartErr), cycleStartErr.Error())
 					}
-					// Distinguish retryable (exit error) from fatal (binary not found, ctx cancel)
-					var exitErr *exec.ExitError
-					if errors.As(execErr, &exitErr) {
-						log.Info("execute session finished",
-							"duration", fmt.Sprintf("%ds", int(elapsed.Seconds())),
-							"exit", fmt.Sprintf("%d", exitErr.ExitCode()),
-						)
-						needsRetry = true // AC6: non-zero exit triggers retry
-						// Try to parse for sessionID and metrics despite error
-						if sr, parseErr := session.ParseResult(raw, elapsed); parseErr == nil {
-							sessionID = sr.SessionID
-							execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
+					return fmt.Errorf("runner: head commit cycle start: %w", cycleStartErr)
+				}
+				cycleStartSHA := cycleStartSHAv
+				headBefore := cycleStartSHA // first iteration reuses cycleStart (no extra HeadCommit call)
+				isFirstIteration := true    // reset to false immediately in loop body
+
+				for {
+					// Re-measure headBefore for every iteration except the very first.
+					// isFirstIteration is false-d immediately, so emergency retry does NOT
+					// bypass re-measurement on subsequent iterations.
+					if !isFirstIteration {
+						gitT0 := time.Now()
+						var hErr error
+						headBefore, hErr = r.Git.HeadCommit(ctx)
+						if r.Metrics != nil {
+							r.Metrics.RecordLatency(LatencyBreakdown{GitMs: time.Since(gitT0).Milliseconds()})
+						}
+						if hErr != nil {
 							if r.Metrics != nil {
-								resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
-								if resolved != sr.Model {
-									log.Warn("unknown model pricing", "model", sr.Model, "fallback", resolved)
+								r.Metrics.RecordError(CategorizeError(hErr), hErr.Error())
+							}
+							return fmt.Errorf("runner: head commit before: %w", hErr)
+						}
+					}
+					isFirstIteration = false
+
+					log.Info("execute session started",
+						"task", taskText,
+						"review_cycle", fmt.Sprintf("%d", reviewCycles+1),
+						"execute_attempt", fmt.Sprintf("%d", executeAttempts+1),
+					)
+
+					// Story 10.6 AC3: compaction counter lifecycle per execute attempt.
+					counterPath, counterCleanup := CreateCompactCounter()
+					if counterPath != "" {
+						if opts.Env == nil {
+							opts.Env = make(map[string]string)
+						}
+						opts.Env["RALPH_COMPACT_COUNTER"] = counterPath
+					}
+
+					start := time.Now()
+					raw, execErr := session.Execute(ctx, opts)
+					elapsed := time.Since(start)
+
+					// Read compactions before cleanup.
+					execCompactions := CountCompactions(counterPath)
+					counterCleanup()
+					if r.Logger != nil {
+						r.Logger.SaveSession("execute", raw, raw.ExitCode, elapsed, execCompactions, 0.0)
+					}
+					if r.Metrics != nil {
+						r.Metrics.RecordLatency(LatencyBreakdown{SessionMs: elapsed.Milliseconds()})
+					}
+
+					needsRetry := false
+					var sessionID string
+					sessionNumTurns := -1 // -1 = unknown (not parsed); 0+ = actual turns
+
+					if execErr != nil {
+						if r.Metrics != nil {
+							r.Metrics.RecordError(CategorizeError(execErr), execErr.Error())
+						}
+						// Distinguish retryable (exit error) from fatal (binary not found, ctx cancel)
+						var exitErr *exec.ExitError
+						if errors.As(execErr, &exitErr) {
+							log.Info("execute session finished",
+								"duration", fmt.Sprintf("%ds", int(elapsed.Seconds())),
+								"exit", fmt.Sprintf("%d", exitErr.ExitCode()),
+							)
+							needsRetry = true // AC6: non-zero exit triggers retry
+							// Try to parse for sessionID and metrics despite error
+							if sr, parseErr := session.ParseResult(raw, elapsed); parseErr == nil {
+								sessionID = sr.SessionID
+								if sr.Metrics != nil {
+									sessionNumTurns = sr.Metrics.NumTurns
+								}
+								execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
+								if r.Metrics != nil {
+									resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
+									if resolved != sr.Model {
+										log.Warn("unknown model pricing", "model", sr.Model, "fallback", resolved)
+									}
 								}
 							}
+							// Story 7.7: budget check after execute session (error path)
+							if budgetErr := r.checkBudget(ctx, taskText, &budgetWarned); budgetErr != nil {
+								if errors.Is(budgetErr, errBudgetSkip) {
+									skipTask = true
+									wasSkipped = true
+									break
+								}
+								return budgetErr
+							}
+							// DESIGN-4: per-task budget check after execute session (error path)
+							if budgetErr := r.checkTaskBudget(ctx, taskText); budgetErr != nil {
+								if errors.Is(budgetErr, errBudgetSkip) {
+									skipTask = true
+									wasSkipped = true
+									break
+								}
+								return budgetErr
+							}
+						} else {
+							return fmt.Errorf("runner: execute: %w", execErr)
 						}
-						// Story 7.7: budget check after execute session (error path)
+					} else {
+						log.Info("execute session finished",
+							"duration", fmt.Sprintf("%ds", int(elapsed.Seconds())),
+							"exit", "0",
+						)
+
+						sr, parseErr := session.ParseResult(raw, elapsed)
+						if parseErr != nil {
+							return fmt.Errorf("runner: parse result: %w", parseErr)
+						}
+						sessionID = sr.SessionID
+						if sr.Metrics != nil {
+							sessionNumTurns = sr.Metrics.NumTurns
+						}
+
+						// BLOCKER detection: check before findings evaluation.
+						// Full escalation integration (TaskEscalation, handleEpicRegen)
+						// will be wired in Stories 22.7 and Epic 24.
+						if reason := ParseBlocker(string(raw.Stdout)); reason != "" {
+							log.Warn("blocker detected", "reason", reason)
+						}
+						execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
+						if r.Metrics != nil {
+							resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
+							if resolved != sr.Model {
+								log.Warn("unknown model pricing", "model", sr.Model, "fallback", resolved)
+							}
+							if sr.Metrics != nil {
+								log.Info("session cost",
+									"session", fmt.Sprintf("$%.3f", sr.Metrics.CostUSD),
+									"task", fmt.Sprintf("$%.2f", r.Metrics.CurrentTaskCost()),
+									"total", fmt.Sprintf("$%.2f", r.Metrics.CumulativeCost()),
+								)
+							}
+						}
+						// Story 7.7: budget check after execute session (success path)
 						if budgetErr := r.checkBudget(ctx, taskText, &budgetWarned); budgetErr != nil {
 							if errors.Is(budgetErr, errBudgetSkip) {
 								skipTask = true
@@ -1193,7 +1253,7 @@ func (r *Runner) execute(ctx context.Context) error {
 							}
 							return budgetErr
 						}
-						// DESIGN-4: per-task budget check after execute session (error path)
+						// DESIGN-4: per-task budget check after execute session (success path)
 						if budgetErr := r.checkTaskBudget(ctx, taskText); budgetErr != nil {
 							if errors.Is(budgetErr, errBudgetSkip) {
 								skipTask = true
@@ -1202,286 +1262,248 @@ func (r *Runner) execute(ctx context.Context) error {
 							}
 							return budgetErr
 						}
-					} else {
-						return fmt.Errorf("runner: execute: %w", execErr)
-					}
-				} else {
-					log.Info("execute session finished",
-						"duration", fmt.Sprintf("%ds", int(elapsed.Seconds())),
-						"exit", "0",
-					)
 
-					sr, parseErr := session.ParseResult(raw, elapsed)
-					if parseErr != nil {
-						return fmt.Errorf("runner: parse result: %w", parseErr)
-					}
-					sessionID = sr.SessionID
-
-					// BLOCKER detection: check before findings evaluation.
-					// Full escalation integration (TaskEscalation, handleEpicRegen)
-					// will be wired in Stories 22.7 and Epic 24.
-					if reason := ParseBlocker(string(raw.Stdout)); reason != "" {
-						log.Warn("blocker detected", "reason", reason)
-					}
-					execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
-					if r.Metrics != nil {
-						resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
-						if resolved != sr.Model {
-							log.Warn("unknown model pricing", "model", sr.Model, "fallback", resolved)
+						// Retry HEAD check to handle delayed commits on Windows/NTFS
+						// where git commit subprocess may complete after session exit (Bug 2).
+						// HeadCheckRetries==0 (default in tests) -> 1 attempt (no retry, old behavior).
+						// NewRunner sets HeadCheckRetries=headCheckRetries for production retries.
+						attempts := r.HeadCheckRetries
+						if attempts <= 0 {
+							attempts = 1
 						}
-						if sr.Metrics != nil {
-							log.Info("session cost",
-								"session", fmt.Sprintf("$%.3f", sr.Metrics.CostUSD),
-								"task", fmt.Sprintf("$%.2f", r.Metrics.CurrentTaskCost()),
-								"total", fmt.Sprintf("$%.2f", r.Metrics.CumulativeCost()),
-							)
-						}
-					}
-					// Story 7.7: budget check after execute session (success path)
-					if budgetErr := r.checkBudget(ctx, taskText, &budgetWarned); budgetErr != nil {
-						if errors.Is(budgetErr, errBudgetSkip) {
-							skipTask = true
-							wasSkipped = true
-							break
-						}
-						return budgetErr
-					}
-					// DESIGN-4: per-task budget check after execute session (success path)
-					if budgetErr := r.checkTaskBudget(ctx, taskText); budgetErr != nil {
-						if errors.Is(budgetErr, errBudgetSkip) {
-							skipTask = true
-							wasSkipped = true
-							break
-						}
-						return budgetErr
-					}
-
-					// Retry HEAD check to handle delayed commits on Windows/NTFS
-					// where git commit subprocess may complete after session exit (Bug 2).
-					// HeadCheckRetries==0 (default in tests) -> 1 attempt (no retry, old behavior).
-					// NewRunner sets HeadCheckRetries=headCheckRetries for production retries.
-					attempts := r.HeadCheckRetries
-					if attempts <= 0 {
-						attempts = 1
-					}
-					headAfter := headBefore
-					for attempt := 0; attempt < attempts; attempt++ {
-						if attempt > 0 {
-							time.Sleep(headCheckDelay) // direct: not tracked by SleepFn (backoff)
-						}
-						gitT1 := time.Now()
-						h, hErr := r.Git.HeadCommit(ctx)
-						if r.Metrics != nil {
-							r.Metrics.RecordLatency(LatencyBreakdown{GitMs: time.Since(gitT1).Milliseconds()})
-						}
-						if hErr != nil {
-							if r.Metrics != nil {
-								r.Metrics.RecordError(CategorizeError(hErr), hErr.Error())
+						headAfter := headBefore
+						for attempt := 0; attempt < attempts; attempt++ {
+							if attempt > 0 {
+								time.Sleep(headCheckDelay) // direct: not tracked by SleepFn (backoff)
 							}
-							return fmt.Errorf("runner: head commit after: %w", hErr)
-						}
-						headAfter = h
-						if headAfter != headBefore {
-							break
-						}
-					}
-					lastKnownSHA = headAfter
-
-					if headAfter == cycleStartSHA {
-						// Story 22.3: check worktree changes before declaring stuck.
-						currentFiles, pfErr := progressFiles(ctx, r.Cfg.ProjectRoot)
-						if pfErr != nil {
-							log.Warn("progress files check failed", "error", pfErr.Error())
-						}
-						worktreeChanged := pfErr == nil && filesChanged(prevProgressSnapshot, currentFiles)
-						if pfErr == nil {
-							prevProgressSnapshot = currentFiles
-						}
-
-						if worktreeChanged {
-							log.Info("commit check",
-								"before", cycleStartSHA,
-								"after", headAfter,
-								"changed", "false",
-								"reason", "progress detected via worktree changes",
-							)
-						} else {
-							log.Info("commit check",
-								"before", cycleStartSHA,
-								"after", headAfter,
-								"changed", "false",
-								"reason", "no progress detected",
-							)
-							consecutiveNoCommit++
-							if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
-								stuckMsg := fmt.Sprintf("No commit in last %d attempts. Consider a different approach.", consecutiveNoCommit)
-								log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
-								// Non-fatal: feedback injection failure is logged but does not abort the loop.
-								// InjectFeedback error paths covered by TestInjectFeedback_Scenarios.
-								if err := InjectFeedback(r.TasksFile, taskDescription(taskText), stuckMsg); err != nil {
-									log.Warn("stuck feedback injection failed", "error", err.Error())
-								}
+							gitT1 := time.Now()
+							h, hErr := r.Git.HeadCommit(ctx)
+							if r.Metrics != nil {
+								r.Metrics.RecordLatency(LatencyBreakdown{GitMs: time.Since(gitT1).Milliseconds()})
+							}
+							if hErr != nil {
 								if r.Metrics != nil {
-									r.Metrics.RecordRetry("stuck")
+									r.Metrics.RecordError(CategorizeError(hErr), hErr.Error())
 								}
+								return fmt.Errorf("runner: head commit after: %w", hErr)
+							}
+							headAfter = h
+							if headAfter != headBefore {
+								break
 							}
 						}
-						needsRetry = true // AC1: no commit
-					} else {
-						consecutiveNoCommit = 0
-						log.Info("commit check",
-							"before", cycleStartSHA,
-							"after", headAfter,
-							"changed", "true",
-						)
-						// Story 7.2: collect git diff stats after commit detection (NFR24 best-effort)
-						diffStats, diffErr := r.Git.DiffStats(ctx, cycleStartSHA, headAfter)
-						if diffErr != nil {
-							log.Warn("diff stats failed", "error", diffErr.Error())
-						} else {
-							log.Info("commit stats",
-								"files", fmt.Sprintf("%d", diffStats.FilesChanged),
-								"insertions", fmt.Sprintf("%d", diffStats.Insertions),
-								"deletions", fmt.Sprintf("%d", diffStats.Deletions),
-								"packages", strings.Join(diffStats.Packages, ","),
-							)
-							lastDiffStats = diffStats // DESIGN-4: save for review model selection
-							if r.Metrics != nil {
-								r.Metrics.RecordGitDiff(*diffStats)
+						lastKnownSHA = headAfter
+
+						if headAfter == cycleStartSHA {
+							// Story 22.3: check worktree changes before declaring stuck.
+							currentFiles, pfErr := progressFiles(ctx, r.Cfg.ProjectRoot)
+							if pfErr != nil {
+								log.Warn("progress files check failed", "error", pfErr.Error())
 							}
-							// Story 22.5: run verify command after commit detection
-						verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
-						if verifyErr != nil {
-							log.Warn("verify command failed", "error", verifyErr.Error())
-						} else {
-							r.lastVerifyOutput = verifyOutput
-							if len(verifyOutput) > 0 {
-								log.Info("verify_command output available", "length", fmt.Sprintf("%d", len(verifyOutput)))
+							worktreeChanged := pfErr == nil && filesChanged(prevProgressSnapshot, currentFiles)
+							if pfErr == nil {
+								prevProgressSnapshot = currentFiles
 							}
-						}
-						// Story 7.8: similarity detection using Packages from DiffStats
-							if r.Similarity != nil {
-								r.Similarity.Push(diffStats.Packages)
-								simLevel, simScore := r.Similarity.Check()
-								switch simLevel {
-								case "hard":
-									log.Error("similarity loop detected",
-										"score", fmt.Sprintf("%.2f", simScore),
-										"threshold", fmt.Sprintf("%.2f", r.Cfg.SimilarityHard),
-									)
-									if r.Cfg.GatesEnabled && r.EmergencyGatePromptFn != nil {
-										emergencyText := fmt.Sprintf("%s\nSimilarity loop detected (score: %.2f). Diffs are repeating.",
-											taskText, simScore)
-										decision, gateErr := r.EmergencyGatePromptFn(ctx, emergencyText)
-										if gateErr != nil {
-											return fmt.Errorf("runner: similarity gate: %w", gateErr)
-										}
-										if decision.Action == config.ActionQuit {
-											return fmt.Errorf("runner: similarity gate: %w", decision)
-										}
+
+							if worktreeChanged {
+								log.Info("commit check",
+									"before", cycleStartSHA,
+									"after", headAfter,
+									"changed", "false",
+									"reason", "progress detected via worktree changes",
+								)
+							} else {
+								log.Info("commit check",
+									"before", cycleStartSHA,
+									"after", headAfter,
+									"changed", "false",
+									"reason", "no progress detected",
+								)
+								consecutiveNoCommit++
+								if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
+									stuckMsg := fmt.Sprintf("No commit in last %d attempts. Consider a different approach.", consecutiveNoCommit)
+									log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
+									// Non-fatal: feedback injection failure is logged but does not abort the loop.
+									// InjectFeedback error paths covered by TestInjectFeedback_Scenarios.
+									if err := InjectFeedback(r.TasksFile, taskDescription(taskText), stuckMsg); err != nil {
+										log.Warn("stuck feedback injection failed", "error", err.Error())
 									}
-								case "warn":
-									log.Warn("similarity warning",
-										"score", fmt.Sprintf("%.2f", simScore),
-										"threshold", fmt.Sprintf("%.2f", r.Cfg.SimilarityWarn),
-									)
-									if feedbackErr := InjectFeedback(r.TasksFile, taskText, "Recent changes are very similar. Try a fundamentally different approach."); feedbackErr != nil {
-										log.Warn("similarity feedback injection failed", "error", feedbackErr.Error())
+									if r.Metrics != nil {
+										r.Metrics.RecordRetry("stuck")
 									}
 								}
 							}
+							needsRetry = true // AC1: no commit
+						} else {
+							consecutiveNoCommit = 0
+							prevProgressSnapshot = nil // reset: post-commit state differs from pre-commit
+							log.Info("commit check",
+								"before", cycleStartSHA,
+								"after", headAfter,
+								"changed", "true",
+							)
+							// Story 7.2: collect git diff stats after commit detection (NFR24 best-effort)
+							diffStats, diffErr := r.Git.DiffStats(ctx, cycleStartSHA, headAfter)
+							if diffErr != nil {
+								log.Warn("diff stats failed", "error", diffErr.Error())
+							} else {
+								log.Info("commit stats",
+									"files", fmt.Sprintf("%d", diffStats.FilesChanged),
+									"insertions", fmt.Sprintf("%d", diffStats.Insertions),
+									"deletions", fmt.Sprintf("%d", diffStats.Deletions),
+									"packages", strings.Join(diffStats.Packages, ","),
+								)
+								lastDiffStats = diffStats // DESIGN-4: save for review model selection
+								if r.Metrics != nil {
+									r.Metrics.RecordGitDiff(*diffStats)
+								}
+								// Story 7.8: similarity detection using Packages from DiffStats
+								if r.Similarity != nil {
+									r.Similarity.Push(diffStats.Packages)
+									simLevel, simScore := r.Similarity.Check()
+									switch simLevel {
+									case "hard":
+										log.Error("similarity loop detected",
+											"score", fmt.Sprintf("%.2f", simScore),
+											"threshold", fmt.Sprintf("%.2f", r.Cfg.SimilarityHard),
+										)
+										if r.Cfg.GatesEnabled && r.EmergencyGatePromptFn != nil {
+											emergencyText := fmt.Sprintf("%s\nSimilarity loop detected (score: %.2f). Diffs are repeating.",
+												taskText, simScore)
+											decision, gateErr := r.EmergencyGatePromptFn(ctx, emergencyText)
+											if gateErr != nil {
+												return fmt.Errorf("runner: similarity gate: %w", gateErr)
+											}
+											if decision.Action == config.ActionQuit {
+												return fmt.Errorf("runner: similarity gate: %w", decision)
+											}
+										}
+									case "warn":
+										log.Warn("similarity warning",
+											"score", fmt.Sprintf("%.2f", simScore),
+											"threshold", fmt.Sprintf("%.2f", r.Cfg.SimilarityWarn),
+										)
+										if feedbackErr := InjectFeedback(r.TasksFile, taskText, "Recent changes are very similar. Try a fundamentally different approach."); feedbackErr != nil {
+											log.Warn("similarity feedback injection failed", "error", feedbackErr.Error())
+										}
+									}
+								}
+							}
+							// Story 22.5: run verify command after commit (independent of diff stats)
+							verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+							if verifyErr != nil {
+								log.Warn("verify command failed", "error", verifyErr.Error())
+							} else {
+								r.lastVerifyOutput = verifyOutput
+								if len(verifyOutput) > 0 {
+									log.Info("verify_command output available", "length", fmt.Sprintf("%d", len(verifyOutput)))
+								}
+							}
 						}
 					}
-				}
 
-				if needsRetry {
-					executeAttempts++ // AC2: increment counter
-					if executeAttempts >= r.Cfg.MaxIterations {
-						log.Error("execute attempts exhausted",
-							"task", taskText,
-							"attempts", fmt.Sprintf("%d", executeAttempts),
-						)
-						if r.Cfg.GatesEnabled && r.EmergencyGatePromptFn != nil {
-							emergencyText := fmt.Sprintf("execute attempts exhausted (%d/%d) for %q",
-								executeAttempts, r.Cfg.MaxIterations, result.OpenTasks[0].Text)
-							if r.Metrics != nil {
-								emergencyText += fmt.Sprintf("\nCost so far: $%.2f", r.Metrics.CumulativeCost())
-							}
-							gateT0 := time.Now()
-							decision, gateErr := r.EmergencyGatePromptFn(ctx, emergencyText)
-							gateElapsed := time.Since(gateT0)
-							if r.Metrics != nil {
-								r.Metrics.RecordLatency(LatencyBreakdown{GateMs: gateElapsed.Milliseconds()})
-							}
-							if gateErr != nil {
+					if needsRetry {
+						// Story 22.4 AC-3: crash detection — low-effort sessions don't count as attempts.
+						lowEffort := sessionNumTurns > 0 && r.Cfg.MinProgressTurns > 0 &&
+							sessionNumTurns < r.Cfg.MinProgressTurns
+						if lowEffort {
+							log.Info("low-effort session, not counting as attempt",
+								"turns_used", fmt.Sprintf("%d", sessionNumTurns),
+								"min_progress_turns", fmt.Sprintf("%d", r.Cfg.MinProgressTurns),
+							)
+						} else {
+							executeAttempts++ // AC2: increment counter
+						}
+						if executeAttempts >= r.Cfg.MaxIterations {
+							log.Error("execute attempts exhausted",
+								"task", taskText,
+								"attempts", fmt.Sprintf("%d", executeAttempts),
+							)
+							if r.Cfg.GatesEnabled && r.EmergencyGatePromptFn != nil {
+								emergencyText := fmt.Sprintf("execute attempts exhausted (%d/%d) for %q",
+									executeAttempts, r.Cfg.MaxIterations, result.OpenTasks[0].Text)
 								if r.Metrics != nil {
-									r.Metrics.RecordError(CategorizeError(gateErr), gateErr.Error())
+									emergencyText += fmt.Sprintf("\nCost so far: $%.2f", r.Metrics.CumulativeCost())
 								}
-								return fmt.Errorf("runner: emergency gate: %w", gateErr)
-							}
-							r.recordGateDecision(decision.Action, gateElapsed.Milliseconds(), taskText)
-							if decision.Action == config.ActionQuit {
-								return fmt.Errorf("runner: emergency gate: %w", decision)
-							}
-							if decision.Action == config.ActionSkip {
-								taskDesc := taskDescription(result.OpenTasks[0].Text)
-								commitOrphanedFixes(ctx, r.Git, TaskHash(result.OpenTasks[0].Text), log)
-								if err := SkipTask(r.TasksFile, taskDesc); err != nil {
-									return err // SkipTask wraps with "runner: skip task:" prefix
+								gateT0 := time.Now()
+								decision, gateErr := r.EmergencyGatePromptFn(ctx, emergencyText)
+								gateElapsed := time.Since(gateT0)
+								if r.Metrics != nil {
+									r.Metrics.RecordLatency(LatencyBreakdown{GateMs: gateElapsed.Milliseconds()})
 								}
-								skipTask = true
-								wasSkipped = true
-								break // exit execute retry loop
-							}
-							if decision.Action == config.ActionRetry {
-								executeAttempts = 0
-								if decision.Feedback != "" {
+								if gateErr != nil {
+									if r.Metrics != nil {
+										r.Metrics.RecordError(CategorizeError(gateErr), gateErr.Error())
+									}
+									return fmt.Errorf("runner: emergency gate: %w", gateErr)
+								}
+								r.recordGateDecision(decision.Action, gateElapsed.Milliseconds(), taskText)
+								if decision.Action == config.ActionQuit {
+									return fmt.Errorf("runner: emergency gate: %w", decision)
+								}
+								if decision.Action == config.ActionSkip {
 									taskDesc := taskDescription(result.OpenTasks[0].Text)
-									if err := InjectFeedback(r.TasksFile, taskDesc, decision.Feedback); err != nil {
-										return err // InjectFeedback wraps with "runner: inject feedback:" prefix
+									commitOrphanedFixes(ctx, r.Git, TaskHash(result.OpenTasks[0].Text), log)
+									if err := SkipTask(r.TasksFile, taskDesc); err != nil {
+										return err // SkipTask wraps with "runner: skip task:" prefix
 									}
+									skipTask = true
+									wasSkipped = true
+									break // exit execute retry loop
 								}
-								continue // restart execute retry loop — skip resume/backoff
+								if decision.Action == config.ActionRetry {
+									executeAttempts = 0
+									if decision.Feedback != "" {
+										taskDesc := taskDescription(result.OpenTasks[0].Text)
+										if err := InjectFeedback(r.TasksFile, taskDesc, decision.Feedback); err != nil {
+											return err // InjectFeedback wraps with "runner: inject feedback:" prefix
+										}
+									}
+									continue // restart execute retry loop — skip resume/backoff
+								}
+							} else {
+								return fmt.Errorf("runner: execute attempts exhausted (%d/%d) for %q (check logs for details): %w",
+									executeAttempts, r.Cfg.MaxIterations, result.OpenTasks[0].Text, config.ErrMaxRetries)
 							}
-						} else {
-							return fmt.Errorf("runner: execute attempts exhausted (%d/%d) for %q (check logs for details): %w",
-								executeAttempts, r.Cfg.MaxIterations, result.OpenTasks[0].Text, config.ErrMaxRetries)
 						}
-					}
-					// Exponential backoff (NFR12): 1s, 2s, 4s...
-					backoff := time.Duration(1<<uint(executeAttempts-1)) * time.Second
+						// Exponential backoff (NFR12): 1s, 2s, 4s...
+						backoff := time.Duration(1<<uint(executeAttempts-1)) * time.Second
 
-					var retryReason string
-					if execErr != nil {
-						retryReason = "exit_error"
-					} else {
-						retryReason = "no_commit"
-					}
-					log.Info("retry scheduled",
-						"attempt", fmt.Sprintf("%d/%d", executeAttempts+1, r.Cfg.MaxIterations),
-						"backoff", fmt.Sprintf("%ds", int(backoff.Seconds())),
-						"reason", retryReason,
-					)
+						var retryReason string
+						if execErr != nil {
+							retryReason = "exit_error"
+						} else {
+							retryReason = "no_commit"
+						}
+						log.Info("retry scheduled",
+							"attempt", fmt.Sprintf("%d/%d", executeAttempts+1, r.Cfg.MaxIterations),
+							"backoff", fmt.Sprintf("%ds", int(backoff.Seconds())),
+							"reason", retryReason,
+						)
 
-					// Resume-extraction: capture WIP state before retry
-					if reErr := r.ResumeExtractFn(ctx, rc, sessionID); reErr != nil {
-						return fmt.Errorf("runner: retry: resume extract: %w", reErr)
+						// Story 22.4 AC-1: skip resume extraction when stuck (no progress).
+						if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
+							log.Info("skipping resume: task stuck, no progress")
+						} else {
+							if reErr := r.ResumeExtractFn(ctx, rc, sessionID); reErr != nil {
+								return fmt.Errorf("runner: retry: resume extract: %w", reErr)
+							}
+						}
+						if ctx.Err() != nil {
+							return fmt.Errorf("runner: retry: %w", ctx.Err())
+						}
+						r.SleepFn(backoff)
+						continue
 					}
-					if ctx.Err() != nil {
-						return fmt.Errorf("runner: retry: %w", ctx.Err())
-					}
-					r.SleepFn(backoff)
-					continue
+
+					// Success: commit detected — exit retry loop
+					break
 				}
 
-				// Success: commit detected — exit retry loop
-				break
-			}
-
-			// Story 5.5: emergency skip at execute exhaustion exits review cycle loop too
-			if skipTask {
-				break
-			}
+				// Story 5.5: emergency skip at execute exhaustion exits review cycle loop too
+				if skipTask {
+					break
+				}
 			} // end if !skipExecutePhase
 			skipExecutePhase = false // reset before review: next iteration re-evaluates based on review outcome
 
@@ -1596,7 +1618,7 @@ func (r *Runner) execute(ctx context.Context) error {
 					break
 				}
 				skipExecutePhase = true
-			continue // retry review session, do not run another execute cycle
+				continue // retry review session, do not run another execute cycle
 			}
 
 			log.Info("review session finished",
@@ -2296,10 +2318,14 @@ func getFileTree(ctx context.Context, projectRoot string) string {
 }
 
 // getLearningsContent reads LEARNINGS.md from projectRoot and returns its content.
-// Returns "" if the file does not exist or on any other error (graceful degradation).
+// Returns "" if the file does not exist (expected) or on unexpected errors like
+// permission denied or is-a-directory (graceful degradation with warning).
 func getLearningsContent(projectRoot string) string {
 	data, err := os.ReadFile(filepath.Join(projectRoot, "LEARNINGS.md"))
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "WARN: runner: read learnings: %v\n", err)
+		}
 		return ""
 	}
 	return string(data)

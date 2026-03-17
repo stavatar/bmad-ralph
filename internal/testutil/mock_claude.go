@@ -24,6 +24,7 @@ type ScenarioStep struct {
 	DeleteFiles   []string          `json:"delete_files,omitempty"`   // relPaths to remove from MOCK_CLAUDE_PROJECT_ROOT
 	Model         string            `json:"model,omitempty"`          // Override model in JSON response (for metrics tests)
 	Usage         map[string]int    `json:"usage,omitempty"`          // Token usage data for JSON response (for metrics tests)
+	NumTurns      int               `json:"num_turns,omitempty"`      // Override num_turns in JSON response (0 → default 1)
 }
 
 // Scenario defines an ordered sequence of mock Claude CLI responses for a test.
@@ -194,7 +195,7 @@ func RunMockClaude() bool {
 			Result:    outputText,
 			IsError:   step.IsError,
 			Duration:  100,
-			NumTurns:  1,
+			NumTurns:  numTurnsOrDefault(step.NumTurns),
 			Model:     model,
 			Usage:     step.Usage,
 		},
@@ -228,6 +229,14 @@ func RunMockClaude() bool {
 
 	os.Exit(step.ExitCode)
 	return true // unreachable, but satisfies return type
+}
+
+// numTurnsOrDefault returns numTurns if positive, otherwise 1 (default for mock output).
+func numTurnsOrDefault(numTurns int) int {
+	if numTurns > 0 {
+		return numTurns
+	}
+	return 1
 }
 
 // SetupMockClaude creates a temporary scenario environment for mock Claude tests.
