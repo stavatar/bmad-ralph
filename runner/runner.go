@@ -968,8 +968,11 @@ func (r *Runner) execute(ctx context.Context) error {
 	// Distinct from distillState.MonotonicTaskCounter which persists across runs for cooldown.
 	completedTasks := 0
 	// consecutiveNoCommit: cross-task counter for stuck detection (Story 7.5).
-	// Increments on no-commit, resets to 0 ONLY on successful commit. Not reset between tasks.
+	// Increments on no-commit AND no worktree change (Story 22.3), resets to 0 on successful commit.
 	consecutiveNoCommit := 0
+	// prevProgressSnapshot: tracks dirty files for progress detection (Story 22.3).
+	// nil on first iteration — any dirty files will be treated as progress.
+	var prevProgressSnapshot []string
 	taskStart := time.Now()
 	for i := 0; i < r.Cfg.MaxIterations; i++ {
 		content, err := os.ReadFile(r.TasksFile)
@@ -1285,23 +1288,42 @@ func (r *Runner) execute(ctx context.Context) error {
 					lastKnownSHA = headAfter
 
 					if headAfter == cycleStartSHA {
-						log.Info("commit check",
-							"before", cycleStartSHA,
-							"after", headAfter,
-							"changed", "false",
-							"reason", "retry",
-						)
-						consecutiveNoCommit++
-						if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
-							stuckMsg := fmt.Sprintf("No commit in last %d attempts. Consider a different approach.", consecutiveNoCommit)
-							log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
-							// Non-fatal: feedback injection failure is logged but does not abort the loop.
-							// InjectFeedback error paths covered by TestInjectFeedback_Scenarios.
-							if err := InjectFeedback(r.TasksFile, taskDescription(taskText), stuckMsg); err != nil {
-								log.Warn("stuck feedback injection failed", "error", err.Error())
-							}
-							if r.Metrics != nil {
-								r.Metrics.RecordRetry("stuck")
+						// Story 22.3: check worktree changes before declaring stuck.
+						currentFiles, pfErr := progressFiles(ctx, r.Cfg.ProjectRoot)
+						if pfErr != nil {
+							log.Warn("progress files check failed", "error", pfErr.Error())
+						}
+						worktreeChanged := pfErr == nil && filesChanged(prevProgressSnapshot, currentFiles)
+						if pfErr == nil {
+							prevProgressSnapshot = currentFiles
+						}
+
+						if worktreeChanged {
+							log.Info("commit check",
+								"before", cycleStartSHA,
+								"after", headAfter,
+								"changed", "false",
+								"reason", "progress detected via worktree changes",
+							)
+						} else {
+							log.Info("commit check",
+								"before", cycleStartSHA,
+								"after", headAfter,
+								"changed", "false",
+								"reason", "no progress detected",
+							)
+							consecutiveNoCommit++
+							if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
+								stuckMsg := fmt.Sprintf("No commit in last %d attempts. Consider a different approach.", consecutiveNoCommit)
+								log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
+								// Non-fatal: feedback injection failure is logged but does not abort the loop.
+								// InjectFeedback error paths covered by TestInjectFeedback_Scenarios.
+								if err := InjectFeedback(r.TasksFile, taskDescription(taskText), stuckMsg); err != nil {
+									log.Warn("stuck feedback injection failed", "error", err.Error())
+								}
+								if r.Metrics != nil {
+									r.Metrics.RecordRetry("stuck")
+								}
 							}
 						}
 						needsRetry = true // AC1: no commit

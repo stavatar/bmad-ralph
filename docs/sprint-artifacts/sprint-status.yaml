@@ -343,11 +343,11 @@ development_status:
   epic-22: in-progress
   22-1-escalation-config-fields-defaults-validation: done
   22-2-progress-detection-progressfiles-fileschanged: done
-  22-3-stuck-detection-refactor: ready-for-dev
+  22-3-stuck-detection-refactor: review
   22-4-skip-resume-stuck-crash-detection: backlog
   22-5-runverifycommand-verify-after-commit: review
   22-6-parseblocker-blocker-protocol: done
-  22-7-escalationaction-type-taskescalation-struct: review
+  22-7-escalationaction-type-taskescalation-struct: done
   epic-22-retrospective: optional
 
   # Epic 23: Stuck Recovery — Error Injection + Task Rewrite (6 stories)

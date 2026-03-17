@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -7578,5 +7579,110 @@ func TestRunner_Execute_PreFlightStop(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "- [ ] Task one") {
 		t.Errorf("task one must remain open, got:\n%s", string(data))
+	}
+}
+
+// initGitRepo creates a git repo in dir with an initial commit (for progress detection tests).
+func initGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	runCmd := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runCmd("init")
+	readmePath := filepath.Join(dir, "README.md")
+	if err := os.WriteFile(readmePath, []byte("init"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd("add", "README.md")
+	runCmd("commit", "-m", "initial")
+}
+
+// TestRunner_Execute_WorktreeChangesPreventStuck verifies that dirty file changes prevent
+// consecutiveNoCommit increment (Story 22.3 AC-1). Mock sessions create different files
+// on each iteration, so progressFiles detects worktree changes.
+func TestRunner_Execute_WorktreeChangesPreventStuck(t *testing.T) {
+	tmpDir := t.TempDir()
+	initGitRepo(t, tmpDir)
+	t.Setenv("MOCK_CLAUDE_PROJECT_ROOT", tmpDir)
+
+	scenario := testutil.Scenario{
+		Name: "worktree-progress",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "wp-001", WriteFiles: map[string]string{"file1.txt": "content1"}},
+			{Type: "execute", ExitCode: 0, SessionID: "wp-002", WriteFiles: map[string]string{"file2.txt": "content2"}},
+			{Type: "execute", ExitCode: 0, SessionID: "wp-003", WriteFiles: map[string]string{"file3.txt": "content3"}},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "aaa", "aaa"},
+	}
+	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 3
+	r.Cfg.StuckThreshold = 2
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error, got nil")
+	}
+	if !errors.Is(err, config.ErrMaxRetries) {
+		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	}
+
+	// Key assertion: with worktree changes, stuck feedback should NOT be injected
+	content, readErr := os.ReadFile(r.TasksFile)
+	if readErr != nil {
+		t.Fatalf("ReadFile tasks: %v", readErr)
+	}
+	taskContent := string(content)
+	if strings.Contains(taskContent, "No commit in last") {
+		t.Errorf("stuck feedback should NOT be injected when worktree changes detected, got:\n%s", taskContent)
+	}
+}
+
+// TestRunner_Execute_UnchangedWorktreeStillTriggersStuck verifies that identical dirty files
+// across iterations still trigger stuck detection (Story 22.3 AC-2).
+func TestRunner_Execute_UnchangedWorktreeStillTriggersStuck(t *testing.T) {
+	tmpDir := t.TempDir()
+	initGitRepo(t, tmpDir)
+	t.Setenv("MOCK_CLAUDE_PROJECT_ROOT", tmpDir)
+
+	// All sessions write the same file — progressFiles will return same result each time.
+	scenario := testutil.Scenario{
+		Name: "worktree-stuck",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "ws-001", WriteFiles: map[string]string{"same.txt": "same"}},
+			{Type: "execute", ExitCode: 0, SessionID: "ws-002", WriteFiles: map[string]string{"same.txt": "same"}},
+			{Type: "execute", ExitCode: 0, SessionID: "ws-003", WriteFiles: map[string]string{"same.txt": "same"}},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa", "aaa", "aaa"},
+	}
+	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 3
+	r.Cfg.StuckThreshold = 2
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error, got nil")
+	}
+	if !errors.Is(err, config.ErrMaxRetries) {
+		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	}
+
+	// Dirty files don't change → stuck feedback should be injected
+	content, readErr := os.ReadFile(r.TasksFile)
+	if readErr != nil {
+		t.Fatalf("ReadFile tasks: %v", readErr)
+	}
+	taskContent := string(content)
+	if !strings.Contains(taskContent, "No commit in last") {
+		t.Errorf("stuck feedback should be injected when worktree unchanged, got:\n%s", taskContent)
 	}
 }
