@@ -13,6 +13,21 @@ import (
 	"github.com/bmad-ralph/bmad-ralph/config"
 )
 
+// isRalphManagedFile returns true for files that ralph modifies during normal
+// operation and should not block reconciliation of completed tasks.
+func isRalphManagedFile(path string) bool {
+	if strings.HasPrefix(path, ".ralph/") || strings.HasPrefix(path, ".ralph\\") {
+		return true
+	}
+	base := filepath.Base(path)
+	switch base {
+	case "LEARNINGS.md", "LEARNINGS.md.bak", "LEARNINGS.md.bak.1",
+		"review-findings.md", "sprint-tasks.md":
+		return true
+	}
+	return false
+}
+
 // TaskHash returns the first 6 hex characters of the SHA-256 hash of the task description.
 // The description is extracted by stripping "- [ ] " or "- [x] " prefix from taskText.
 // Returns lowercase hex string of length 6.
@@ -57,17 +72,44 @@ func PreFlightCheck(ctx context.Context, git GitClient, taskText, projectRoot st
 		return false, fmt.Sprintf("commit found but findings exist (%s)", findingsPath)
 	}
 
-	// Check for dirty working tree — uncommitted changes would be lost on skip.
+	// Check for dirty working tree — but ignore ralph-managed files
+	// (LEARNINGS.md, .ralph/, review-findings.md, sprint-tasks.md) which are
+	// always dirty during normal operation.
 	dirty, dirtyErr := git.DirtyFiles(ctx)
 	if dirtyErr != nil {
 		log.Printf("WARN: pre-flight dirty check failed: %v", dirtyErr)
 		return false, fmt.Sprintf("commit found, dirty check failed: %v", dirtyErr)
 	}
-	if len(dirty) > 0 {
-		return false, fmt.Sprintf("commit found but working tree dirty (%d files)", len(dirty))
+	projectDirty := 0
+	for _, f := range dirty {
+		if isRalphManagedFile(f) {
+			continue
+		}
+		projectDirty++
+	}
+	if projectDirty > 0 {
+		return false, fmt.Sprintf("commit found but working tree dirty (%d project files)", projectDirty)
 	}
 
 	return true, fmt.Sprintf("commit found, no findings (%s)", marker)
+}
+
+// taskHashCommitted reports whether a commit with [task:<hash>] marker exists
+// in the recent git log for the given task text. Used to detect the
+// "already committed but reviewer hallucinating" state in the runner.
+// Errors from git are treated as "not found" (best-effort).
+func taskHashCommitted(ctx context.Context, git GitClient, taskText string) bool {
+	marker := fmt.Sprintf("[task:%s]", TaskHash(taskText))
+	lines, err := git.LogOneline(ctx, 20)
+	if err != nil {
+		return false
+	}
+	for _, line := range lines {
+		if strings.Contains(line, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // StripTaskFeedback removes all "  > USER FEEDBACK:" lines belonging to the task
@@ -123,11 +165,10 @@ func StripTaskFeedback(tasksFile, taskDesc string) error {
 	return os.WriteFile(tasksFile, []byte(strings.Join(filtered, "\n")), 0644)
 }
 
-// ReconcileOnStartup scans all open tasks in tasksFile and auto-marks as done
-// any task that already has a matching commit in git history (via PreFlightCheck).
-// Accumulated USER FEEDBACK lines are stripped from reconciled tasks.
-// Called once at execute startup so ralph resumes correctly after an interrupted run.
-// Best-effort: individual task errors are logged but do not abort the run.
+// ReconcileOnStartup logs which open tasks already have commits in git history.
+// Does NOT mark tasks [x] — that's review's job. The execute loop uses
+// PreFlightCheck to skip execute and go directly to review for these tasks.
+// Best-effort: errors are logged but do not abort the run.
 func ReconcileOnStartup(ctx context.Context, git GitClient, tasksFile, projectRoot string) {
 	content, err := os.ReadFile(tasksFile)
 	if err != nil {
@@ -142,13 +183,9 @@ func ReconcileOnStartup(ctx context.Context, git GitClient, tasksFile, projectRo
 		if !skip {
 			continue
 		}
+		_ = StripTaskFeedback(tasksFile, taskDescription(task.Text))
 		desc := taskDescription(task.Text)
-		if markErr := SkipTask(tasksFile, desc); markErr != nil {
-			log.Printf("WARN: reconcile: mark done failed for %q: %v", desc, markErr)
-			continue
-		}
-		_ = StripTaskFeedback(tasksFile, desc)
-		log.Printf("INFO: reconcile: auto-marked done: %s (%s)", desc[:min(40, len(desc))], reason)
+		log.Printf("INFO: reconcile: task has commit, will skip to review: %s (%s)", desc[:min(40, len(desc))], reason)
 	}
 }
 

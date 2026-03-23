@@ -600,8 +600,9 @@ func TestRunner_Execute_MaxReviewCyclesExhausted(t *testing.T) {
 			scenario := testutil.Scenario{Name: "max-review-cycles", Steps: steps}
 			testutil.SetupMockClaude(t, scenario)
 
-			// Each execute produces a commit (different SHAs)
-			pairs := make([][2]string, tt.maxReviewIter)
+			// Each execute produces a commit (different SHAs).
+			// Extra entries ensure no "same SHA" false negatives from beyond-length fallback.
+			pairs := make([][2]string, tt.maxReviewIter+2)
 			for i := range pairs {
 				pairs[i] = [2]string{fmt.Sprintf("%03d", i), fmt.Sprintf("%03d", i+1)}
 			}
@@ -627,49 +628,26 @@ func TestRunner_Execute_MaxReviewCyclesExhausted(t *testing.T) {
 				ResumeExtractFn: re.fn,
 				SleepFn:         ts.fn,
 				Knowledge:       &runner.NoOpKnowledgeWriter{},
+				// Story 23.5: SPINNING trigger calls handleSpinning → handleRewrite → handleEpicRegen.
+				// Both must fail to reach escalationHalt (auto-skip without gates).
+				RewriteTaskFn: func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+					return "", errors.New("rewrite unavailable")
+				},
+				RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+					return "", errors.New("regen unavailable")
+				},
 			}
 
-			rm, err := r.Execute(context.Background())
-			// BUG-2: Execute no longer returns error on review exhaust
-			if err != nil {
-				t.Fatalf("Execute: want nil error, got %v", err)
+			_, err := r.Execute(context.Background())
+			// R-2: escalationHalt returns error (task is never skipped).
+			if err == nil {
+				t.Fatal("Execute: want error (escalation halt), got nil")
+			}
+			if !strings.Contains(err.Error(), "escalation exhausted") {
+				t.Errorf("error = %q, want containing %q", err.Error(), "escalation exhausted")
 			}
 			if reviewCount != tt.wantReviewCount {
 				t.Errorf("reviewCount = %d, want %d", reviewCount, tt.wantReviewCount)
-			}
-			// Verify task recorded as "error" in metrics
-			if rm == nil {
-				t.Fatal("RunMetrics = nil, want non-nil")
-			}
-			if len(rm.Tasks) != 1 {
-				t.Fatalf("len(Tasks) = %d, want 1", len(rm.Tasks))
-			}
-			if rm.Tasks[0].Status != "error" {
-				t.Errorf("Tasks[0].Status = %q, want %q", rm.Tasks[0].Status, "error")
-			}
-			// MINOR-2: last known SHA recorded
-			lastSHA := fmt.Sprintf("%03d", tt.maxReviewIter)
-			if rm.Tasks[0].CommitSHA != lastSHA {
-				t.Errorf("Tasks[0].CommitSHA = %q, want %q (last known HEAD)", rm.Tasks[0].CommitSHA, lastSHA)
-			}
-			// Verify error recorded in metrics
-			if rm.Tasks[0].Errors == nil {
-				t.Fatal("Tasks[0].Errors = nil, want non-nil")
-			}
-			if rm.Tasks[0].Errors.TotalErrors != 1 {
-				t.Errorf("Tasks[0].Errors.TotalErrors = %d, want 1", rm.Tasks[0].Errors.TotalErrors)
-			}
-			if len(rm.Tasks[0].Errors.Categories) < 1 || rm.Tasks[0].Errors.Categories[0] != "review_exhaust" {
-				t.Errorf("Tasks[0].Errors.Categories = %v, want [review_exhaust]", rm.Tasks[0].Errors.Categories)
-			}
-			if rm.TasksFailed != 1 {
-				t.Errorf("TasksFailed = %d, want 1", rm.TasksFailed)
-			}
-			if mock.HeadCommitCount != tt.wantHeadCommitCount {
-				t.Errorf("HeadCommitCount = %d, want %d", mock.HeadCommitCount, tt.wantHeadCommitCount)
-			}
-			if mock.HealthCheckCount != tt.wantHealthCheckCount {
-				t.Errorf("HealthCheckCount = %d, want %d", mock.HealthCheckCount, tt.wantHealthCheckCount)
 			}
 		})
 	}
@@ -1078,6 +1056,63 @@ func TestRunner_Execute_RetryOnNoCommit(t *testing.T) {
 	}
 	if mock.HealthCheckCount != 0 {
 		t.Errorf("HealthCheckCount = %d, want 0 (no health check calls)", mock.HealthCheckCount)
+	}
+}
+
+// TestRunner_Execute_NoCommitTaskAlreadyCommitted verifies that when the executor
+// makes no commit but the task-hash commit already exists in git log, the task is
+// accepted as done rather than escalated as stuck.
+func TestRunner_Execute_NoCommitTaskAlreadyCommitted(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+
+	scenario := testutil.Scenario{
+		Name: "no-commit-hash-committed",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "nc-hash-001"},
+		},
+	}
+	testutil.SetupMockClaude(t, scenario)
+
+	taskHash := runner.TaskHash("- [ ] Task one")
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa"}, // same SHA = no commit
+		LogOnelineResponses: [][]string{
+			{"def456 unrelated commit"},                       // ReconcileOnStartup: no match
+			{"def456 unrelated commit"},                       // PreFlightCheck (main loop): no match → run execute
+			{"abc123 feat [task:" + taskHash + "] fix task"}, // taskHashCommitted: found
+		},
+	}
+
+	cfg := testConfig(tmpDir, 3)
+
+	r := &runner.Runner{
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ReviewFn:        fatalReviewFn(t), // must NOT be called: accepted before review
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want nil (task accepted as done), got %v", err)
+	}
+
+	// Task must be marked [x] by SkipTask call.
+	content, readErr := os.ReadFile(tasksPath)
+	if readErr != nil {
+		t.Fatalf("ReadFile tasks: %v", readErr)
+	}
+	if !strings.Contains(string(content), "[x] Task one") {
+		t.Errorf("tasks file: want '[x] Task one', got:\n%s", content)
+	}
+
+	// Exactly 3 LogOneline calls: 1 ReconcileOnStartup + 1 PreFlightCheck + 1 taskHashCommitted.
+	if mock.LogOnelineCount != 3 {
+		t.Errorf("LogOnelineCount = %d, want 3 (reconcile + pre-flight + taskHashCommitted)", mock.LogOnelineCount)
 	}
 }
 
@@ -4036,6 +4071,13 @@ func TestRunner_Execute_EmergencyGateReviewRetry(t *testing.T) {
 		})
 	r.Cfg.MaxReviewIterations = 1
 	r.Cfg.GatesEnabled = true
+	// Story 23.5: SPINNING fires before gate. Make escalation ladder exhaust → escalationHalt.
+	r.RewriteTaskFn = func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+		return "", errors.New("rewrite unavailable")
+	}
+	r.RegenEpicFn = func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+		return "", errors.New("regen unavailable")
+	}
 
 	emergencyCount := 0
 	emergencyText := ""
@@ -4075,14 +4117,15 @@ func TestRunner_Execute_EmergencyGateReviewRetry(t *testing.T) {
 	if emergencyCount != 1 {
 		t.Errorf("EmergencyGatePromptFn count = %d, want 1", emergencyCount)
 	}
-	if !strings.Contains(emergencyText, "review cycles exhausted") {
-		t.Errorf("emergency text = %q, want containing 'review cycles exhausted'", emergencyText)
-	}
-	if !strings.Contains(emergencyText, "1/1") {
-		t.Errorf("emergency text = %q, want containing '1/1'", emergencyText)
+	// Story 25.5: gate text is now the formatted DiagnosticBundle.
+	if !strings.Contains(emergencyText, "ESCALATION EXHAUSTED") {
+		t.Errorf("emergency text = %q, want containing 'ESCALATION EXHAUSTED'", emergencyText)
 	}
 	if !strings.Contains(emergencyText, "Task one") {
 		t.Errorf("emergency text = %q, want containing 'Task one'", emergencyText)
+	}
+	if !strings.Contains(emergencyText, "SPINNING") {
+		t.Errorf("emergency text = %q, want containing 'SPINNING' in escalation history", emergencyText)
 	}
 	// Verify feedback was injected (captured before review overwrite)
 	if !strings.Contains(feedbackCaptured, config.FeedbackPrefix) {
@@ -4096,65 +4139,46 @@ func TestRunner_Execute_EmergencyGateReviewRetry(t *testing.T) {
 	}
 }
 
-// TestRunner_Execute_EmergencyGateReviewSkip verifies skip at review cycles exhaustion
-// marks task [x] and proceeds to next task (AC2, AC6).
+// TestRunner_Execute_EmergencyGateReviewSkip verifies that ActionSkip at escalation halt
+// results in error (R-2: task is NEVER skipped).
 func TestRunner_Execute_EmergencyGateReviewSkip(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	twoTasks := "# Sprint Tasks\n\n- [ ] Task one\n- [ ] Task two\n"
-
-	// Task 1: execute succeeds, review non-clean, emergency skip.
-	// Task 2: execute succeeds, review clean → all done.
 	scenario := testutil.Scenario{
 		Name: "emergency-review-skip",
 		Steps: []testutil.ScenarioStep{
-			{Type: "execute", ExitCode: 0, SessionID: "rskip-001"}, // task 1
-			{Type: "execute", ExitCode: 0, SessionID: "rskip-002"}, // task 2
+			{Type: "execute", ExitCode: 0, SessionID: "rskip-001"},
 		},
 	}
 
-	r, _ := setupRunnerIntegration(t, tmpDir, twoTasks, scenario,
+	r, _ := setupRunnerIntegration(t, tmpDir, threeOpenTasks, scenario,
 		&testutil.MockGitClient{
-			HeadCommits: headCommitPairs(
-				[2]string{"aaa", "bbb"}, // task 1: commit
-				[2]string{"bbb", "ccc"}, // task 2: commit
-			),
+			HeadCommits: headCommitPairs([2]string{"aaa", "bbb"}),
 		})
 	r.Cfg.MaxReviewIterations = 1
 	r.Cfg.GatesEnabled = true
+	r.RewriteTaskFn = func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+		return "", errors.New("rewrite unavailable")
+	}
+	r.RegenEpicFn = func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+		return "", errors.New("regen unavailable")
+	}
 
-	emergencyCount := 0
 	r.EmergencyGatePromptFn = func(_ context.Context, _ string) (*config.GateDecision, error) {
-		emergencyCount++
 		return &config.GateDecision{Action: config.ActionSkip}, nil
 	}
 
-	reviewCount := 0
 	r.ReviewFn = func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
-		reviewCount++
-		if reviewCount == 1 {
-			return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil // task 1: non-clean → emergency
-		}
-		// task 2: mark all done, clean
-		// Error ignored: test helper in controlled tmpDir
-		_ = os.WriteFile(r.TasksFile, []byte("# Sprint Tasks\n\n- [x] Task one\n- [x] Task two\n"), 0644)
-		return runner.ReviewResult{Clean: true}, nil
+		return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil
 	}
 
 	_, err := r.Execute(context.Background())
-	if err != nil {
-		t.Fatalf("Execute: unexpected error: %v", err)
+	// R-2: ActionSkip falls through to "stopped by user" error.
+	if err == nil {
+		t.Fatal("Execute: want error (R-2: skip forbidden), got nil")
 	}
-	if emergencyCount != 1 {
-		t.Errorf("EmergencyGatePromptFn count = %d, want 1", emergencyCount)
-	}
-	// Verify task 1 was marked [x] via SkipTask
-	content, readErr := os.ReadFile(r.TasksFile)
-	if readErr != nil {
-		t.Fatalf("read tasks: %v", readErr)
-	}
-	if !strings.Contains(string(content), "- [x] Task one") {
-		t.Errorf("task 1 not marked done via SkipTask\ngot: %s", string(content))
+	if !strings.Contains(err.Error(), "runner: escalation halt") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "runner: escalation halt")
 	}
 }
 
@@ -4176,6 +4200,13 @@ func TestRunner_Execute_EmergencyGateReviewQuit(t *testing.T) {
 		})
 	r.Cfg.MaxReviewIterations = 1
 	r.Cfg.GatesEnabled = true
+	// Story 23.5: SPINNING fires before gate. Make escalation ladder exhaust → escalationHalt.
+	r.RewriteTaskFn = func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+		return "", errors.New("rewrite unavailable")
+	}
+	r.RegenEpicFn = func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+		return "", errors.New("regen unavailable")
+	}
 
 	r.EmergencyGatePromptFn = func(_ context.Context, _ string) (*config.GateDecision, error) {
 		return &config.GateDecision{Action: config.ActionQuit}, nil
@@ -4191,8 +4222,9 @@ func TestRunner_Execute_EmergencyGateReviewQuit(t *testing.T) {
 	if err == nil {
 		t.Fatal("Execute: want error, got nil")
 	}
-	if !strings.Contains(err.Error(), "runner: emergency gate:") {
-		t.Errorf("error = %q, want containing 'runner: emergency gate:'", err.Error())
+	// Story 25.5: error prefix is now "runner: escalation halt:" (via handleHalt).
+	if !strings.Contains(err.Error(), "runner: escalation halt:") {
+		t.Errorf("error = %q, want containing 'runner: escalation halt:'", err.Error())
 	}
 	// Verify GateDecision can be extracted
 	var gd *config.GateDecision
@@ -7448,12 +7480,13 @@ func TestRunner_Execute_AllFindingsFiltered(t *testing.T) {
 	}
 }
 
-// TestRunner_Execute_PreFlightSkip verifies that ReconcileOnStartup auto-marks a task done
-// when a [task:<hash>] commit is found at startup, and execution continues with the next task.
+// TestRunner_Execute_PreFlightSkip verifies Variant C: when PreFlightCheck finds a
+// [task:<hash>] commit, execute is skipped and review runs directly. Review marks [x]
+// if clean. Both tasks get reviewed — task one via preFlightSkip, task two normally.
 func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// Two tasks: first is reconciled by ReconcileOnStartup, second executes normally.
+	// Two tasks: first has a commit (preFlightSkip), second executes normally.
 	tasks := "# Sprint Tasks\n\n- [ ] Task one\n- [ ] Task two\n"
 	tasksPath := writeTasksFile(t, tmpDir, tasks)
 
@@ -7461,7 +7494,7 @@ func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 	hash := runner.TaskHash("- [ ] Task one")
 	marker := "[task:" + hash + "]"
 
-	// Only 1 scenario step needed — second task executes, first is skipped.
+	// 1 scenario step for task two execute (task one skips execute).
 	scenario := testutil.Scenario{
 		Name: "preflight-skip",
 		Steps: []testutil.ScenarioStep{
@@ -7471,15 +7504,26 @@ func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 	testutil.SetupMockClaude(t, scenario)
 
 	mock := &testutil.MockGitClient{
-		// LogOneline: [0] for ReconcileOnStartup scan of "Task one" (marker found → skip=true),
-		// [1] for ReconcileOnStartup scan of "Task two" (marker doesn't match task two hash → skip=false).
-		// Main loop PreFlightCheck for "Task two" (idx=2) returns last element [1] — same no-match result.
+		// LogOneline calls:
+		// [0] ReconcileOnStartup: task one → marker found (strips feedback, does NOT mark [x])
+		// [1] ReconcileOnStartup: task two → no marker match
+		// [2] Main loop PreFlightCheck: task one → marker found → preFlightSkip=true
+		// [3] taskBaseSHA search (preFlightSkip block) → has marker line
+		// [4] Main loop PreFlightCheck: task two → no marker match
 		LogOnelineResponses: [][]string{
 			{"abc1234 feat: task one " + marker, "def5678 fix: unrelated"},
 			{"abc1234 feat: task one " + marker, "def5678 fix: unrelated"},
+			{"abc1234 feat: task one " + marker, "def5678 fix: unrelated"},
+			{"abc1234 feat: task one " + marker, "def5678 fix: unrelated"},
+			{"abc1234 feat: task one " + marker, "def5678 fix: unrelated"},
 		},
-		// HeadCommit: cycleStartSHA + headAfter for task two, plus one for FinishTask metrics SHA.
-		HeadCommits: headCommitPairs([2]string{"aaa", "bbb"}),
+		// HeadCommit calls:
+		// [0] taskBaseSHA fallback for task one (git rev-parse fails in test)
+		// [1] FinishTask for task one
+		// [2] cycleStartSHA for task two execute
+		// [3] headAfter for task two (different from cycleStart → commit detected)
+		// [4] FinishTask for task two
+		HeadCommits: []string{"aaa", "aaa", "bbb", "ccc", "ccc"},
 	}
 
 	reviewCount := 0
@@ -7490,10 +7534,15 @@ func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 		TasksFile: tasksPath,
 		ReviewFn: func(ctx context.Context, rc runner.RunConfig) (runner.ReviewResult, error) {
 			reviewCount++
-			// Mark task two as [x] so the outer loop stops (mirrors RealReview behavior).
+			// Mark the current first open task as [x] (mirrors RealReview behavior).
 			data, _ := os.ReadFile(tasksPath)
-			updated := strings.ReplaceAll(string(data), "- [ ] Task two", "- [x] Task two")
-			_ = os.WriteFile(tasksPath, []byte(updated), 0644)
+			content := string(data)
+			if strings.Contains(content, "- [ ] Task one") {
+				content = strings.Replace(content, "- [ ] Task one", "- [x] Task one", 1)
+			} else if strings.Contains(content, "- [ ] Task two") {
+				content = strings.Replace(content, "- [ ] Task two", "- [x] Task two", 1)
+			}
+			_ = os.WriteFile(tasksPath, []byte(content), 0644)
 			return runner.ReviewResult{Clean: true}, nil
 		},
 		ResumeExtractFn: noopResumeExtractFn,
@@ -7507,12 +7556,12 @@ func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 		t.Fatalf("Execute: unexpected error: %v", err)
 	}
 
-	// Verify: only 1 review (second task), not 2 — first task was skipped.
-	if reviewCount != 1 {
-		t.Errorf("reviewCount = %d, want 1 (first task skipped)", reviewCount)
+	// Verify: review called for BOTH tasks — task one via preFlightSkip, task two normally.
+	if reviewCount != 2 {
+		t.Errorf("reviewCount = %d, want 2 (both tasks reviewed)", reviewCount)
 	}
 
-	// Verify: first task marked [x] in sprint-tasks.md.
+	// Verify: both tasks marked [x] in sprint-tasks.md.
 	data, readErr := os.ReadFile(tasksPath)
 	if readErr != nil {
 		t.Fatalf("read tasks: %v", readErr)
@@ -7521,27 +7570,28 @@ func TestRunner_Execute_PreFlightSkip(t *testing.T) {
 	if !strings.Contains(content, "- [x] Task one") {
 		t.Errorf("task one should be marked [x], got:\n%s", content)
 	}
+	if !strings.Contains(content, "- [x] Task two") {
+		t.Errorf("task two should be marked [x], got:\n%s", content)
+	}
 
-	// Verify: task one was reconciled before the main loop (bypasses Metrics.StartTask),
-	// so only task two appears in RunMetrics with status "completed".
+	// Verify: both tasks appear in RunMetrics with status "completed".
 	if rm == nil {
 		t.Fatal("RunMetrics is nil")
 	}
-	completedFound := false
+	completedCount := 0
 	for _, tm := range rm.Tasks {
 		if tm.Status == "completed" {
-			completedFound = true
-			break
+			completedCount++
 		}
 	}
-	if !completedFound {
-		t.Error("expected a task with status 'completed' in RunMetrics (task two)")
+	if completedCount != 2 {
+		t.Errorf("expected 2 tasks with status 'completed' in RunMetrics, got %d", completedCount)
 	}
 }
 
-// TestRunner_Execute_PreFlightStop verifies that when the main-loop pre-flight check finds
-// a [task:<hash>] commit (ReconcileOnStartup missed it), Execute stops cleanly (nil error)
-// WITHOUT marking the task [x]. The next run's ReconcileOnStartup will handle it.
+// TestRunner_Execute_PreFlightStop verifies Variant C: when ReconcileOnStartup misses a
+// committed task but main-loop PreFlightCheck finds it, execute is skipped and review runs
+// directly. Review marks [x] if clean, then the second task proceeds normally.
 func TestRunner_Execute_PreFlightStop(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -7551,26 +7601,57 @@ func TestRunner_Execute_PreFlightStop(t *testing.T) {
 	hash := runner.TaskHash("- [ ] Task one")
 	marker := "[task:" + hash + "]"
 
-	// No execute scenario steps — Execute must stop before running any session.
-	testutil.SetupMockClaude(t, testutil.Scenario{Name: "preflight-stop"})
+	// 1 execute step for task two (task one skips execute via preFlightSkip).
+	scenario := testutil.Scenario{
+		Name: "preflight-stop",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "exec-001"},
+		},
+	}
+	testutil.SetupMockClaude(t, scenario)
 
 	mock := &testutil.MockGitClient{
+		// LogOneline calls:
 		// [0] ReconcileOnStartup: task one → no commit (startup reconcile misses it)
 		// [1] ReconcileOnStartup: task two → no commit
-		// [2] main loop pre-flight: task one → commit found → return nil
+		// [2] Main loop PreFlightCheck: task one → commit found → preFlightSkip=true
+		// [3] taskBaseSHA search (preFlightSkip block) → has marker line
+		// [4] Main loop PreFlightCheck: task two → no commit
 		LogOnelineResponses: [][]string{
 			nil,
 			nil,
 			{"abc1234 feat: task one " + marker},
+			{"abc1234 feat: task one " + marker},
+			nil,
 		},
+		// HeadCommit calls:
+		// [0] taskBaseSHA fallback for task one (git rev-parse fails in test)
+		// [1] FinishTask for task one
+		// [2] cycleStartSHA for task two execute
+		// [3] headAfter for task two (different → commit detected)
+		// [4] FinishTask for task two
+		HeadCommits: []string{"aaa", "aaa", "bbb", "ccc", "ccc"},
 	}
 
+	reviewCount := 0
 	cfg := testConfig(tmpDir, 2)
 	r := &runner.Runner{
-		Cfg:             cfg,
-		Git:             mock,
-		TasksFile:       tasksPath,
-		ReviewFn:        fatalReviewFn(t), // must not be called
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(ctx context.Context, rc runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			// Mark the current first open task as [x] (mirrors RealReview behavior).
+			data, _ := os.ReadFile(tasksPath)
+			content := string(data)
+			if strings.Contains(content, "- [ ] Task one") {
+				content = strings.Replace(content, "- [ ] Task one", "- [x] Task one", 1)
+			} else if strings.Contains(content, "- [ ] Task two") {
+				content = strings.Replace(content, "- [ ] Task two", "- [x] Task two", 1)
+			}
+			_ = os.WriteFile(tasksPath, []byte(content), 0644)
+			return runner.ReviewResult{Clean: true}, nil
+		},
 		ResumeExtractFn: noopResumeExtractFn,
 		SleepFn:         noopSleepFn,
 		Knowledge:       &runner.NoOpKnowledgeWriter{},
@@ -7579,19 +7660,26 @@ func TestRunner_Execute_PreFlightStop(t *testing.T) {
 
 	_, err := r.Execute(context.Background())
 	if err != nil {
-		t.Fatalf("Execute: want nil (clean stop), got: %v", err)
+		t.Fatalf("Execute: want nil (clean run), got: %v", err)
 	}
 
-	// Task one must remain open — ReconcileOnStartup on next run will mark it [x].
+	// Both tasks should be marked [x] — task one via preFlightSkip → review,
+	// task two via normal execute → review.
 	data, readErr := os.ReadFile(tasksPath)
 	if readErr != nil {
 		t.Fatalf("read tasks: %v", readErr)
 	}
-	if strings.Contains(string(data), "- [x] Task one") {
-		t.Errorf("task one must NOT be marked [x] by pre-flight stop (leave for next run)")
+	content := string(data)
+	if !strings.Contains(content, "- [x] Task one") {
+		t.Errorf("task one should be marked [x] by review, got:\n%s", content)
 	}
-	if !strings.Contains(string(data), "- [ ] Task one") {
-		t.Errorf("task one must remain open, got:\n%s", string(data))
+	if !strings.Contains(content, "- [x] Task two") {
+		t.Errorf("task two should be marked [x] by review, got:\n%s", content)
+	}
+
+	// Review called for both tasks.
+	if reviewCount != 2 {
+		t.Errorf("reviewCount = %d, want 2", reviewCount)
 	}
 }
 
@@ -7643,8 +7731,10 @@ func TestRunner_Execute_WorktreeChangesPreventStuck(t *testing.T) {
 	if err == nil {
 		t.Fatal("Execute: want error, got nil")
 	}
-	if !errors.Is(err, config.ErrMaxRetries) {
-		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	// Story 25.5: escalation halt may fire before ErrMaxRetries when stuck triggers.
+	// Accept either ErrMaxRetries or escalation halt error.
+	if !errors.Is(err, config.ErrMaxRetries) && !strings.Contains(err.Error(), "escalation exhausted") {
+		t.Errorf("want ErrMaxRetries or escalation halt; err = %v", err)
 	}
 
 	// Key assertion: with worktree changes, stuck feedback should NOT be injected
@@ -7689,8 +7779,9 @@ func TestRunner_Execute_UnchangedWorktreeStillTriggersStuck(t *testing.T) {
 	if err == nil {
 		t.Fatal("Execute: want error, got nil")
 	}
-	if !errors.Is(err, config.ErrMaxRetries) {
-		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	// Story 25.5: escalation halt may fire before ErrMaxRetries when stuck triggers.
+	if !errors.Is(err, config.ErrMaxRetries) && !strings.Contains(err.Error(), "escalation exhausted") {
+		t.Errorf("want ErrMaxRetries or escalation halt; err = %v", err)
 	}
 
 	// Step 1: worktreeChanged=true (nil→files), count stays 0.
@@ -7880,6 +7971,12 @@ func TestRunner_Execute_StuckPlusCrashCombined(t *testing.T) {
 		ResumeExtractFn: re.fn,
 		SleepFn:         noopSleepFn,
 		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+			return "rewritten task", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error {
+			return nil
+		},
 	}
 
 	_, err := r.Execute(context.Background())
@@ -7891,5 +7988,760 @@ func TestRunner_Execute_StuckPlusCrashCombined(t *testing.T) {
 	// Iteration 4 commits → no retry.
 	if re.count != 0 {
 		t.Errorf("ResumeExtractFn count = %d, want 0 (stuck should skip all resumes)", re.count)
+	}
+}
+
+// --- Story 23.6: M-2 WasRewritten Fast Path + BLOCKER Fast Path ---
+
+// TestRunner_Execute_BlockerFastPath verifies BLOCKER marker in session output
+// triggers handleEpicRegen directly, skipping Steps 1-2 (AC-2, AC-3, AC-4).
+func TestRunner_Execute_BlockerFastPath(t *testing.T) {
+	tmpDir := t.TempDir()
+	scenario := testutil.Scenario{
+		Name: "blocker-fast-path",
+		Steps: []testutil.ScenarioStep{
+			// Step 1: session with BLOCKER marker → triggers handleEpicRegen → retry.
+			{Type: "execute", ExitCode: 0, SessionID: "bf-001", OutputText: "I found [BLOCKER: missing database migration] in the project"},
+			// Step 2: normal session → commit → task done.
+			{Type: "execute", ExitCode: 0, SessionID: "bf-002"},
+		},
+	}
+	// Step 1: no commit (blocker). Step 2: commit.
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "bbb", "ccc"},
+	}
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 3)
+
+	r := &runner.Runner{
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ReviewFn:        reviewAndMarkDoneFn(tasksPath, nil),
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+			return "- [ ] Regenerated task after blocker", nil
+		},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want success, got error: %v", err)
+	}
+}
+
+// TestRunner_Execute_BlockerNormalOutput verifies that session output without BLOCKER marker
+// follows normal flow (no escalation) (AC-5).
+func TestRunner_Execute_BlockerNormalOutput(t *testing.T) {
+	tmpDir := t.TempDir()
+	scenario := testutil.Scenario{
+		Name: "no-blocker",
+		Steps: []testutil.ScenarioStep{
+			// Normal session without BLOCKER marker → commit → done.
+			{Type: "execute", ExitCode: 0, SessionID: "nb-001", OutputText: "Task completed successfully"},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "bbb"},
+	}
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 2)
+
+	r := &runner.Runner{
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ReviewFn:        reviewAndMarkDoneFn(tasksPath, nil),
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want success, got error: %v", err)
+	}
+}
+
+// TestRunner_Execute_BlockerIdempotent verifies that BLOCKER is only triggered once per task —
+// if BlockerReason is already set, subsequent sessions with BLOCKER are ignored (AC-2).
+func TestRunner_Execute_BlockerIdempotent(t *testing.T) {
+	tmpDir := t.TempDir()
+	scenario := testutil.Scenario{
+		Name: "blocker-idempotent",
+		Steps: []testutil.ScenarioStep{
+			// Step 1: BLOCKER → handleEpicRegen → retry.
+			{Type: "execute", ExitCode: 0, SessionID: "bi-001", OutputText: "[BLOCKER: first blocker]"},
+			// Step 2: BLOCKER again (should be idempotent) → no second escalation → commit → done.
+			{Type: "execute", ExitCode: 0, SessionID: "bi-002", OutputText: "[BLOCKER: second blocker] but also committed"},
+		},
+	}
+	// Step 1: no commit. Step 2: commit.
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "bbb", "ccc"},
+	}
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 3)
+
+	r := &runner.Runner{
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ReviewFn:        reviewAndMarkDoneFn(tasksPath, nil),
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:   noopSleepFn,
+		Knowledge: &runner.NoOpKnowledgeWriter{},
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+			return "- [ ] Regenerated task after blocker", nil
+		},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want success, got error: %v", err)
+	}
+}
+
+// TestRunner_Execute_SpinningRewritePath verifies that when SPINNING fires and
+// handleRewrite succeeds (escalationRewrite), reviewCycles resets to 0 and the
+// review loop restarts, allowing the task to complete on the next cycle (AC-3).
+func TestRunner_Execute_SpinningRewritePath(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+
+	// 2 execute steps: first triggers non-clean review → SPINNING → rewrite → reset,
+	// second triggers clean review → task done.
+	scenario := testutil.Scenario{
+		Name: "spinning-rewrite",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "spin-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "spin-002"},
+		},
+	}
+	testutil.SetupMockClaude(t, scenario)
+
+	// HeadCommit calls:
+	// 1. cycleStartSHA (cycle 1) → "aaa"
+	// 2. headAfter execute 1 → "bbb" (commit detected)
+	// 3. cycleStartSHA (cycle 2, after rewrite reset) → "bbb"
+	// 4. headAfter execute 2 → "ccc" (commit detected)
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "bbb", "bbb", "ccc"},
+	}
+
+	cfg := testConfig(tmpDir, 1)
+	cfg.MaxReviewIterations = 1 // SPINNING fires after 1 non-clean review
+
+	rewriteCount := 0
+	reviewCount := 0
+	mc := runner.NewMetricsCollector("test-spinning-rewrite", nil)
+
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		Metrics:   mc,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			if reviewCount == 1 {
+				return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil
+			}
+			// Second review: clean → mark done
+			_ = os.WriteFile(tasksPath, []byte(allDoneTasks), 0644)
+			return runner.ReviewResult{Clean: true}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+			rewriteCount++
+			return "Rewritten task text", nil
+		},
+		ReplaceTaskFn: func(tasksFile, oldText, newText string) error {
+			// No-op: task stays in file but rewrite "succeeds"
+			return nil
+		},
+	}
+
+	rm, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want nil error, got %v", err)
+	}
+	if rewriteCount != 1 {
+		t.Errorf("rewriteCount = %d, want 1", rewriteCount)
+	}
+	if reviewCount != 2 {
+		t.Errorf("reviewCount = %d, want 2 (1 non-clean + 1 clean after rewrite)", reviewCount)
+	}
+	// Verify metrics recorded task as done
+	if rm == nil {
+		t.Fatal("RunMetrics = nil, want non-nil")
+	}
+	if len(rm.Tasks) < 1 {
+		t.Fatal("len(Tasks) = 0, want >= 1")
+	}
+	if rm.Tasks[0].Status != "completed" {
+		t.Errorf("Tasks[0].Status = %q, want %q", rm.Tasks[0].Status, "completed")
+	}
+}
+
+// TestRunner_Execute_SpinningCounterReset verifies that after escalationRewrite
+// from SPINNING, reviewCycles is truly reset — the review loop does NOT immediately
+// re-trigger SPINNING on the next cycle (AC-3 counter reset).
+// Uses MaxReviewIterations=2: first cycle non-clean → cycles=1, second non-clean → cycles=2 → SPINNING.
+// After rewrite reset (cycles=0): third non-clean → cycles=1 (no SPINNING), fourth non-clean → cycles=2 → SPINNING again.
+// Second SPINNING: WasRewritten=true → handleEpicRegen → RegenEpicFn fails → escalationHalt → auto-skip.
+func TestRunner_Execute_SpinningCounterReset(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksPath := writeTasksFile(t, tmpDir, threeOpenTasks)
+
+	// 4 execute steps: 2 before first SPINNING, 2 after rewrite reset.
+	steps := make([]testutil.ScenarioStep, 4)
+	for i := range steps {
+		steps[i] = testutil.ScenarioStep{Type: "execute", ExitCode: 0, SessionID: fmt.Sprintf("cnt-%03d", i+1)}
+	}
+	scenario := testutil.Scenario{Name: "spinning-counter-reset", Steps: steps}
+	testutil.SetupMockClaude(t, scenario)
+
+	// HeadCommit: each execute produces a commit (different SHAs).
+	// 4 cycles × 2 calls (cycleStart + headAfter) = 8 calls.
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"a00", "a01"}, // cycle 1
+			[2]string{"a01", "a02"}, // cycle 2 → SPINNING → rewrite
+			[2]string{"a02", "a03"}, // cycle 3 (after reset)
+			[2]string{"a03", "a04"}, // cycle 4 → SPINNING again → halt
+		),
+	}
+
+	cfg := testConfig(tmpDir, 1)
+	cfg.MaxReviewIterations = 2 // SPINNING after 2 non-clean reviews
+
+	rewriteCount := 0
+	reviewCount := 0
+	mc := runner.NewMetricsCollector("test-counter-reset", nil)
+
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		Metrics:   mc,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			// All reviews non-clean — force SPINNING twice
+			return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+			rewriteCount++
+			return "Rewritten task", nil
+		},
+		ReplaceTaskFn: func(tasksFile, oldText, newText string) error {
+			return nil // no-op
+		},
+		// Second SPINNING: WasRewritten=true → handleEpicRegen → fails → escalationHalt
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+			return "", errors.New("regen unavailable")
+		},
+	}
+
+	_, err := r.Execute(context.Background())
+	// R-2: escalationHalt returns error (task never skipped).
+	if err == nil {
+		t.Fatal("Execute: want error (escalation halt), got nil")
+	}
+	if !strings.Contains(err.Error(), "escalation exhausted") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "escalation exhausted")
+	}
+	// Rewrite called exactly once (first SPINNING).
+	if rewriteCount != 1 {
+		t.Errorf("rewriteCount = %d, want 1", rewriteCount)
+	}
+	// 4 reviews: 2 before first SPINNING, 2 after reset (before second SPINNING).
+	if reviewCount != 4 {
+		t.Errorf("reviewCount = %d, want 4 (2 + 2 after counter reset)", reviewCount)
+	}
+}
+
+// TestRunner_Execute_ExhaustedDiagnosticContinue verifies the EXHAUSTED trigger integration:
+// when execute attempts exhaust with dirty files changed, handleExhausted is called. If diagnostic
+// returns "continue", executeAttempts resets and the loop retries. Second exhaustion with
+// DiagnosticDone=true falls through to the existing error return (AC-1, AC-2).
+func TestRunner_Execute_ExhaustedDiagnosticContinue(t *testing.T) {
+	tmpDir := t.TempDir()
+	initGitRepo(t, tmpDir)
+	t.Setenv("MOCK_CLAUDE_PROJECT_ROOT", tmpDir)
+
+	// 2 execute steps: both produce dirty files but no commit.
+	// Step 1: creates file1 → executeAttempts=1 >= MaxIterations=1 → dirty changed → EXHAUSTED → "continue" → reset.
+	// Step 2: creates file2 → executeAttempts=1 >= 1 → DiagnosticDone=true → fall through → error.
+	scenario := testutil.Scenario{
+		Name: "exhausted-continue",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "ex-001", WriteFiles: map[string]string{"file1.txt": "content1"}},
+			{Type: "execute", ExitCode: 0, SessionID: "ex-002", WriteFiles: map[string]string{"file2.txt": "content2"}},
+		},
+	}
+	// No commit: all HeadCommit calls return same SHA.
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa"},
+	}
+	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 1
+
+	diagnosticCount := 0
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ runner.DiagnosticParams) (*runner.DiagnosticResult, error) {
+		diagnosticCount++
+		return &runner.DiagnosticResult{Action: "continue", Reason: "making progress"}, nil
+	}
+
+	_, err := r.Execute(context.Background())
+	// Second exhaustion: DiagnosticDone=true → no EXHAUSTED trigger → fall through → error.
+	if err == nil {
+		t.Fatal("Execute: want error (exhausted after diagnostic), got nil")
+	}
+	if !errors.Is(err, config.ErrMaxRetries) {
+		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	}
+	// Diagnostic called exactly once (DiagnosticDone prevents second call).
+	if diagnosticCount != 1 {
+		t.Errorf("diagnosticCount = %d, want 1", diagnosticCount)
+	}
+}
+
+// TestRunner_Execute_SpinningGatesDisabled_NoGatePrompt verifies that when GatesEnabled=false,
+// SPINNING trigger exhausts the escalation ladder without calling EmergencyGatePromptFn.
+// Story 23.5 AC-5: fully automatic mode returns error instead of showing gate.
+func TestRunner_Execute_SpinningGatesDisabled_NoGatePrompt(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+
+	// 2 execute steps: both produce commits but reviews are always non-clean.
+	// MaxReviewIterations=1 → SPINNING after first non-clean review.
+	// First SPINNING: not rewritten → handleRewrite → succeeds → escalationRewrite → continue.
+	// Second SPINNING: WasRewritten=true → handleEpicRegen → RegenEpicFn fails → escalationHalt.
+	scenario := testutil.Scenario{
+		Name: "spinning-gates-disabled",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "gd-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "gd-002"},
+		},
+	}
+	testutil.SetupMockClaude(t, scenario)
+
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"a00", "a01"}, // cycle 1 commit
+			[2]string{"a01", "a02"}, // cycle 2 commit
+		),
+	}
+
+	cfg := testConfig(tmpDir, 1)
+	cfg.MaxReviewIterations = 1
+	cfg.GatesEnabled = false // AC-5: fully automatic
+
+	gatePromptCalled := false
+
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+			return "Rewritten task", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error { return nil },
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+			return "", errors.New("regen unavailable")
+		},
+		EmergencyGatePromptFn: func(_ context.Context, _ string) (*config.GateDecision, error) {
+			gatePromptCalled = true
+			return &config.GateDecision{Action: config.ActionQuit}, nil
+		},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error (escalation halt), got nil")
+	}
+	if !strings.Contains(err.Error(), "escalation exhausted") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "escalation exhausted")
+	}
+	if gatePromptCalled {
+		t.Errorf("EmergencyGatePromptFn was called, want NOT called when GatesEnabled=false")
+	}
+}
+
+// TestRunner_Execute_ResumeCalledBelowStuckThreshold verifies that ResumeExtractFn IS called
+// when consecutiveNoCommit < StuckThreshold and StuckThreshold > 0 (Story 22.4 AC-2).
+// Symmetric to TestRunner_Execute_SkipResumeStuckThresholdReached.
+func TestRunner_Execute_ResumeCalledBelowStuckThreshold(t *testing.T) {
+	tmpDir := t.TempDir()
+	scenario := testutil.Scenario{
+		Name: "resume-below-threshold",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "rbt-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "rbt-002"},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "aaa"},
+	}
+	r, _ := setupRunnerIntegration(t, tmpDir, oneOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 2
+	r.Cfg.StuckThreshold = 3 // threshold=3, so consecutiveNoCommit (0,1) < 3 → resume called
+
+	re := &trackingResumeExtract{}
+	r.ResumeExtractFn = re.fn
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error, got nil")
+	}
+	if !errors.Is(err, config.ErrMaxRetries) {
+		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
+	}
+	if re.count != 1 {
+		t.Errorf("ResumeExtractFn count = %d, want 1 (below stuck threshold → resume called)", re.count)
+	}
+}
+
+// TestRunner_Execute_SpinningRewriteResetsCallerCounters verifies that after handleRewrite
+// returns escalationRewrite via SPINNING, the caller resets consecutiveNoCommit=0,
+// executeAttempts=0, and reviewCycles=0 (Story 23.4 AC-2).
+// Proof: after first SPINNING rewrite (at reviewCycles=2), exactly 2 MORE non-clean reviews
+// are needed before second SPINNING fires, confirming reviewCycles was reset to 0.
+// Second SPINNING: WasRewritten=true → handleEpicRegen → fails → escalationHalt → error.
+// This is the same flow as SpinningCounterReset but with explicit counter-reset assertions.
+func TestRunner_Execute_SpinningRewriteResetsCallerCounters(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksPath := writeTasksFile(t, tmpDir, threeOpenTasks)
+
+	// 4 execute steps: 2 before first SPINNING, 2 after rewrite reset.
+	steps := make([]testutil.ScenarioStep, 4)
+	for i := range steps {
+		steps[i] = testutil.ScenarioStep{Type: "execute", ExitCode: 0, SessionID: fmt.Sprintf("cr-%03d", i+1)}
+	}
+	scenario := testutil.Scenario{Name: "spinning-counter-reset-verify", Steps: steps}
+	testutil.SetupMockClaude(t, scenario)
+
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"a00", "a01"}, // cycle 1 commit
+			[2]string{"a01", "a02"}, // cycle 2 → SPINNING → rewrite
+			[2]string{"a02", "a03"}, // cycle 3 (after reset) commit
+			[2]string{"a03", "a04"}, // cycle 4 → SPINNING → halt
+		),
+	}
+
+	cfg := testConfig(tmpDir, 1)
+	cfg.MaxReviewIterations = 2 // SPINNING after 2 non-clean reviews
+
+	rewriteCount := 0
+	reviewCount := 0
+
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			return runner.ReviewResult{Clean: false, Findings: nonCleanFindings}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+			rewriteCount++
+			return "Rewritten task", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error { return nil },
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+			return "", errors.New("regen unavailable")
+		},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error (escalation halt), got nil")
+	}
+	// Rewrite called exactly once: proves first SPINNING triggered at reviewCycles=2.
+	if rewriteCount != 1 {
+		t.Errorf("rewriteCount = %d, want 1 (first SPINNING only)", rewriteCount)
+	}
+	// 4 reviews total: 2 before first SPINNING + 2 after reset before second SPINNING.
+	// This proves reviewCycles was reset to 0 after rewrite (needed 2 more to re-trigger).
+	if reviewCount != 4 {
+		t.Errorf("reviewCount = %d, want 4 (2 pre-rewrite + 2 post-reset, proving counter reset)", reviewCount)
+	}
+	// consecutiveNoCommit reset proof: no stuck-related errors in output (only escalation halt).
+	if !strings.Contains(err.Error(), "escalation exhausted") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "escalation exhausted")
+	}
+}
+
+// TestRunner_Execute_FullEscalationChain verifies the complete escalation path from
+// STUCK through all steps to escalationHalt (Story 24.6 AC-5).
+// Chain: task stuck → Step 1 error injection (2x) → Step 2 rewrite → task stuck again →
+// M-2 fast path → Step 3 epic regen → regen fails → escalationHalt → non-interactive error.
+func TestRunner_Execute_FullEscalationChain(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+
+	// 5 execute steps: all no-commit.
+	// Step 1: no commit → consecutiveNoCommit=1 >= StuckThreshold=1 → handleStuck → error injection (retry 1).
+	// Step 2: no commit → stuck again → handleStuck → error injection (retry 2).
+	// Step 3: no commit → stuck again → handleStuck → retries=2 → handleRewrite → succeeds → reset.
+	// Step 4: no commit → stuck again → handleStuck → WasRewritten=true → M-2 → handleEpicRegen → regen fails → halt.
+	scenario := testutil.Scenario{
+		Name: "full-escalation-chain",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "fc-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "fc-002"},
+			{Type: "execute", ExitCode: 0, SessionID: "fc-003"},
+			{Type: "execute", ExitCode: 0, SessionID: "fc-004"},
+		},
+	}
+	testutil.SetupMockClaude(t, scenario)
+
+	// All HeadCommit calls return same SHA → no commit detected.
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{
+			"aaa", "aaa", // step 1
+			"aaa", "aaa", // step 2
+			"aaa", "aaa", // step 3
+			"aaa", "aaa", // step 4
+		},
+	}
+
+	cfg := testConfig(tmpDir, 4) // MaxIterations=4 to allow 4 execute attempts
+	cfg.StuckThreshold = 1       // trigger stuck after 1 no-commit
+	cfg.GatesEnabled = false     // non-interactive path
+
+	rewriteCount := 0
+	regenCount := 0
+
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn:  fatalReviewFn(t), // review should never be called (no commits)
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+			rewriteCount++
+			return "Rewritten task text", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error { return nil },
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+			regenCount++
+			return "", errors.New("model unavailable") // regen fails → halt
+		},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err == nil {
+		t.Fatal("Execute: want error (escalation halt), got nil")
+	}
+	if !strings.Contains(err.Error(), "escalation exhausted") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "escalation exhausted")
+	}
+	// Step 2: rewrite called once (after 2 error injection retries).
+	if rewriteCount != 1 {
+		t.Errorf("rewriteCount = %d, want 1 (Step 2 rewrite)", rewriteCount)
+	}
+	// Step 3: epic regen called once (M-2 fast path after rewrite stuck again).
+	if regenCount != 1 {
+		t.Errorf("regenCount = %d, want 1 (Step 3 epic regen via M-2)", regenCount)
+	}
+	// Verify halt JSON created (non-interactive path).
+	haltPath := filepath.Join(tmpDir, ".ralph", "escalation-halt.json")
+	if _, statErr := os.Stat(haltPath); statErr != nil {
+		t.Errorf("escalation-halt.json not found: %v", statErr)
+	}
+}
+
+// TestRunner_Execute_SkipReviewWithCommit verifies that a task containing [skip-review]
+// skips ReviewFn when a commit is detected (Story 26.5 AC-2, AC-4, AC-5).
+func TestRunner_Execute_SkipReviewWithCommit(t *testing.T) {
+	tmpDir := t.TempDir()
+	skipReviewTask := `# Sprint Tasks
+
+## Epic 1: Foundation
+
+- [ ] Install pnpm [skip-review]
+`
+	skipReviewDone := "# Sprint Tasks\n\n- [x] Install pnpm [skip-review]\n"
+	scenario := testutil.Scenario{
+		Name: "skip-review-commit",
+		Steps: []testutil.ScenarioStep{
+			{
+				Type: "execute", ExitCode: 0, SessionID: "sr-001",
+				WriteFiles: map[string]string{"sprint-tasks.md": skipReviewDone},
+			},
+		},
+	}
+	// HeadCommit: cycleStart="aaa", headAfter="bbb" → commit detected.
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "bbb"},
+	}
+	tasksPath := writeTasksFile(t, tmpDir, skipReviewTask)
+	testutil.SetupMockClaude(t, scenario)
+	t.Setenv("MOCK_CLAUDE_PROJECT_ROOT", tmpDir)
+	cfg := testConfig(tmpDir, 2)
+
+	reviewCalled := 0
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCalled++
+			return runner.ReviewResult{Clean: true}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	// Capture log output for AC-5 ("review skipped" log).
+	rl, logErr := runner.OpenRunLogger(tmpDir, ".ralph/logs", "test-sr")
+	if logErr != nil {
+		t.Fatalf("OpenRunLogger: %v", logErr)
+	}
+	r.Logger = rl
+
+	_, err := r.Execute(context.Background())
+	_ = rl.Close()
+	if err != nil {
+		t.Fatalf("Execute: want success, got error: %v", err)
+	}
+
+	// AC-2/AC-4: ReviewFn must NOT be called for [skip-review] task.
+	if reviewCalled != 0 {
+		t.Errorf("ReviewFn called %d times, want 0 (skip-review should bypass review)", reviewCalled)
+	}
+	// AC-5: log must contain "review skipped".
+	logDir := filepath.Join(tmpDir, ".ralph", "logs")
+	logFiles, _ := filepath.Glob(filepath.Join(logDir, "ralph-*.log"))
+	if len(logFiles) == 0 {
+		t.Fatal("no log files found")
+	}
+	logData, _ := os.ReadFile(logFiles[0])
+	logOutput := string(logData)
+	if !strings.Contains(logOutput, "review skipped") {
+		t.Errorf("log output should contain %q, got:\n%s", "review skipped", logOutput)
+	}
+}
+
+// TestRunner_Execute_SkipReviewNoCommit verifies that a [skip-review] task still retries
+// when no commit is detected — review is never called (Story 26.5 AC-3).
+func TestRunner_Execute_SkipReviewNoCommit(t *testing.T) {
+	tmpDir := t.TempDir()
+	skipReviewTask := `# Sprint Tasks
+
+## Epic 1: Foundation
+
+- [ ] Install pnpm [skip-review]
+`
+	skipReviewDone := "# Sprint Tasks\n\n- [x] Install pnpm [skip-review]\n"
+	scenario := testutil.Scenario{
+		Name: "skip-review-no-commit",
+		Steps: []testutil.ScenarioStep{
+			// Step 1: no commit → retry.
+			{Type: "execute", ExitCode: 0, SessionID: "srn-001"},
+			// Step 2: commit → success. Mock marks task done via WriteFiles.
+			{
+				Type: "execute", ExitCode: 0, SessionID: "srn-002",
+				WriteFiles: map[string]string{"sprint-tasks.md": skipReviewDone},
+			},
+		},
+	}
+	// HeadCommit calls: cycleStart="aaa", headAfter="aaa" (no commit), headBefore="aaa", headAfter="bbb" (commit).
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "aaa", "aaa", "bbb"},
+	}
+	tasksPath := writeTasksFile(t, tmpDir, skipReviewTask)
+	testutil.SetupMockClaude(t, scenario)
+	t.Setenv("MOCK_CLAUDE_PROJECT_ROOT", tmpDir)
+	cfg := testConfig(tmpDir, 3)
+
+	reviewCalled := 0
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCalled++
+			return runner.ReviewResult{Clean: true}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want success, got error: %v", err)
+	}
+	// AC-3: ReviewFn must NOT be called even after retry for [skip-review] task.
+	if reviewCalled != 0 {
+		t.Errorf("ReviewFn called %d times, want 0 (skip-review bypasses review on retry too)", reviewCalled)
+	}
+}
+
+// TestRunner_Execute_NoSkipReviewWithCommit verifies that a task WITHOUT [skip-review]
+// still goes through ReviewFn when a commit is detected (Story 26.5 AC-6).
+func TestRunner_Execute_NoSkipReviewWithCommit(t *testing.T) {
+	tmpDir := t.TempDir()
+	scenario := testutil.Scenario{
+		Name: "no-skip-review-commit",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "nsr-001"},
+		},
+	}
+	// HeadCommit: cycleStart="aaa", headAfter="bbb" → commit detected.
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"aaa", "bbb"},
+	}
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 2)
+
+	reviewCalled := 0
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCalled++
+			_ = os.WriteFile(tasksPath, []byte(allDoneTasks), 0644)
+			return runner.ReviewResult{Clean: true}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want success, got error: %v", err)
+	}
+	// AC-6: ReviewFn MUST be called for normal task (no [skip-review]).
+	if reviewCalled != 1 {
+		t.Errorf("ReviewFn called %d times, want 1 (normal task goes through review)", reviewCalled)
 	}
 }

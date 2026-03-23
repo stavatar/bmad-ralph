@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -74,6 +75,11 @@ var ErrNoCommit = errors.New("no commit detected")
 // reviewCycles and do NOT consume MaxReviewIterations budget.
 const maxReviewFailedRetries = 3
 
+// maxUnparsedRetries is the maximum number of resume retries when review writes
+// findings in wrong format (has content but no parseable ### [SEVERITY] headers).
+// After exhausting retries, the task is accepted as clean and marked done.
+const maxUnparsedRetries = 2
+
 // headCheckRetries and headCheckDelay control the retry loop for post-session HEAD check.
 // On Windows/NTFS, the git commit subprocess started by Claude may complete after the
 // session process exits, causing a false "no commit" reading. Retrying up to 3 times
@@ -90,11 +96,13 @@ var findingAgentRe = regexp.MustCompile(`(?m)^\s*-\s*\*\*Агент\*\*:\s*(\S+)
 
 // ReviewResult holds the outcome of a review step.
 type ReviewResult struct {
-	Clean          bool                    // true when review found no actionable findings
-	Failed         bool                    // true when review produced neither [x] nor findings (session exited without output)
-	Findings       []ReviewFinding         // parsed severity findings from review-findings.md
-	SessionMetrics *session.SessionMetrics // token usage from review session (nil if parse failed or ExitError)
-	Model          string                  // model used for review session (for cost tracking)
+	Clean              bool                    // true when review found no actionable findings
+	Failed             bool                    // true when review produced neither [x] nor findings (session exited without output)
+	HasUnparsedContent bool                    // true when review-findings.md has content but no parseable ### [SEVERITY] headers
+	Findings           []ReviewFinding         // parsed severity findings from review-findings.md
+	SessionMetrics     *session.SessionMetrics // token usage from review session (nil if parse failed or ExitError)
+	SessionID          string                  // session ID for resume (empty if unavailable)
+	Model              string                  // model used for review session (for cost tracking)
 }
 
 // ReviewFunc is the signature for the review step called after each successful execute.
@@ -186,9 +194,12 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	reviewKnowledge["__LEARNINGS_CONTENT__"] = "" // H7: no self-review of own writes
 
 	reviewReplacements := map[string]string{
-		"__TASK_CONTENT__":  currentTaskText,
-		"__SERENA_HINT__":   rc.SerenaHint,
-		"__AGENT_PROMPTS__": BuildAgentPromptsContent(),
+		"__TASK_CONTENT__":    currentTaskText,
+		"__SERENA_HINT__":     rc.SerenaHint,
+		"__AGENT_PROMPTS__":   BuildAgentPromptsContent(),
+		"__TASKS_FILE_PATH__":    rc.TasksFile,
+		"__TASK_BASE_SHA__":      rc.TaskBaseSHA,
+		"__FINDINGS_FILE_PATH__": filepath.Join(rc.Cfg.ProjectRoot, "review-findings.md"),
 	}
 	// Story 9.3: add previous findings for incremental review context.
 	if rc.IncrementalDiff {
@@ -228,6 +239,16 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 		DangerouslySkipPermissions: true,
 		AppendSystemPrompt:         reviewAppendSys,
 	}
+	// Resume review session when findings had unparseable format.
+	if rc.ResumeSessionID != "" {
+		opts.Resume = rc.ResumeSessionID
+		opts.Prompt = "Your previous review-findings.md was not in the required format. " +
+			"Rewrite review-findings.md using ONLY this format for each finding:\n\n" +
+			"### [SEVERITY] Finding title\n\n" +
+			"Description of the issue.\n\n" +
+			"Where SEVERITY is one of: CRITICAL, HIGH, MEDIUM, LOW.\n" +
+			"If there are no real issues, mark the task as [x] in sprint-tasks.md instead."
+	}
 	// Story 10.6 AC6: pass environment variables from RunConfig to session.
 	for k, v := range rc.Env {
 		if opts.Env == nil {
@@ -254,12 +275,17 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 
 	var reviewMetrics *session.SessionMetrics
 	var resolvedModel string
+	var reviewSessionID string
 	if execErr != nil {
 		var exitErr *exec.ExitError
 		if !errors.As(execErr, &exitErr) {
 			return ReviewResult{}, fmt.Errorf("runner: review: execute: %w", execErr)
 		}
-		// ExitError: proceed to file-state check — review may have partially written
+		// ExitError: proceed to file-state check — review may have partially written.
+		// Try to extract sessionID even on error for potential resume.
+		if sr, parseErr := session.ParseResult(raw, elapsed); parseErr == nil {
+			reviewSessionID = sr.SessionID
+		}
 	} else {
 		// Parse for session metrics + model (cost tracking, AC5).
 		// Error intentionally ignored: review outcome is determined by file state,
@@ -267,6 +293,7 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 		if sr, parseErr := session.ParseResult(raw, elapsed); parseErr == nil {
 			reviewMetrics = sr.Metrics
 			resolvedModel = sr.Model
+			reviewSessionID = sr.SessionID
 		}
 	}
 
@@ -276,6 +303,7 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	}
 	outcome.SessionMetrics = reviewMetrics
 	outcome.Model = resolvedModel
+	outcome.SessionID = reviewSessionID
 
 	// Story 6.4: post-validate lessons on non-clean review (FR28a)
 	// Clean review = no findings = no lessons to validate.
@@ -361,11 +389,15 @@ func DetermineReviewOutcome(tasksFile, currentTaskText, projectRoot string) (Rev
 		}
 	}
 
-	return ReviewResult{Clean: clean, Failed: failed, Findings: findings}, nil
+	// Detect unparsed content: findings file has text but no parseable severity headers.
+	hasUnparsed := findingsNonEmpty && len(findings) == 0
+
+	return ReviewResult{Clean: clean, Failed: failed, HasUnparsedContent: hasUnparsed, Findings: findings}, nil
 }
 
 // ClearFindingsFile removes review-findings.md from the project root.
-// Returns nil if the file does not exist. Called at task start and after clean review.
+// Returns nil if the file does not exist. Called at task start, after clean review,
+// and when skip-review marker bypasses review (Story 26.5).
 func ClearFindingsFile(projectRoot string) error {
 	path := filepath.Join(projectRoot, "review-findings.md")
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -543,6 +575,104 @@ func (r *Runner) recordGateDecision(action string, waitMs int64, taskText string
 		}
 		r.Metrics.RecordGate(stats)
 	}
+}
+
+// persistEscalation saves the current TaskEscalation state for crash recovery (AC-6).
+// Best-effort: errors are logged but do not fail the run.
+func (r *Runner) persistEscalation(taskHash string, taskEsc *TaskEscalation) {
+	log := r.logger()
+	stateMap, loadErr := LoadEscalationState(r.Cfg.ProjectRoot)
+	if loadErr != nil {
+		log.Warn("escalation state load for save failed", "error", loadErr.Error())
+		stateMap = make(map[string]*TaskEscalation)
+	}
+	stateMap[taskHash] = taskEsc
+	if saveErr := SaveEscalationState(r.Cfg.ProjectRoot, stateMap); saveErr != nil {
+		log.Warn("escalation state save failed", "error", saveErr.Error())
+	}
+}
+
+// removeEscalation removes a task's escalation state on completion (AC-7).
+func (r *Runner) removeEscalation(taskHash string) {
+	log := r.logger()
+	stateMap, loadErr := LoadEscalationState(r.Cfg.ProjectRoot)
+	if loadErr != nil || len(stateMap) == 0 {
+		return
+	}
+	delete(stateMap, taskHash)
+	if saveErr := SaveEscalationState(r.Cfg.ProjectRoot, stateMap); saveErr != nil {
+		log.Warn("escalation state cleanup failed", "error", saveErr.Error())
+	}
+}
+
+// handleHalt implements Step 5 of the escalation ladder.
+// In interactive mode (GatesEnabled): shows diagnostic gate with R/E/S options.
+// In non-interactive mode: saves diagnostic bundle to .ralph/escalation-halt.json and returns error.
+// This method is called from all 4 escalation halt callsites (BLOCKER, STUCK, SPINNING, EXHAUSTED).
+func (r *Runner) handleHalt(ctx context.Context, taskEsc *TaskEscalation) error {
+	log := r.logger()
+	bundle := buildDiagnosticBundle(ctx, r.Cfg, taskEsc)
+
+	if r.Cfg.GatesEnabled && r.EmergencyGatePromptFn != nil {
+		// Interactive path: show gate with diagnostic bundle.
+		gateText := formatDiagnosticBundle(bundle)
+		if r.Metrics != nil {
+			gateText += fmt.Sprintf("\nCost so far: $%.2f\n", r.Metrics.CumulativeCost())
+		}
+
+		gateT0 := time.Now()
+		decision, gateErr := r.EmergencyGatePromptFn(ctx, gateText)
+		gateElapsed := time.Since(gateT0)
+		if r.Metrics != nil {
+			r.Metrics.RecordLatency(LatencyBreakdown{GateMs: gateElapsed.Milliseconds()})
+		}
+		if gateErr != nil {
+			if r.Metrics != nil {
+				r.Metrics.RecordError(CategorizeError(gateErr), gateErr.Error())
+			}
+			return fmt.Errorf("runner: escalation halt gate: %w", gateErr)
+		}
+		r.recordGateDecision(decision.Action, gateElapsed.Milliseconds(), taskEsc.CurrentTaskText)
+
+		switch decision.Action {
+		case config.ActionRetry:
+			// Reset escalation counters for fresh start.
+			taskEsc.ErrorInjectionRetries = 0
+			taskEsc.WasRewritten = false
+			taskEsc.DiagnosticDone = false
+			taskEsc.DiagnosticContinueCount = 0
+			taskEsc.EscalationHistory = nil
+			if decision.Feedback != "" {
+				taskDesc := taskDescription(taskEsc.CurrentTaskText)
+				if err := InjectFeedback(r.TasksFile, taskDesc, decision.Feedback); err != nil {
+					return err
+				}
+			}
+			return nil // caller should retry
+		case config.ActionQuit:
+			return fmt.Errorf("runner: escalation halt: %w", decision)
+		default:
+			// ActionSkip or unknown — stop run (R-2: no skip)
+			return fmt.Errorf("runner: escalation halt: stopped by user")
+		}
+	}
+
+	// Non-interactive path: save diagnostic bundle to JSON file.
+	haltPath := escalationHaltPath(r.Cfg.ProjectRoot)
+	if mkErr := os.MkdirAll(filepath.Dir(haltPath), 0755); mkErr != nil {
+		log.Warn("[escalation] cannot create .ralph dir", "error", mkErr.Error())
+	}
+	data, marshalErr := json.MarshalIndent(bundle, "", "  ")
+	if marshalErr != nil {
+		log.Warn("[escalation] cannot marshal diagnostic bundle", "error", marshalErr.Error())
+	} else {
+		if writeErr := os.WriteFile(haltPath, data, 0644); writeErr != nil {
+			log.Warn("[escalation] cannot write escalation-halt.json", "error", writeErr.Error())
+		}
+	}
+
+	taskName := taskDescription(taskEsc.CurrentTaskText)
+	return fmt.Errorf("runner: escalation exhausted for task %q: see .ralph/escalation-halt.json", taskName)
 }
 
 // ResumeExtraction invokes claude --resume with -p extraction prompt to capture
@@ -757,6 +887,8 @@ type RunConfig struct {
 	HighEffort      bool              // true when extended thinking should be used (cycle 3+)
 	PrevFindings    string            // previous cycle findings text for incremental review context
 	Env             map[string]string // environment variables passed to review session (e.g., RALPH_COMPACT_COUNTER)
+	ResumeSessionID string            // when set, resume this review session instead of starting new one
+	TaskBaseSHA     string            // SHA before first commit of current task — review diffs from here
 }
 
 // Runner orchestrates the execute-review loop with injectable dependencies.
@@ -783,8 +915,14 @@ type Runner struct {
 	Logger                *RunLogger                                                                     // structured log writer; nil = NopLogger
 	Metrics               *MetricsCollector                                                              // accumulates session metrics; nil = no collection
 	Similarity            *SimilarityDetector                                                            // detects repeating diff patterns; nil = disabled (Story 7.8)
-	lastVerifyOutput      string                                                                         // output from last RunVerifyCommand after commit (Story 22.5)
-	nextAppendSysPrompt   string                                                                         // one-shot injection for next session.Execute (Story 23.1)
+	RewriteTaskFn         func(ctx context.Context, cfg *config.Config, params RewriteParams) (string, error)   // injectable for testing; nil = RewriteTask
+	ReplaceTaskFn         func(tasksFile, oldText, newText string) error                                        // injectable for testing; nil = ReplaceTask
+	RegenEpicFn           func(ctx context.Context, cfg *config.Config, params RegenEpicParams) (string, error)        // injectable for testing; nil = RegenEpic
+	RunDiagnosticFn       func(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) // injectable for testing; nil = RunDiagnostic
+	GenerateEnvFixFn      func(ctx context.Context, cfg *config.Config, issue EnvIssue, failedTask string) (string, error)   // injectable for testing; nil = GenerateEnvFixTask
+	epicRegenCount        map[string]int                                                                       // in-memory: max 1 regen per epic per run
+	lastVerifyOutput      string                                                                               // output from last RunVerifyCommand after commit (Story 22.5)
+	nextAppendSysPrompt   string                                                                               // one-shot injection for next session.Execute (Story 23.1)
 }
 
 // logger returns the Runner's logger, falling back to NopLogger when Logger is nil.
@@ -993,19 +1131,61 @@ func (r *Runner) execute(ctx context.Context) error {
 		taskStart = time.Now()
 		budgetWarned := false       // Story 7.7: budget warning logged once per task
 		hydraDetected := false      // DESIGN-4: hydra escalation flag, reset per task (AC2)
-		taskEsc := TaskEscalation{} // Per-task escalation state (Story 22.7)
-		_ = taskEsc                 // Will be used by escalation handlers in Stories 23.x/24.x
+		taskEsc := TaskEscalation{CurrentTaskText: taskText} // Per-task escalation state (Story 22.7)
 
-		// Story 9.7: pre-flight check — if a [task:<hash>] commit already exists and no findings,
-		// stop cleanly without marking the task done. ReconcileOnStartup on the next run will
-		// detect the commit, mark [x], and continue from the next task.
+		// AC-6: recover persisted escalation state after crash.
+		escStateMap, escLoadErr := LoadEscalationState(r.Cfg.ProjectRoot)
+		if escLoadErr != nil {
+			log.Warn("escalation state load failed", "error", escLoadErr.Error())
+		} else if prev, ok := escStateMap[TaskHash(taskText)]; ok {
+			taskEsc.WasRewritten = prev.WasRewritten
+			taskEsc.ErrorInjectionRetries = prev.ErrorInjectionRetries
+			taskEsc.DiagnosticDone = prev.DiagnosticDone
+			taskEsc.DiagnosticContinueCount = prev.DiagnosticContinueCount
+			taskEsc.EscalationHistory = prev.EscalationHistory
+			log.Info("escalation state recovered",
+				"task", taskText,
+				"was_rewritten", fmt.Sprintf("%v", prev.WasRewritten),
+				"error_injection_retries", fmt.Sprintf("%d", prev.ErrorInjectionRetries),
+			)
+		}
+
+		// Pre-flight check: if a [task:<hash>] commit exists and no findings,
+		// skip execute phase and go directly to review. Review will mark [x] if clean.
+		preFlightSkip := false
 		if skip, reason := PreFlightCheck(ctx, r.Git, taskText, r.Cfg.ProjectRoot); skip {
-			log.Info("pre-flight stop",
+			log.Info("pre-flight: commit exists, skipping execute → review",
 				"task", taskText,
 				"reason", reason,
-				"hint", "re-run: ReconcileOnStartup will mark task done and continue",
 			)
-			return nil // clean exit — do not mark [x] here, do not continue to next task
+			preFlightSkip = true
+		}
+
+		// taskBaseSHA: SHA before the first commit of this task.
+		// Used by review to diff ALL commits of the task, not just HEAD~1.
+		var taskBaseSHA string
+		if preFlightSkip {
+			// Find parent of first task commit via git log
+			lines, logErr := r.Git.LogOneline(ctx, 20)
+			if logErr == nil {
+				marker := fmt.Sprintf("[task:%s]", TaskHash(taskText))
+				for _, line := range lines {
+					if strings.Contains(line, marker) {
+						parts := strings.SplitN(line, " ", 2)
+						if len(parts) > 0 {
+							parentCmd := exec.CommandContext(ctx, "git", "rev-parse", parts[0]+"~1")
+							parentCmd.Dir = r.Cfg.ProjectRoot
+							if out, err := parentCmd.Output(); err == nil {
+								taskBaseSHA = strings.TrimSpace(string(out))
+							}
+						}
+						break
+					}
+				}
+			}
+			if taskBaseSHA == "" {
+				taskBaseSHA, _ = r.Git.HeadCommit(ctx)
+			}
 		}
 
 		if r.Metrics != nil {
@@ -1028,12 +1208,13 @@ func (r *Runner) execute(ctx context.Context) error {
 		// Review cycle loop: per-task counter, resets when clean (AC3, AC4)
 		reviewCycles := 0
 		reviewFailedCount := 0       // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
+		unparsedRetries := 0         // count of resume retries for unparseable findings format
 		prevFindingsText := ""       // Story 9.3: previous cycle findings for incremental review context
 		wasSkipped := false          // Story 5.5: emergency skip exits without completedTasks++ or gate check
 		reviewExhausted := false     // BUG-2: review exhaust continues to next task instead of aborting
 		lastKnownSHA := ""           // Track last HEAD SHA for FinishTask on error paths (MINOR-2)
 		var lastDiffStats *DiffStats // DESIGN-4: last execute diff stats for review model selection
-		skipExecutePhase := false    // BUG-FIX: set to true on review failure so retry skips execute
+		skipExecutePhase := preFlightSkip // true when commit already exists → skip execute, go to review
 		for {
 			cycleStart := time.Now() // MINOR-7: track full cycle duration
 
@@ -1052,6 +1233,20 @@ func (r *Runner) execute(ctx context.Context) error {
 					findingsContent = string(findingsData)
 				}
 
+				// Re-read LEARNINGS before each task so executor-written
+				// entries from earlier tasks are visible to later ones.
+				freshKnowledge, freshAppend, freshErr := buildKnowledgeReplacements(r.Cfg.ProjectRoot)
+				if freshErr != nil {
+					log.Warn("runner: refresh knowledge: using startup cache", "error", freshErr.Error())
+					freshKnowledge = knowledgeReplacements
+					freshAppend = appendSysPrompt
+				}
+				freshHasLearnings := freshKnowledge["__LEARNINGS_CONTENT__"] != ""
+				// Update appendSysPrompt for this task if fresh read has new critical rules.
+				if freshAppend != nil {
+					appendSysPrompt = freshAppend
+				}
+
 				executeReplacements := map[string]string{
 					"__FORMAT_CONTRACT__":  config.SprintTasksFormat(),
 					"__FINDINGS_CONTENT__": findingsContent,
@@ -1059,13 +1254,13 @@ func (r *Runner) execute(ctx context.Context) error {
 					"__TASK_CONTENT__":     taskText,
 					"__TASK_HASH__":        TaskHash(taskText),
 				}
-				for k, v := range knowledgeReplacements {
+				for k, v := range freshKnowledge {
 					executeReplacements[k] = v
 				}
 
 				prompt, err := config.AssemblePrompt(
 					executeTemplate,
-					buildTemplateData(r.Cfg, serenaHint, len(strings.TrimSpace(findingsContent)) > 0, hasLearnings),
+					buildTemplateData(r.Cfg, serenaHint, len(strings.TrimSpace(findingsContent)) > 0, freshHasLearnings),
 					executeReplacements,
 				)
 				if err != nil {
@@ -1105,6 +1300,10 @@ func (r *Runner) execute(ctx context.Context) error {
 						r.Metrics.RecordError(CategorizeError(cycleStartErr), cycleStartErr.Error())
 					}
 					return fmt.Errorf("runner: head commit cycle start: %w", cycleStartErr)
+				}
+				// Capture taskBaseSHA on first cycle — this is the SHA before any task commits.
+				if taskBaseSHA == "" {
+					taskBaseSHA = cycleStartSHAv
 				}
 				cycleStartSHA := cycleStartSHAv
 				headBefore := cycleStartSHA // first iteration reuses cycleStart (no extra HeadCommit call)
@@ -1236,11 +1435,30 @@ func (r *Runner) execute(ctx context.Context) error {
 							sessionNumTurns = sr.Metrics.NumTurns
 						}
 
-						// BLOCKER detection: check before findings evaluation.
-						// Full escalation integration (TaskEscalation, handleEpicRegen)
-						// will be wired in Stories 22.7 and Epic 24.
-						if reason := ParseBlocker(string(raw.Stdout)); reason != "" {
-							log.Warn("blocker detected", "reason", reason)
+						// BLOCKER detection (M-3 fast path): check before commit/stuck handling.
+						// When Claude outputs [BLOCKER: reason], skip Steps 1-2 and escalate directly.
+						if taskEsc.BlockerReason == "" { // idempotent: only trigger once per task
+							if reason := ParseBlocker(string(raw.Stdout)); reason != "" {
+								taskEsc.BlockerReason = reason
+								log.Warn("BLOCKER detected", "task", taskText, "reason", reason)
+							taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+									StepName: "BLOCKER", Action: "epic regen", Result: "blocker: " + reason,
+								})
+								action, blockerErr := r.handleEpicRegen(ctx, &taskEsc)
+								if blockerErr != nil {
+									return fmt.Errorf("runner: blocker escalation: %w", blockerErr)
+								}
+								r.persistEscalation(TaskHash(taskText), &taskEsc)
+								if action == escalationHalt {
+									if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
+										return haltErr
+									}
+								}
+								if r.Metrics != nil {
+									r.Metrics.RecordRetry("blocker")
+								}
+								needsRetry = true
+							}
 						}
 						execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
 						if r.Metrics != nil {
@@ -1331,26 +1549,61 @@ func (r *Runner) execute(ctx context.Context) error {
 									"changed", "false",
 									"reason", "no progress detected",
 								)
-								consecutiveNoCommit++
-								if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
-									stuckThisIteration = true
-									log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
-									// Story 23.1: delegate to handleStuck for escalation ladder.
-									action, stuckErr := r.handleStuck(ctx, &taskEsc)
-									if stuckErr != nil {
-										return fmt.Errorf("runner: handle stuck: %w", stuckErr)
+
+								// Story 26.7: env recovery check BEFORE stuck detection.
+								envHandled := r.checkEnvRecovery(ctx, raw, sessionID, &taskEsc, taskText, log)
+
+								if !envHandled {
+									// If the task-hash commit already exists and executor made no new
+									// changes, the reviewer is re-finding already-fixed issues
+									// (hallucination loop). Accept the task as done to break the cycle.
+									if taskHashCommitted(ctx, r.Git, taskText) {
+										log.Warn("no_commit but task already committed — accepting as done",
+											"task", taskText,
+										)
+										_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+										taskDescFB := taskDescription(taskText)
+										if skipErr := SkipTask(r.TasksFile, taskDescFB); skipErr != nil {
+											log.Warn("mark done warning", "err", skipErr.Error())
+										}
+										skipTask = true
+										// wasSkipped stays false: task is genuinely done, normal completion applies.
+										break
 									}
-									_ = action // escalation action consumed by retry loop (future stories wire skip/regen)
-									consecutiveNoCommit = 0 // AC-2: reset after handleStuck
-									if r.Metrics != nil {
-										r.Metrics.RecordRetry("stuck")
+									consecutiveNoCommit++
+									if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
+										stuckThisIteration = true
+										log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
+										// Story 23.1: delegate to handleStuck for escalation ladder.
+										taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+											StepName: "STUCK", Action: fmt.Sprintf("error injection x%d", consecutiveNoCommit), Result: "no progress",
+										})
+										action, stuckErr := r.handleStuck(ctx, &taskEsc)
+										if stuckErr != nil {
+											return fmt.Errorf("runner: handle stuck: %w", stuckErr)
+										}
+										r.persistEscalation(TaskHash(taskText), &taskEsc)
+										if action == escalationHalt {
+											if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
+												return haltErr
+											}
+										}
+										consecutiveNoCommit = 0 // AC-2: reset after handleStuck
+										if r.Metrics != nil {
+											r.Metrics.RecordRetry("stuck")
+										}
 									}
-								}
+								} // end if !envHandled
 							}
 							needsRetry = true // AC1: no commit
 						} else {
 							consecutiveNoCommit = 0
 							prevProgressSnapshot = nil // reset: post-commit state differs from pre-commit
+							// Deterministic: ensure [task:<hash>] marker in commit message.
+							// Executor may forget the marker; amend guarantees ReconcileOnStartup works.
+							if markerErr := r.Git.EnsureTaskMarker(ctx, TaskHash(taskText)); markerErr != nil {
+								log.Warn("ensure task marker failed", "error", markerErr.Error())
+							}
 							log.Info("commit check",
 								"before", cycleStartSHA,
 								"after", headAfter,
@@ -1429,6 +1682,47 @@ func (r *Runner) execute(ctx context.Context) error {
 							executeAttempts++ // AC2: increment counter
 						}
 						if executeAttempts >= r.Cfg.MaxIterations {
+							// Story 24.3: EXHAUSTED trigger (Point B) — diagnostic before gate/error.
+							// Check if dirty files exist (task made progress but couldn't commit).
+							// Note: prevProgressSnapshot is already updated by stuck detection above,
+							// so filesChanged would always be false here. We check len > 0 instead.
+							currentFiles, pfErr := progressFiles(ctx, r.Cfg.ProjectRoot)
+							hasDirtyFiles := pfErr == nil && len(currentFiles) > 0
+							if hasDirtyFiles && !taskEsc.DiagnosticDone {
+								exhaustAction, escErr := r.handleExhausted(ctx, &taskEsc)
+								if escErr != nil {
+									return fmt.Errorf("runner: handle exhausted: %w", escErr)
+								}
+								taskEsc.DiagnosticDone = true
+								r.persistEscalation(TaskHash(taskText), &taskEsc)
+								if r.Metrics != nil {
+									r.Metrics.RecordRetry("exhausted")
+								}
+								switch exhaustAction {
+								case escalationRetry:
+									executeAttempts = 0
+									continue // restart execute retry loop
+								case escalationRewrite:
+									executeAttempts = 0
+									consecutiveNoCommit = 0
+									continue
+								case escalationEpicRegen:
+									// Epic regen overwrites sprint-tasks.md — reset counters for new tasks.
+									executeAttempts = 0
+									consecutiveNoCommit = 0
+									continue
+								case escalationHalt:
+									if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
+										return haltErr
+									}
+									// handleHalt returned nil = retry (gate retry)
+									executeAttempts = 0
+									continue
+
+
+								}
+							}
+
 							log.Error("execute attempts exhausted",
 								"task", taskText,
 								"attempts", fmt.Sprintf("%d", executeAttempts),
@@ -1522,11 +1816,19 @@ func (r *Runner) execute(ctx context.Context) error {
 			} // end if !skipExecutePhase
 			skipExecutePhase = false // reset before review: next iteration re-evaluates based on review outcome
 
+			// Story 26.5: skip review for [skip-review] tasks (env-fix tasks).
+			if HasSkipReview(taskText) {
+				log.Info("review skipped", "reason", "skip-review marker", "task", taskText)
+				_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+				break
+			}
+
 			// DESIGN-4: pass diff stats, gate flag, and hydra state to ReviewFn via RunConfig for model routing
 			// selectReviewModel is called once inside RealReview; we log the inputs here.
 			rc.LastDiffStats = lastDiffStats
 			rc.IsGate = result.OpenTasks[0].HasGate
 			rc.HydraDetected = hydraDetected
+			rc.TaskBaseSHA = taskBaseSHA
 			// Story 9.3: progressive review fields (FR72-FR76)
 			rc.Cycle = reviewCycles + 1
 			rc.MinSeverity = progParams.MinSeverity
@@ -1546,6 +1848,7 @@ func (r *Runner) execute(ctx context.Context) error {
 			log.Info("review session started", "task", taskText, "isGate", fmt.Sprintf("%v", rc.IsGate), "hydra", fmt.Sprintf("%v", hydraDetected))
 			reviewStart := time.Now()
 			rr, err := r.ReviewFn(ctx, rc)
+			rc.ResumeSessionID = "" // clear after use — next review cycle starts fresh
 			reviewElapsed := time.Since(reviewStart)
 
 			// Read compactions before cleanup.
@@ -1642,14 +1945,33 @@ func (r *Runner) execute(ctx context.Context) error {
 				"findings", fmt.Sprintf("%v", len(rr.Findings) > 0),
 			)
 
-			// If review returned non-clean but parsed zero findings, treat as clean.
-			// This happens when review writes findings that don't parse, or when
-			// review-findings.md is empty/missing despite non-zero exit.
+			// Zero parsed findings: distinguish empty file vs unparseable content.
 			if len(rr.Findings) == 0 {
-				log.Info("review returned non-clean but zero findings, accepting as clean",
+				if rr.HasUnparsedContent && rr.SessionID != "" && unparsedRetries < maxUnparsedRetries {
+					// Findings file has text but wrong format — resume review session
+					// to rewrite in correct format.
+					unparsedRetries++
+					log.Warn("review findings unparseable, resuming session to rewrite",
+						"task", taskText,
+						"session_id", rr.SessionID,
+						"retry", fmt.Sprintf("%d/%d", unparsedRetries, maxUnparsedRetries),
+					)
+					_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+					rc.ResumeSessionID = rr.SessionID
+					skipExecutePhase = true
+					continue // retry review with resume
+				}
+				// Empty findings file or max retries exhausted — accept as clean.
+				log.Info("review returned zero parseable findings, accepting as clean",
 					"task", taskText,
+					"had_unparsed", fmt.Sprintf("%v", rr.HasUnparsedContent),
 				)
 				_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+				// Mark task done — review did not mark [x] itself.
+				taskDescFB := taskDescription(taskText)
+				if skipErr := SkipTask(r.TasksFile, taskDescFB); skipErr != nil {
+					log.Warn("fallback mark done warning", "err", skipErr.Error())
+				}
 				break
 			}
 
@@ -1794,64 +2116,50 @@ func (r *Runner) execute(ctx context.Context) error {
 
 			reviewCycles++
 			if reviewCycles >= r.Cfg.MaxReviewIterations {
-				log.Error("review cycles exhausted",
+				// Story 23.5: SPINNING trigger (Point C) — escalation ladder first, gate fallback on halt.
+				log.Error("SPINNING detected",
 					"task", taskText,
 					"cycles", fmt.Sprintf("%d", reviewCycles),
 				)
-				if r.Cfg.GatesEnabled && r.EmergencyGatePromptFn != nil {
-					emergencyText := fmt.Sprintf("review cycles exhausted (%d/%d) for %q",
-						reviewCycles, r.Cfg.MaxReviewIterations, result.OpenTasks[0].Text)
-					if r.Metrics != nil {
-						emergencyText += fmt.Sprintf("\nCost so far: $%.2f", r.Metrics.CumulativeCost())
+
+				spinAction, spinErr := r.handleSpinning(ctx, &taskEsc)
+				if spinErr != nil {
+					return fmt.Errorf("runner: handle spinning: %w", spinErr)
+				}
+				r.persistEscalation(TaskHash(taskText), &taskEsc)
+				if r.Metrics != nil {
+					r.Metrics.RecordRetry("spinning")
+				}
+
+				switch spinAction {
+				case escalationRewrite:
+					// AC-3: reset counters — give rewritten task a fresh start.
+					// reviewCycles reset here; executeAttempts re-initializes each cycle iteration (line 1096).
+					reviewCycles = 0
+					consecutiveNoCommit = 0
+					continue // restart review cycle loop
+
+				case escalationEpicRegen:
+					// Epic regen overwrites sprint-tasks.md — reset counters to give new tasks a chance.
+					reviewCycles = 0
+					consecutiveNoCommit = 0
+					continue // retry with regenerated tasks
+
+				case escalationRetry:
+					continue // retry current task
+
+				case escalationHalt:
+					taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+						StepName: "SPINNING",
+						Action:   fmt.Sprintf("review cycles %d/%d", reviewCycles, r.Cfg.MaxReviewIterations),
+						Result:   "exhausted",
+					})
+					if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
+						return haltErr
 					}
-					gateT0 := time.Now()
-					decision, gateErr := r.EmergencyGatePromptFn(ctx, emergencyText)
-					gateElapsed := time.Since(gateT0)
-					if r.Metrics != nil {
-						r.Metrics.RecordLatency(LatencyBreakdown{GateMs: gateElapsed.Milliseconds()})
-					}
-					if gateErr != nil {
-						if r.Metrics != nil {
-							r.Metrics.RecordError(CategorizeError(gateErr), gateErr.Error())
-						}
-						return fmt.Errorf("runner: emergency gate: %w", gateErr)
-					}
-					r.recordGateDecision(decision.Action, gateElapsed.Milliseconds(), taskText)
-					if decision.Action == config.ActionQuit {
-						return fmt.Errorf("runner: emergency gate: %w", decision)
-					}
-					if decision.Action == config.ActionSkip {
-						taskDesc := taskDescription(result.OpenTasks[0].Text)
-						commitOrphanedFixes(ctx, r.Git, TaskHash(result.OpenTasks[0].Text), log)
-						if err := SkipTask(r.TasksFile, taskDesc); err != nil {
-							return err // SkipTask wraps with "runner: skip task:" prefix
-						}
-						wasSkipped = true
-						break // exit review cycle loop
-					}
-					if decision.Action == config.ActionRetry {
-						reviewCycles = 0
-						if decision.Feedback != "" {
-							taskDesc := taskDescription(result.OpenTasks[0].Text)
-							if err := InjectFeedback(r.TasksFile, taskDesc, decision.Feedback); err != nil {
-								return err // InjectFeedback wraps with "runner: inject feedback:" prefix
-							}
-						}
-						continue // restart review cycle loop
-					}
-				} else {
-					// BUG-2: continue to next task instead of aborting entire run.
-					log.Warn("review cycles exhausted, skipping task",
-						"task", taskText,
-						"cycles", fmt.Sprintf("%d/%d", reviewCycles, r.Cfg.MaxReviewIterations),
-					)
-					if r.Metrics != nil {
-						r.Metrics.RecordError("review_exhaust", fmt.Sprintf("review cycles exhausted (%d/%d) for %q",
-							reviewCycles, r.Cfg.MaxReviewIterations, result.OpenTasks[0].Text))
-						r.Metrics.FinishTask("error", lastKnownSHA)
-					}
-					reviewExhausted = true
-					break // exit review cycle loop, continue to next task
+					// handleHalt returned nil = gate retry — reset review cycles.
+					reviewCycles = 0
+					continue // restart review cycle loop
 				}
 			}
 		}
@@ -1883,6 +2191,9 @@ func (r *Runner) execute(ctx context.Context) error {
 		if snapshotData, snapErr := os.ReadFile(learningsPath); snapErr == nil {
 			learningsSnapshot = string(snapshotData)
 		}
+
+		// AC-7: remove escalation state for completed task.
+		r.removeEscalation(TaskHash(taskText))
 
 		// Story 5.4: increment completion counter after clean review, before gate check.
 		completedTasks++
@@ -2213,7 +2524,7 @@ func Run(ctx context.Context, cfg *config.Config) (*RunMetrics, error) {
 	r := &Runner{
 		Cfg:              cfg,
 		Git:              &ExecGitClient{Dir: cfg.ProjectRoot},
-		TasksFile:        filepath.Join(cfg.ProjectRoot, "sprint-tasks.md"),
+		TasksFile:        filepath.Join(cfg.ProjectRoot, cfg.PlanOutputPath),
 		ReviewFn:         RealReview,
 		SleepFn:          time.Sleep,
 		HeadCheckRetries: headCheckRetries,
@@ -2259,6 +2570,9 @@ func RunReview(ctx context.Context, rc RunConfig) error {
 			"__LEARNINGS_CONTENT__": "",
 			"__SERENA_HINT__":       "",
 			"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
+			"__TASKS_FILE_PATH__":    rc.TasksFile,
+			"__TASK_BASE_SHA__":      rc.TaskBaseSHA,
+			"__FINDINGS_FILE_PATH__": filepath.Join(rc.Cfg.ProjectRoot, "review-findings.md"),
 		},
 	)
 	if err != nil {

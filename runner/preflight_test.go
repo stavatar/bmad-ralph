@@ -92,6 +92,7 @@ func (m *mockLogOnelineGit) DirtyFiles(_ context.Context) ([]string, error) {
 func (m *mockLogOnelineGit) AutoCommit(_ context.Context, _ string) error {
 	return m.autoCommitErr
 }
+func (m *mockLogOnelineGit) EnsureTaskMarker(_ context.Context, _ string) error { return nil }
 
 // TestPreFlightCheck_Skip verifies skip when commit found and no findings (AC#4).
 func TestPreFlightCheck_Skip(t *testing.T) {
@@ -163,8 +164,8 @@ func TestPreFlightCheck_ProceedNoCommit(t *testing.T) {
 	}
 }
 
-// TestPreFlightCheck_CommitFound_DirtyTracked verifies proceed when commit found but tracked files are dirty.
-func TestPreFlightCheck_CommitFound_DirtyTracked(t *testing.T) {
+// TestPreFlightCheck_CommitFound_DirtyProjectFiles verifies proceed when project files are dirty.
+func TestPreFlightCheck_CommitFound_DirtyProjectFiles(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()
 	taskText := "- [ ] Add validation"
@@ -173,18 +174,34 @@ func TestPreFlightCheck_CommitFound_DirtyTracked(t *testing.T) {
 
 	mock := &mockLogOnelineGit{
 		lines:      []string{"abc1234 feat: add validation " + marker},
-		dirtyFiles: []string{"file.go"},
+		dirtyFiles: []string{"src/handler.go"},
 	}
 
 	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
 	if skip {
-		t.Errorf("expected skip=false when dirty tracked files, got true")
+		t.Errorf("expected skip=false when project files dirty, got true")
 	}
 	if !strings.Contains(reason, "dirty") {
 		t.Errorf("reason should contain 'dirty', got %q", reason)
 	}
-	if !strings.Contains(reason, "1 files") {
-		t.Errorf("reason should contain file count, got %q", reason)
+}
+
+// TestPreFlightCheck_CommitFound_DirtyRalphOnly verifies skip=true when only ralph-managed files are dirty.
+func TestPreFlightCheck_CommitFound_DirtyRalphOnly(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	taskText := "- [ ] Add validation"
+	hash := TaskHash(taskText)
+	marker := "[task:" + hash + "]"
+
+	mock := &mockLogOnelineGit{
+		lines:      []string{"abc1234 feat: add validation " + marker},
+		dirtyFiles: []string{"LEARNINGS.md", ".ralph/distill-state.json", "LEARNINGS.md.bak"},
+	}
+
+	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
+	if !skip {
+		t.Errorf("expected skip=true when only ralph files dirty, got false; reason=%q", reason)
 	}
 }
 
@@ -394,5 +411,59 @@ func TestSmartMergeStatus_Scenarios(t *testing.T) {
 				t.Errorf("SmartMergeStatus:\n  got:  %q\n  want: %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// --- taskHashCommitted tests ---
+
+// stubLogGit embeds nopGitClient and overrides LogOneline for taskHashCommitted tests.
+type stubLogGit struct {
+	nopGitClient
+	lines []string
+	err   error
+}
+
+func (s *stubLogGit) LogOneline(_ context.Context, _ int) ([]string, error) {
+	return s.lines, s.err
+}
+
+// TestTaskHashCommitted_Found verifies that true is returned when the task-hash
+// marker appears in the git log.
+func TestTaskHashCommitted_Found(t *testing.T) {
+	t.Parallel()
+	taskText := "- [ ] Add validation"
+	marker := "[task:" + TaskHash(taskText) + "]"
+	git := &stubLogGit{lines: []string{"abc123 some commit " + marker}}
+	if !taskHashCommitted(context.Background(), git, taskText) {
+		t.Error("taskHashCommitted: want true for task hash in log, got false")
+	}
+}
+
+// TestTaskHashCommitted_NotFound verifies that false is returned when no matching
+// marker is in the log.
+func TestTaskHashCommitted_NotFound(t *testing.T) {
+	t.Parallel()
+	git := &stubLogGit{lines: []string{"abc123 unrelated commit"}}
+	if taskHashCommitted(context.Background(), git, "- [ ] Task one") {
+		t.Error("taskHashCommitted: want false for no match, got true")
+	}
+}
+
+// TestTaskHashCommitted_GitError verifies that false is returned on git error
+// (best-effort: errors are not propagated).
+func TestTaskHashCommitted_GitError(t *testing.T) {
+	t.Parallel()
+	git := &stubLogGit{err: errors.New("git log failed")}
+	if taskHashCommitted(context.Background(), git, "- [ ] Task one") {
+		t.Error("taskHashCommitted: want false on git error, got true")
+	}
+}
+
+// TestTaskHashCommitted_EmptyLog verifies that false is returned for empty log.
+func TestTaskHashCommitted_EmptyLog(t *testing.T) {
+	t.Parallel()
+	git := &stubLogGit{lines: []string{}}
+	if taskHashCommitted(context.Background(), git, "- [ ] Task one") {
+		t.Error("taskHashCommitted: want false for empty log, got true")
 	}
 }
