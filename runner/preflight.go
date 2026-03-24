@@ -100,7 +100,7 @@ func PreFlightCheck(ctx context.Context, git GitClient, taskText, projectRoot st
 // Errors from git are treated as "not found" (best-effort).
 func taskHashCommitted(ctx context.Context, git GitClient, taskText string) bool {
 	marker := fmt.Sprintf("[task:%s]", TaskHash(taskText))
-	lines, err := git.LogOneline(ctx, 20)
+	lines, err := git.LogOneline(ctx, 50)
 	if err != nil {
 		return false
 	}
@@ -188,7 +188,6 @@ func ReconcileOnStartup(ctx context.Context, git GitClient, tasksFile, projectRo
 		log.Printf("INFO: reconcile: task has commit, will skip to review: %s (%s)", desc[:min(40, len(desc))], reason)
 	}
 }
-
 
 // SmartMergeStatus preserves [x] status from oldContent when regenerating sprint-tasks.md.
 // Tasks are matched by TaskHash. Non-task lines in newContent pass through unchanged.

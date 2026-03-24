@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,17 +73,19 @@ func TestTaskHash_Determinism(t *testing.T) {
 
 // mockLogOnelineGit implements GitClient for PreFlightCheck tests.
 type mockLogOnelineGit struct {
-	lines        []string
-	err          error
-	dirtyFiles   []string
-	dirtyErr     error
+	lines         []string
+	err           error
+	dirtyFiles    []string
+	dirtyErr      error
 	autoCommitErr error
 }
 
-func (m *mockLogOnelineGit) HealthCheck(_ context.Context) error                        { return nil }
-func (m *mockLogOnelineGit) HeadCommit(_ context.Context) (string, error)               { return "", nil }
-func (m *mockLogOnelineGit) RestoreClean(_ context.Context) error                       { return nil }
-func (m *mockLogOnelineGit) DiffStats(_ context.Context, _, _ string) (*DiffStats, error) { return nil, nil }
+func (m *mockLogOnelineGit) HealthCheck(_ context.Context) error          { return nil }
+func (m *mockLogOnelineGit) HeadCommit(_ context.Context) (string, error) { return "", nil }
+func (m *mockLogOnelineGit) RestoreClean(_ context.Context) error         { return nil }
+func (m *mockLogOnelineGit) DiffStats(_ context.Context, _, _ string) (*DiffStats, error) {
+	return nil, nil
+}
 func (m *mockLogOnelineGit) LogOneline(_ context.Context, _ int) ([]string, error) {
 	return m.lines, m.err
 }
@@ -465,5 +468,61 @@ func TestTaskHashCommitted_EmptyLog(t *testing.T) {
 	git := &stubLogGit{lines: []string{}}
 	if taskHashCommitted(context.Background(), git, "- [ ] Task one") {
 		t.Error("taskHashCommitted: want false for empty log, got true")
+	}
+}
+
+// TestTaskHashCommitted_BeyondOldLimit verifies that taskHashCommitted finds a marker
+// at position 35 (beyond the old 20-entry limit) in a 50-entry log (Story 27.5 AC-3).
+func TestTaskHashCommitted_BeyondOldLimit(t *testing.T) {
+	t.Parallel()
+	taskText := "- [ ] Task for beyond-limit test"
+	marker := fmt.Sprintf("[task:%s]", TaskHash(taskText))
+	lines := make([]string, 50)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("abc%04d commit message %d", i, i)
+	}
+	lines[34] = fmt.Sprintf("def3456 implement thing %s", marker) // position 35 (0-based index 34)
+	git := &stubLogGit{lines: lines}
+	if !taskHashCommitted(context.Background(), git, taskText) {
+		t.Error("taskHashCommitted: want true for marker at position 35 (beyond old 20-limit), got false")
+	}
+}
+
+// TestTaskHashCommitted_Beyond50NotFound verifies that false is returned for a
+// 50-entry log with no matching marker (Story 27.5 AC-4).
+func TestTaskHashCommitted_Beyond50NotFound(t *testing.T) {
+	t.Parallel()
+	lines := make([]string, 50)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("abc%04d unrelated commit %d", i, i)
+	}
+	git := &stubLogGit{lines: lines}
+	if taskHashCommitted(context.Background(), git, "- [ ] Task one") {
+		t.Error("taskHashCommitted: want false for 50 entries with no marker, got true")
+	}
+}
+
+// stubLogGitWithLimit is like stubLogGit but captures the limit parameter.
+type stubLogGitWithLimit struct {
+	nopGitClient
+	lines        []string
+	err          error
+	capturedLimit int
+}
+
+func (s *stubLogGitWithLimit) LogOneline(_ context.Context, n int) ([]string, error) {
+	s.capturedLimit = n
+	return s.lines, s.err
+}
+
+// TestPreFlightCheck_LogOnelineLimit verifies that PreFlightCheck uses LogOneline(ctx, 20),
+// NOT 50 — guard against accidental scope expansion (Story 27.5 AC-6).
+func TestPreFlightCheck_LogOnelineLimit(t *testing.T) {
+	t.Parallel()
+	git := &stubLogGitWithLimit{lines: []string{}}
+	tmpDir := t.TempDir()
+	PreFlightCheck(context.Background(), git, "- [ ] Task one", tmpDir)
+	if git.capturedLimit != 20 {
+		t.Errorf("PreFlightCheck: LogOneline limit = %d, want 20", git.capturedLimit)
 	}
 }
