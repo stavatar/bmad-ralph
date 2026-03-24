@@ -114,6 +114,10 @@ func TestPrompt_Execute_WithFindings(t *testing.T) {
 		{"blocker signal", "[BLOCKER:", true},
 		{"env setup signal", "[ENV_SETUP:", true},
 		{"env blocked signal", "[ENV_BLOCKED:", true},
+		{"findings invalid signal", "[FINDINGS_INVALID:", true},
+		{"findings invalid id format", "id=<N>", true},
+		{"findings invalid finding comment ref", "<!-- finding:N -->", true},
+		{"findings invalid verification warning", "Only use when you have verified", true},
 		// Guardrails
 		{"guardrails section", "Guardrails", true},
 		{"guardrail no destructive", "destructive commands", true},
@@ -1396,9 +1400,15 @@ func TestPrompt_Execute_EnvSetupExamples(t *testing.T) {
 	if !strings.Contains(got, "[ENV_SETUP: description | fix_command]") {
 		t.Error("execute prompt missing ENV_SETUP format template")
 	}
-	// ENV_SETUP is followed by stop instruction
-	if !strings.Contains(got, "Then stop immediately") {
-		t.Error("execute prompt missing stop instruction after ENV_SETUP")
+	// AC-3: 3 ENV_SETUP examples: missing package, tool not in PATH, codegen not run
+	if !strings.Contains(got, "pnpm not found") {
+		t.Error("execute prompt missing ENV_SETUP example: tool not in PATH")
+	}
+	if !strings.Contains(got, "prisma not in PATH") {
+		t.Error("execute prompt missing ENV_SETUP example: missing package")
+	}
+	if !strings.Contains(got, "prisma client not generated") {
+		t.Error("execute prompt missing ENV_SETUP example: codegen not run")
 	}
 }
 
@@ -1420,6 +1430,13 @@ func TestPrompt_Execute_EnvBlockedExamples(t *testing.T) {
 	if !strings.Contains(got, "cannot be auto-fixed") {
 		t.Error("execute prompt missing ENV_BLOCKED auto-fix distinction")
 	}
+	// AC-4: 2 ENV_BLOCKED examples: missing secret/env var, external service down
+	if !strings.Contains(got, "DATABASE_URL env var not set") {
+		t.Error("execute prompt missing ENV_BLOCKED example: missing env var")
+	}
+	if !strings.Contains(got, "redis on port 6379 not responding") {
+		t.Error("execute prompt missing ENV_BLOCKED example: external service down")
+	}
 }
 
 // TestPrompt_Execute_Rule6Updated verifies guardrails contain ENV_SETUP signal reference (AC-2).
@@ -1432,7 +1449,7 @@ func TestPrompt_Execute_Rule6Updated(t *testing.T) {
 		t.Fatalf("AssemblePrompt error: %v", err)
 	}
 
-	// Guardrails rule 4 references ENV_SETUP signal
+	// Guardrails rule references ENV_SETUP signal (AC-2: originally Rule 6, now rule 4 after restructure)
 	if !strings.Contains(got, "signal `[ENV_SETUP]`") {
 		t.Error("execute prompt guardrails missing 'signal `[ENV_SETUP]`' text")
 	}
@@ -1455,6 +1472,10 @@ func TestPrompt_Execute_EnvStopInstruction(t *testing.T) {
 	// Both ENV_SETUP and ENV_BLOCKED are followed by "Then stop immediately"
 	if count := strings.Count(got, "Then stop immediately"); count < 2 {
 		t.Errorf("expected 'Then stop immediately' at least 2 times (for ENV_SETUP and ENV_BLOCKED), got %d", count)
+	}
+	// AC-5: "Do NOT attempt to fix the issue yourself" present for both signals
+	if count := strings.Count(got, "Do NOT attempt to fix the issue yourself"); count < 2 {
+		t.Errorf("expected 'Do NOT attempt to fix the issue yourself' at least 2 times, got %d", count)
 	}
 }
 

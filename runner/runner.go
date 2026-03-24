@@ -2107,6 +2107,11 @@ func (r *Runner) execute(ctx context.Context) error {
 				if err := writeFilteredFindings(rewritePath, rr.Findings); err != nil {
 					return fmt.Errorf("runner: write filtered findings: %w", err)
 				}
+				// Re-number findings after rewrite so <!-- finding:N --> IDs are present
+				// when executor runs — P1 FINDINGS_INVALID markers reference these IDs.
+				if numErr := NumberFindings(rewritePath); numErr != nil {
+					log.Warn("failed to number findings after filter", "error", numErr.Error())
+				}
 
 				// If filtering reduced findings to zero, treat as implicitly clean.
 				// Mark the task done so the outer loop advances; no execute needed.

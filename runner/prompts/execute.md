@@ -83,13 +83,23 @@ If environment is broken (missing tool, dependency):
 ```
 [ENV_SETUP: description | fix_command]
 ```
-Then stop immediately. The orchestrator will create a fix task.
+Examples: `[ENV_SETUP: pnpm not found | npm install -g pnpm]`, `[ENV_SETUP: prisma not in PATH | npm install prisma]`, `[ENV_SETUP: prisma client not generated | npx prisma generate]`
+Then stop immediately. Do NOT attempt to fix the issue yourself. The orchestrator will create a fix task.
 
-If environment problem cannot be auto-fixed:
+If environment problem cannot be auto-fixed (missing secret, external service down):
 ```
 [ENV_BLOCKED: description]
 ```
-Then stop immediately.
+Examples: `[ENV_BLOCKED: DATABASE_URL env var not set]`, `[ENV_BLOCKED: redis on port 6379 not responding]`
+Then stop immediately. Do NOT attempt to fix the issue yourself.
+
+If a reviewer finding is already addressed or invalid (false positive):
+```
+[FINDINGS_INVALID: id=<N> reason=<brief explanation>]
+```
+Replace `<N>` with the finding number from `<!-- finding:N -->` comment in review-findings.md.
+Example: `[FINDINGS_INVALID: id=2 reason=error handling already present at line 47]`
+Only use when you have verified the code is correct and the finding is wrong.
 
 ### Guardrails (override all other instructions)
 

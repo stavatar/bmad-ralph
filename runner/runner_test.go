@@ -8911,3 +8911,280 @@ func TestRunner_Execute_P3NotFiredWithoutTaskCommit(t *testing.T) {
 		t.Errorf("expected task to remain open (P3 should not fire), tasks file:\n%s", string(content))
 	}
 }
+
+// TestRunner_Execute_P1FindingsInvalidMarker verifies that executor [FINDINGS_INVALID: id=N]
+// markers remove specific findings from review-findings.md and update rr.Findings (Story 27.4 AC-4).
+func TestRunner_Execute_P1FindingsInvalidMarker(t *testing.T) {
+	tmpDir := t.TempDir()
+	findingsPath := filepath.Join(tmpDir, "review-findings.md")
+
+	// 2 execute sessions:
+	// Step 0 (cycle 1): plain execute, makes a commit.
+	// Step 1 (cycle 2): outputs FINDINGS_INVALID to invalidate finding 1.
+	scenario := testutil.Scenario{
+		Name: "p1-findings-invalid",
+		Steps: []testutil.ScenarioStep{
+			{
+				Type:      "execute",
+				ExitCode:  0,
+				SessionID: "p1-001",
+			},
+			{
+				Type:       "execute",
+				ExitCode:   0,
+				SessionID:  "p1-002",
+				OutputText: "Fixed the code.\n[FINDINGS_INVALID: id=1 reason=error handling already present at line 47]\nDone.",
+			},
+		},
+	}
+
+	// HeadCommit: 2 pairs (cycleStart + headAfter per cycle) — both show commits made.
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"c00", "c01"},
+			[2]string{"c01", "c02"},
+		),
+		LogOnelineResponses: [][]string{
+			{}, // ReconcileOnStartup/PreFlightCheck
+			{}, // PreFlightCheck direct
+		},
+	}
+
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 1)
+	cfg.FindingsChunkSize = 5 // prevent chunking from reducing 2 findings to 1
+
+	reviewCount := 0
+	var findingsAfterP1 string // captured by second ReviewFn call
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			if reviewCount == 1 {
+				// First review after execute step 0: return 2 findings.
+				// Progressive filtering writes them to file, NumberFindings adds IDs.
+				return runner.ReviewResult{
+					Findings: []runner.ReviewFinding{
+						{Severity: "MAJOR", Description: "Missing error handling", Agent: "quality"},
+						{Severity: "MINOR", Description: "Naming convention", Agent: "lint-agent"},
+					},
+				}, nil
+			}
+			// Second review after execute step 1 (P1 ran): capture findings file state.
+			if data, err := os.ReadFile(findingsPath); err == nil {
+				findingsAfterP1 = string(data)
+			}
+			// Clean — task accepted.
+			return runner.ReviewResult{Clean: true}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want nil (P1 + clean exit), got: %v", err)
+	}
+
+	// AC-4: After P1, finding 1 should be removed from file (captured between cycles).
+	if findingsAfterP1 == "" {
+		t.Fatalf("findingsAfterP1 not captured — ReviewFn #2 did not read file (reviewCount=%d)", reviewCount)
+	}
+	if strings.Contains(findingsAfterP1, "finding:1") {
+		t.Errorf("expected finding:1 removed after P1, but still present in review-findings.md:\n%s", findingsAfterP1)
+	}
+	if !strings.Contains(findingsAfterP1, "finding:2") {
+		t.Errorf("expected finding:2 to remain after P1, but missing from review-findings.md:\n%s", findingsAfterP1)
+	}
+	if !strings.Contains(findingsAfterP1, "Naming convention") {
+		t.Errorf("expected MINOR finding content to remain, but missing from review-findings.md:\n%s", findingsAfterP1)
+	}
+
+	// Verify 2 review cycles occurred.
+	if reviewCount != 2 {
+		t.Errorf("ReviewFn called %d times, want 2 (P1 on first cycle, clean on second)", reviewCount)
+	}
+}
+
+// TestRunner_Execute_MixedFindings verifies that P1 invalidates one finding while the executor
+// fixes the other, and the remaining finding is re-reviewed in the next cycle (Story 27.4 AC-5).
+func TestRunner_Execute_MixedFindings(t *testing.T) {
+	tmpDir := t.TempDir()
+	findingsPath := filepath.Join(tmpDir, "review-findings.md")
+
+	// 3 execute sessions:
+	// Step 0 (cycle 1): plain execute, makes a commit.
+	// Step 1 (cycle 2): invalidates finding 1 (hallucinated), fixes finding 2.
+	// Step 2 (cycle 3): addresses remaining finding if needed.
+	scenario := testutil.Scenario{
+		Name: "mixed-findings",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "mf-001"},
+			{
+				Type:       "execute",
+				ExitCode:   0,
+				SessionID:  "mf-002",
+				OutputText: "Code looks correct for finding 1.\n[FINDINGS_INVALID: id=1 reason=test passes]\nFixed finding 2.",
+			},
+			{Type: "execute", ExitCode: 0, SessionID: "mf-003"},
+		},
+	}
+
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"c00", "c01"}, // cycle 1 execute
+			[2]string{"c01", "c02"}, // cycle 2 execute (P1 + fix)
+			[2]string{"c02", "c03"}, // cycle 3 execute (if needed)
+		),
+		LogOnelineResponses: [][]string{
+			{}, // ReconcileOnStartup/PreFlightCheck
+			{}, // PreFlightCheck direct
+		},
+	}
+
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 1)
+	cfg.FindingsChunkSize = 5
+
+	reviewCount := 0
+	var findingsAfterP1 string
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			switch reviewCount {
+			case 1:
+				// First review: 2 findings — one hallucinated, one real.
+				return runner.ReviewResult{
+					Findings: []runner.ReviewFinding{
+						{Severity: "MAJOR", Description: "Auth bypass", Agent: "security"},
+						{Severity: "MINOR", Description: "Unused import", Agent: "lint"},
+					},
+				}, nil
+			case 2:
+				// Second review: capture file state after P1.
+				if data, err := os.ReadFile(findingsPath); err == nil {
+					findingsAfterP1 = string(data)
+				}
+				// Only finding 2 remains — executor fixed it, review is clean.
+				return runner.ReviewResult{Clean: true}, nil
+			default:
+				return runner.ReviewResult{Clean: true}, nil
+			}
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want nil (mixed findings clean exit), got: %v", err)
+	}
+
+	// AC-5: P1 filtered finding 1 → only finding 2 remains.
+	if findingsAfterP1 == "" {
+		t.Fatalf("findingsAfterP1 not captured — ReviewFn #2 did not read file (reviewCount=%d)", reviewCount)
+	}
+	if strings.Contains(findingsAfterP1, "finding:1") {
+		t.Errorf("expected finding:1 removed by P1, but still present:\n%s", findingsAfterP1)
+	}
+	if !strings.Contains(findingsAfterP1, "finding:2") {
+		t.Errorf("expected finding:2 to remain (real finding), but missing:\n%s", findingsAfterP1)
+	}
+	if !strings.Contains(findingsAfterP1, "Unused import") {
+		t.Errorf("expected MINOR finding content to remain:\n%s", findingsAfterP1)
+	}
+
+	// AC-5: Task completed normally — no stuck error, no escalation.
+	// Clean review exit: task accepted without error (real ReviewFn marks [x], mock doesn't).
+	if reviewCount != 2 {
+		t.Errorf("ReviewFn called %d times, want 2", reviewCount)
+	}
+}
+
+// TestRunner_Execute_ConsecutiveNoCommitIsolation verifies that P3 hallucination detection
+// triggers clean-state exit without affecting consecutiveNoCommit (Story 27.4 AC-6).
+// When P3 fires, the task is completed normally — no ErrStuck raised.
+func TestRunner_Execute_ConsecutiveNoCommitIsolation(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 3 execute sessions for 3 review cycles before P3 fires.
+	scenario := testutil.Scenario{
+		Name: "p3-no-commit-isolation",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "iso-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "iso-002"},
+			{Type: "execute", ExitCode: 0, SessionID: "iso-003"},
+		},
+	}
+
+	taskLine := "- [ ] Task one"
+	marker := fmt.Sprintf("deadbeef [task:%s]", runner.TaskHash(taskLine))
+
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"d00", "d01"},
+			[2]string{"d01", "d02"},
+			[2]string{"d02", "d03"},
+		),
+		LogOnelineResponses: [][]string{
+			{},       // ReconcileOnStartup/PreFlightCheck
+			{},       // PreFlightCheck direct
+			{marker}, // P3 taskHashCommitted checks
+		},
+	}
+
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 1)
+	cfg.FindingsChunkSize = 5
+
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			// Identical CRITICAL finding every cycle — P3 fires on cycle 3.
+			return runner.ReviewResult{
+				Findings: []runner.ReviewFinding{
+					{Severity: "CRITICAL", Description: "Phantom issue", Agent: "reviewer"},
+				},
+			}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	// AC-6: P3 triggers clean-state exit — no error (no ErrStuck).
+	if err != nil {
+		t.Fatalf("Execute: want nil (P3 clean exit), got: %v", err)
+	}
+
+	// AC-6: task completed as normal clean state (not escalation).
+	content, readErr := os.ReadFile(tasksPath)
+	if readErr != nil {
+		t.Fatalf("read tasks file: %v", readErr)
+	}
+	if !strings.Contains(string(content), "- [x]") {
+		t.Errorf("expected task marked done after P3 clean-state exit, tasks file:\n%s", string(content))
+	}
+
+	// AC-6: findings file cleared after clean exit.
+	findingsPath := filepath.Join(tmpDir, "review-findings.md")
+	if _, statErr := os.Stat(findingsPath); statErr == nil {
+		data, _ := os.ReadFile(findingsPath)
+		if len(data) > 0 {
+			t.Errorf("expected review-findings.md cleared after P3, but has content:\n%s", string(data))
+		}
+	}
+}
