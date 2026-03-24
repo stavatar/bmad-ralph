@@ -104,7 +104,7 @@ func TestBuildArgs_AppendSystemPrompt_Nil(t *testing.T) {
 	}
 }
 
-func TestBuildArgs_InjectFeedback_Present(t *testing.T) {
+func TestSessionOptions_InjectFeedback_AppendsFlag(t *testing.T) {
 	feedback := "Review found 2 issues: missing error handling in foo.go"
 	got := buildArgs(Options{
 		Prompt:                     "test",
@@ -130,7 +130,7 @@ func TestBuildArgs_InjectFeedback_Present(t *testing.T) {
 	}
 }
 
-func TestBuildArgs_InjectFeedback_Empty(t *testing.T) {
+func TestSessionOptions_InjectFeedback_Empty_Omitted(t *testing.T) {
 	got := buildArgs(Options{
 		Prompt:                     "test",
 		InjectFeedback:             "",
