@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -95,6 +96,10 @@ var findingSeverityRe = regexp.MustCompile(`(?m)^###\s*\[(\w+)\]\s*(.+)$`)
 // findingAgentRe parses the agent field from a finding block: - **Агент**: <agent_name>
 // Matches Russian field name as specified in the Findings Write output format section of review.md.
 var findingAgentRe = regexp.MustCompile(`(?m)^\s*-\s*\*\*Агент\*\*:\s*(\S+)`)
+
+// findingsInvalidRe matches [FINDINGS_INVALID: id=N ...] markers from executor stdout.
+// Captures the numeric finding ID from the id=N field.
+var findingsInvalidRe = regexp.MustCompile(`\[FINDINGS_INVALID:\s*id=(\d+)[^\]]*\]`)
 
 // ReviewResult holds the outcome of a review step.
 type ReviewResult struct {
@@ -1219,6 +1224,7 @@ func (r *Runner) execute(ctx context.Context) error {
 		lastKnownSHA := ""                // Track last HEAD SHA for FinishTask on error paths (MINOR-2)
 		var lastDiffStats *DiffStats      // DESIGN-4: last execute diff stats for review model selection
 		skipExecutePhase := preFlightSkip // true when commit already exists → skip execute, go to review
+		var rr ReviewResult               // Story 27.3: declared before loop so P1 in execute phase can update rr.Findings
 		for {
 			cycleStart := time.Now() // MINOR-7: track full cycle duration
 
@@ -1464,6 +1470,32 @@ func (r *Runner) execute(ctx context.Context) error {
 								needsRetry = true
 							}
 						}
+
+						// Story 27.3: P1 — parse [FINDINGS_INVALID] markers from executor stdout.
+						invalidIDs := parseInvalidFindingIDs(string(raw.Stdout))
+						if len(invalidIDs) > 0 {
+							findingsPath := filepath.Join(r.Cfg.ProjectRoot, "review-findings.md")
+							remaining, rmErr := RemoveFindings(findingsPath, invalidIDs)
+							if rmErr != nil {
+								log.Warn("failed to remove invalid findings", "error", rmErr.Error())
+							} else {
+								for _, id := range invalidIDs {
+									log.Info("finding filtered by executor",
+										"event", "finding_filtered",
+										"id", fmt.Sprintf("%d", id),
+									)
+								}
+								rr.Findings = remaining
+								if len(remaining) == 0 {
+									log.Info("all findings filtered — task accepted as done",
+										"event", "findings_all_filtered",
+										"task", taskText,
+										"method", "p1",
+									)
+								}
+							}
+						}
+
 						execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
 						if r.Metrics != nil {
 							resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
@@ -1856,7 +1888,8 @@ func (r *Runner) execute(ctx context.Context) error {
 
 			log.Info("review session started", "task", taskText, "isGate", fmt.Sprintf("%v", rc.IsGate), "hydra", fmt.Sprintf("%v", hydraDetected))
 			reviewStart := time.Now()
-			rr, err := r.ReviewFn(ctx, rc)
+			var reviewErr error
+			rr, reviewErr = r.ReviewFn(ctx, rc)
 			rc.ResumeSessionID = "" // clear after use — next review cycle starts fresh
 			reviewElapsed := time.Since(reviewStart)
 
@@ -1866,12 +1899,19 @@ func (r *Runner) execute(ctx context.Context) error {
 			if r.Metrics != nil {
 				r.Metrics.RecordLatency(LatencyBreakdown{ReviewMs: reviewElapsed.Milliseconds()})
 			}
-			if err != nil {
+			if reviewErr != nil {
 				if r.Metrics != nil {
-					r.Metrics.RecordError(CategorizeError(err), err.Error())
+					r.Metrics.RecordError(CategorizeError(reviewErr), reviewErr.Error())
 				}
-				return fmt.Errorf("runner: review: %w", err)
+				return fmt.Errorf("runner: review: %w", reviewErr)
 			}
+
+			// Story 27.3 AC-4: Number findings for P1 executor markers (AD-4).
+			findingsPath := filepath.Join(r.Cfg.ProjectRoot, "review-findings.md")
+			if numErr := NumberFindings(findingsPath); numErr != nil {
+				log.Warn("failed to number findings", "error", numErr.Error())
+			}
+
 			// AC5: record review session cost (tokens + model from RealReview)
 			reviewFillPct := EstimateMaxContextFill(rr.SessionMetrics, DefaultContextWindow)
 			if r.Metrics != nil && rr.SessionMetrics != nil {
@@ -2728,4 +2768,30 @@ func hallucinationHash(findings []ReviewFinding) string {
 	sort.Strings(keys)
 	h := sha256.Sum256([]byte(strings.Join(keys, "\n")))
 	return hex.EncodeToString(h[:8])
+}
+
+// parseInvalidFindingIDs extracts finding IDs from [FINDINGS_INVALID: id=N ...] markers
+// in executor stdout. Returns a sorted, deduplicated slice of IDs, or nil if none found.
+func parseInvalidFindingIDs(stdout string) []int {
+	matches := findingsInvalidRe.FindAllStringSubmatch(stdout, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[int]bool, len(matches))
+	for _, m := range matches {
+		id, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue // malformed — skip
+		}
+		seen[id] = true
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	ids := make([]int, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	return ids
 }
