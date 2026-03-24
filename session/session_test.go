@@ -62,7 +62,30 @@ func runTestHelper(scenario string) {
 	}
 }
 
-// --- Task 9.15-9.16: AppendSystemPrompt flag tests ---
+// --- Test helpers for flag assertions ---
+
+// countFlag counts occurrences of flag in args slice.
+func countFlag(args []string, flag string) int {
+	n := 0
+	for _, a := range args {
+		if a == flag {
+			n++
+		}
+	}
+	return n
+}
+
+// flagValue returns the first value after flag in args, and whether it was found.
+func flagValue(args []string, flag string) (string, bool) {
+	for i, a := range args {
+		if a == flag && i+1 < len(args) {
+			return args[i+1], true
+		}
+	}
+	return "", false
+}
+
+// --- AppendSystemPrompt + InjectFeedback flag tests ---
 
 func TestBuildArgs_AppendSystemPrompt(t *testing.T) {
 	content := "Critical rules content"
@@ -72,21 +95,15 @@ func TestBuildArgs_AppendSystemPrompt(t *testing.T) {
 		DangerouslySkipPermissions: true,
 	})
 
-	foundFlag := false
-	for i, arg := range got {
-		if arg == "--append-system-prompt" {
-			foundFlag = true
-			if i+1 >= len(got) {
-				t.Fatal("--append-system-prompt flag missing value")
-			}
-			if got[i+1] != content {
-				t.Errorf("--append-system-prompt value = %q, want %q", got[i+1], content)
-			}
-			break
-		}
+	val, found := flagValue(got, flagAppendSystemPrompt)
+	if !found {
+		t.Fatalf("expected %s in args: %v", flagAppendSystemPrompt, got)
 	}
-	if !foundFlag {
-		t.Errorf("expected --append-system-prompt flag in args: %v", got)
+	if val != content {
+		t.Errorf("%s value = %q, want %q", flagAppendSystemPrompt, val, content)
+	}
+	if n := countFlag(got, flagAppendSystemPrompt); n != 1 {
+		t.Errorf("%s count = %d, want 1", flagAppendSystemPrompt, n)
 	}
 }
 
@@ -97,10 +114,8 @@ func TestBuildArgs_AppendSystemPrompt_Nil(t *testing.T) {
 		DangerouslySkipPermissions: true,
 	})
 
-	for _, arg := range got {
-		if arg == "--append-system-prompt" {
-			t.Errorf("--append-system-prompt flag should be absent when nil, got args: %v", got)
-		}
+	if n := countFlag(got, flagAppendSystemPrompt); n != 0 {
+		t.Errorf("%s count = %d, want 0 when nil", flagAppendSystemPrompt, n)
 	}
 }
 
@@ -112,21 +127,15 @@ func TestOptions_InjectFeedback_AppendsFlag(t *testing.T) {
 		DangerouslySkipPermissions: true,
 	})
 
-	foundFlag := false
-	for i, arg := range got {
-		if arg == "--append-system-prompt" {
-			foundFlag = true
-			if i+1 >= len(got) {
-				t.Fatal("--append-system-prompt flag missing value")
-			}
-			if got[i+1] != feedback {
-				t.Errorf("--append-system-prompt value = %q, want %q", got[i+1], feedback)
-			}
-			break
-		}
+	val, found := flagValue(got, flagAppendSystemPrompt)
+	if !found {
+		t.Fatalf("expected %s in args: %v", flagAppendSystemPrompt, got)
 	}
-	if !foundFlag {
-		t.Errorf("expected --append-system-prompt flag in args: %v", got)
+	if val != feedback {
+		t.Errorf("%s value = %q, want %q", flagAppendSystemPrompt, val, feedback)
+	}
+	if n := countFlag(got, flagAppendSystemPrompt); n != 1 {
+		t.Errorf("%s count = %d, want 1", flagAppendSystemPrompt, n)
 	}
 }
 
@@ -137,10 +146,33 @@ func TestOptions_InjectFeedback_Empty_Omitted(t *testing.T) {
 		DangerouslySkipPermissions: true,
 	})
 
-	for _, arg := range got {
-		if arg == "--append-system-prompt" {
-			t.Errorf("--append-system-prompt flag should be absent when InjectFeedback is empty, got args: %v", got)
-		}
+	if n := countFlag(got, flagAppendSystemPrompt); n != 0 {
+		t.Errorf("%s count = %d, want 0 when empty", flagAppendSystemPrompt, n)
+	}
+}
+
+func TestOptions_BothAppendAndFeedback_MergedFlag(t *testing.T) {
+	systemPrompt := "Channel 1 rules"
+	feedback := "Review found issues"
+	got := buildArgs(Options{
+		Prompt:                     "test",
+		AppendSystemPrompt:         &systemPrompt,
+		InjectFeedback:             feedback,
+		DangerouslySkipPermissions: true,
+	})
+
+	val, found := flagValue(got, flagAppendSystemPrompt)
+	if !found {
+		t.Fatalf("expected %s in args: %v", flagAppendSystemPrompt, got)
+	}
+	if !strings.Contains(val, systemPrompt) {
+		t.Errorf("%s value = %q, want containing %q", flagAppendSystemPrompt, val, systemPrompt)
+	}
+	if !strings.Contains(val, feedback) {
+		t.Errorf("%s value = %q, want containing %q", flagAppendSystemPrompt, val, feedback)
+	}
+	if n := countFlag(got, flagAppendSystemPrompt); n != 1 {
+		t.Errorf("%s count = %d, want 1 (merged)", flagAppendSystemPrompt, n)
 	}
 }
 

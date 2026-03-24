@@ -51,7 +51,7 @@ type Options struct {
 	Resume                     string  // --resume session_id (empty = omit)
 	DangerouslySkipPermissions bool    // --dangerously-skip-permissions
 	AppendSystemPrompt         *string           // Channel 1 delivery — critical rules via system prompt (nil = omit)
-	InjectFeedback             string            // Reviewer feedback for retry session (empty = omit)
+	InjectFeedback             string            // Reviewer feedback for retry session (empty = omit); merged with AppendSystemPrompt into single --append-system-prompt flag
 	Env                        map[string]string // Extra env vars merged into subprocess environment (nil = no extra vars)
 	AddDirs                    []string          // Additional directories Claude can access via --add-dir (nil = none)
 	AllowedTools               string            // Restrict tool access via --allowed-tools (e.g., "Read Glob Grep"); empty = all tools
@@ -157,12 +157,18 @@ func buildArgs(opts Options) []string {
 		args = append(args, flagSkipPermissions)
 	}
 
+	// Merge AppendSystemPrompt and InjectFeedback into a single --append-system-prompt
+	// flag. CLI behavior for duplicate flags is undefined, so we concatenate both
+	// values with a separator when both are set.
+	var systemPromptParts []string
 	if opts.AppendSystemPrompt != nil {
-		args = append(args, flagAppendSystemPrompt, *opts.AppendSystemPrompt)
+		systemPromptParts = append(systemPromptParts, *opts.AppendSystemPrompt)
 	}
-
 	if opts.InjectFeedback != "" {
-		args = append(args, flagAppendSystemPrompt, opts.InjectFeedback)
+		systemPromptParts = append(systemPromptParts, opts.InjectFeedback)
+	}
+	if len(systemPromptParts) > 0 {
+		args = append(args, flagAppendSystemPrompt, strings.Join(systemPromptParts, "\n\n"))
 	}
 
 	for _, dir := range opts.AddDirs {
