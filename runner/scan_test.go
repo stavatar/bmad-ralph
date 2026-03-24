@@ -566,3 +566,221 @@ func TestReplaceTask_WriteError(t *testing.T) {
 	// Instead, verify the error prefix pattern exists in the code.
 	t.Skip("write error requires OS-level tricks not portable across WSL/NTFS — read error covers wrapping pattern")
 }
+
+// --- Story 26.6: InsertTaskBefore tests ---
+
+// TestInsertTaskBefore_FirstTask verifies inserting before the first task (AC-1, AC-6).
+func TestInsertTaskBefore_FirstTask(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.md")
+	content := "- [ ] first task\n- [ ] second task\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := InsertTaskBefore(path, "first task", "fix-env task")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	data, _ := os.ReadFile(path)
+	got := string(data)
+	if !strings.Contains(got, "- [ ] fix-env task\n- [ ] first task") {
+		t.Errorf("fix task not inserted before first task:\n%s", got)
+	}
+}
+
+// TestInsertTaskBefore_MiddleTask verifies inserting before a middle task (AC-1, AC-6).
+func TestInsertTaskBefore_MiddleTask(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.md")
+	content := "- [ ] first task\n- [ ] middle task\n- [ ] last task\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := InsertTaskBefore(path, "middle task", "fix-env task")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	data, _ := os.ReadFile(path)
+	got := string(data)
+	lines := strings.Split(got, "\n")
+	// Find positions.
+	fixIdx := -1
+	middleIdx := -1
+	for i, line := range lines {
+		if strings.Contains(line, "fix-env task") {
+			fixIdx = i
+		}
+		if strings.Contains(line, "middle task") {
+			middleIdx = i
+		}
+	}
+	if fixIdx == -1 || middleIdx == -1 {
+		t.Fatalf("task lines not found in output:\n%s", got)
+	}
+	if fixIdx != middleIdx-1 {
+		t.Errorf("fix task at line %d, middle task at line %d, want fix immediately before middle", fixIdx, middleIdx)
+	}
+}
+
+// TestInsertTaskBefore_TwoInserts verifies stack behavior — most recent insert closest (AC-4, AC-6).
+func TestInsertTaskBefore_TwoInserts(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.md")
+	content := "- [ ] original task\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := InsertTaskBefore(path, "original task", "fix-1"); err != nil {
+		t.Fatalf("first insert error: %v", err)
+	}
+	if err := InsertTaskBefore(path, "original task", "fix-2"); err != nil {
+		t.Fatalf("second insert error: %v", err)
+	}
+
+	data, _ := os.ReadFile(path)
+	got := string(data)
+	// Expected order: fix-1, fix-2, original
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines, want 3:\n%s", len(lines), got)
+	}
+	if !strings.Contains(lines[0], "fix-1") {
+		t.Errorf("line 0 = %q, want fix-1", lines[0])
+	}
+	if !strings.Contains(lines[1], "fix-2") {
+		t.Errorf("line 1 = %q, want fix-2", lines[1])
+	}
+	if !strings.Contains(lines[2], "original task") {
+		t.Errorf("line 2 = %q, want original task", lines[2])
+	}
+}
+
+// TestInsertTaskBefore_TaskNotFound verifies error when beforeTask not in file (AC-2, AC-6).
+func TestInsertTaskBefore_TaskNotFound(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.md")
+	content := "- [ ] some other task\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := InsertTaskBefore(path, "nonexistent task", "fix task")
+	if err == nil {
+		t.Fatal("expected error for missing task, got nil")
+	}
+	if !strings.Contains(err.Error(), "runner: insert task: task not found") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "runner: insert task: task not found")
+	}
+}
+
+// TestInsertTaskBefore_IndentPreserved verifies indentation is preserved (AC-3, AC-6).
+func TestInsertTaskBefore_IndentPreserved(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.md")
+	content := "## Epic\n  - [ ] indented task\n  - [ ] another task\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := InsertTaskBefore(path, "indented task", "fix task")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	data, _ := os.ReadFile(path)
+	got := string(data)
+	if !strings.Contains(got, "  - [ ] fix task\n  - [ ] indented task") {
+		t.Errorf("indentation not preserved:\n%s", got)
+	}
+}
+
+// TestInsertTaskBefore_FileReadError verifies wrapped error on non-existent file (AC-6).
+func TestInsertTaskBefore_FileReadError(t *testing.T) {
+	err := InsertTaskBefore("/nonexistent/tasks.md", "task", "fix")
+	if err == nil {
+		t.Fatal("expected error for non-existent file, got nil")
+	}
+	if !strings.Contains(err.Error(), "runner: insert task: read:") {
+		t.Errorf("error = %q, want containing %q", err.Error(), "runner: insert task: read:")
+	}
+}
+
+// --- Story 26.5: HasSkipReview tests ---
+
+// TestHasSkipReview covers all parsing scenarios for the [skip-review] marker (AC-1, AC-7).
+func TestHasSkipReview(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{"present", "Install pnpm [skip-review]", true},
+		{"absent", "Implement user auth module", false},
+		{"case sensitive uppercase", "Install pnpm [SKIP-REVIEW]", false},
+		{"case sensitive mixed", "Install pnpm [Skip-Review]", false},
+		{"part of text", "Install pnpm [skip-review] globally", true},
+		{"empty string", "", false},
+		{"marker only", "[skip-review]", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := HasSkipReview(tt.text)
+			if got != tt.want {
+				t.Errorf("HasSkipReview(%q) = %v, want %v", tt.text, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestInsertTaskBefore_ThirdInsertError verifies behavior of three consecutive InsertTaskBefore
+// calls for the same target task (Story 26.6 AC-5).
+// Note: InsertTaskBefore itself has no count limit — the env-fix limit (2) is enforced
+// in checkEnvRecovery (EnvFixCount >= 2). This test verifies that three file-level inserts
+// succeed and produce correct ordering.
+func TestInsertTaskBefore_ThirdInsertError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.md")
+	content := "- [ ] original task\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1st insert.
+	if err := InsertTaskBefore(path, "original task", "fix-1 [skip-review]"); err != nil {
+		t.Fatalf("1st insert error: %v", err)
+	}
+	// 2nd insert.
+	if err := InsertTaskBefore(path, "original task", "fix-2 [skip-review]"); err != nil {
+		t.Fatalf("2nd insert error: %v", err)
+	}
+	// 3rd insert — succeeds at file level (limit is enforced in checkEnvRecovery, not here).
+	if err := InsertTaskBefore(path, "original task", "fix-3 [skip-review]"); err != nil {
+		t.Fatalf("3rd insert error: %v", err)
+	}
+
+	data, _ := os.ReadFile(path)
+	got := string(data)
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("got %d lines, want 4:\n%s", len(lines), got)
+	}
+	// Expected order: fix-1, fix-2, fix-3, original.
+	wantOrder := []string{"fix-1", "fix-2", "fix-3", "original task"}
+	for i, want := range wantOrder {
+		if !strings.Contains(lines[i], want) {
+			t.Errorf("line %d = %q, want containing %q", i, lines[i], want)
+		}
+	}
+	// All inserted tasks must be unchecked "- [ ]".
+	for i := 0; i < 3; i++ {
+		if !strings.HasPrefix(lines[i], "- [ ] ") {
+			t.Errorf("line %d = %q, want prefix '- [ ] ' (unchecked)", i, lines[i])
+		}
+	}
+}

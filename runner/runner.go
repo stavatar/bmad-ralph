@@ -2,7 +2,9 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -194,9 +196,9 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	reviewKnowledge["__LEARNINGS_CONTENT__"] = "" // H7: no self-review of own writes
 
 	reviewReplacements := map[string]string{
-		"__TASK_CONTENT__":    currentTaskText,
-		"__SERENA_HINT__":     rc.SerenaHint,
-		"__AGENT_PROMPTS__":   BuildAgentPromptsContent(),
+		"__TASK_CONTENT__":       currentTaskText,
+		"__SERENA_HINT__":        rc.SerenaHint,
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
 		"__TASKS_FILE_PATH__":    rc.TasksFile,
 		"__TASK_BASE_SHA__":      rc.TaskBaseSHA,
 		"__FINDINGS_FILE_PATH__": filepath.Join(rc.Cfg.ProjectRoot, "review-findings.md"),
@@ -901,28 +903,28 @@ type RunConfig struct {
 type Runner struct {
 	Cfg                   *config.Config
 	Git                   GitClient
-	TasksFile             string                                                                         // path to sprint-tasks.md
-	ReviewFn              ReviewFunc                                                                     // called after each successful execute with commit
-	GatePromptFn          GatePromptFunc                                                                 // called after clean review on [GATE] or checkpoint tasks when gates enabled
-	EmergencyGatePromptFn GatePromptFunc                                                                 // called at execute/review exhaustion when gates enabled (Story 5.5)
-	ResumeExtractFn       ResumeExtractFunc                                                              // called before retry to extract session context
-	DistillFn             DistillFunc                                                                    // called after clean review when budget+cooldown checks pass (Story 6.5a)
-	SerenaSyncFn          func(ctx context.Context, opts SerenaSyncOpts) (*session.SessionResult, error) // called after execute loop when sync enabled and Serena available
-	SleepFn               func(time.Duration)                                                            // injectable sleep for testable backoff
-	HeadCheckRetries      int                                                                            // HEAD polling attempts after session exit (0 = default 1, set to headCheckRetries in NewRunner)
-	Knowledge             KnowledgeWriter                                                                // records execution progress and validates lessons
-	CodeIndexer           CodeIndexerDetector                                                            // detects code indexing tools (Serena MCP)
-	Logger                *RunLogger                                                                     // structured log writer; nil = NopLogger
-	Metrics               *MetricsCollector                                                              // accumulates session metrics; nil = no collection
-	Similarity            *SimilarityDetector                                                            // detects repeating diff patterns; nil = disabled (Story 7.8)
-	RewriteTaskFn         func(ctx context.Context, cfg *config.Config, params RewriteParams) (string, error)   // injectable for testing; nil = RewriteTask
-	ReplaceTaskFn         func(tasksFile, oldText, newText string) error                                        // injectable for testing; nil = ReplaceTask
-	RegenEpicFn           func(ctx context.Context, cfg *config.Config, params RegenEpicParams) (string, error)        // injectable for testing; nil = RegenEpic
+	TasksFile             string                                                                                            // path to sprint-tasks.md
+	ReviewFn              ReviewFunc                                                                                        // called after each successful execute with commit
+	GatePromptFn          GatePromptFunc                                                                                    // called after clean review on [GATE] or checkpoint tasks when gates enabled
+	EmergencyGatePromptFn GatePromptFunc                                                                                    // called at execute/review exhaustion when gates enabled (Story 5.5)
+	ResumeExtractFn       ResumeExtractFunc                                                                                 // called before retry to extract session context
+	DistillFn             DistillFunc                                                                                       // called after clean review when budget+cooldown checks pass (Story 6.5a)
+	SerenaSyncFn          func(ctx context.Context, opts SerenaSyncOpts) (*session.SessionResult, error)                    // called after execute loop when sync enabled and Serena available
+	SleepFn               func(time.Duration)                                                                               // injectable sleep for testable backoff
+	HeadCheckRetries      int                                                                                               // HEAD polling attempts after session exit (0 = default 1, set to headCheckRetries in NewRunner)
+	Knowledge             KnowledgeWriter                                                                                   // records execution progress and validates lessons
+	CodeIndexer           CodeIndexerDetector                                                                               // detects code indexing tools (Serena MCP)
+	Logger                *RunLogger                                                                                        // structured log writer; nil = NopLogger
+	Metrics               *MetricsCollector                                                                                 // accumulates session metrics; nil = no collection
+	Similarity            *SimilarityDetector                                                                               // detects repeating diff patterns; nil = disabled (Story 7.8)
+	RewriteTaskFn         func(ctx context.Context, cfg *config.Config, params RewriteParams) (string, error)               // injectable for testing; nil = RewriteTask
+	ReplaceTaskFn         func(tasksFile, oldText, newText string) error                                                    // injectable for testing; nil = ReplaceTask
+	RegenEpicFn           func(ctx context.Context, cfg *config.Config, params RegenEpicParams) (string, error)             // injectable for testing; nil = RegenEpic
 	RunDiagnosticFn       func(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) // injectable for testing; nil = RunDiagnostic
-	GenerateEnvFixFn      func(ctx context.Context, cfg *config.Config, issue EnvIssue, failedTask string) (string, error)   // injectable for testing; nil = GenerateEnvFixTask
-	epicRegenCount        map[string]int                                                                       // in-memory: max 1 regen per epic per run
-	lastVerifyOutput      string                                                                               // output from last RunVerifyCommand after commit (Story 22.5)
-	nextAppendSysPrompt   string                                                                               // one-shot injection for next session.Execute (Story 23.1)
+	GenerateEnvFixFn      func(ctx context.Context, cfg *config.Config, issue EnvIssue, failedTask string) (string, error)  // injectable for testing; nil = GenerateEnvFixTask
+	epicRegenCount        map[string]int                                                                                    // in-memory: max 1 regen per epic per run
+	lastVerifyOutput      string                                                                                            // output from last RunVerifyCommand after commit (Story 22.5)
+	nextAppendSysPrompt   string                                                                                            // one-shot injection for next session.Execute (Story 23.1)
 }
 
 // logger returns the Runner's logger, falling back to NopLogger when Logger is nil.
@@ -1129,8 +1131,8 @@ func (r *Runner) execute(ctx context.Context) error {
 
 		taskText := result.OpenTasks[0].Text
 		taskStart = time.Now()
-		budgetWarned := false       // Story 7.7: budget warning logged once per task
-		hydraDetected := false      // DESIGN-4: hydra escalation flag, reset per task (AC2)
+		budgetWarned := false                                // Story 7.7: budget warning logged once per task
+		hydraDetected := false                               // DESIGN-4: hydra escalation flag, reset per task (AC2)
 		taskEsc := TaskEscalation{CurrentTaskText: taskText} // Per-task escalation state (Story 22.7)
 
 		// AC-6: recover persisted escalation state after crash.
@@ -1207,13 +1209,15 @@ func (r *Runner) execute(ctx context.Context) error {
 
 		// Review cycle loop: per-task counter, resets when clean (AC3, AC4)
 		reviewCycles := 0
-		reviewFailedCount := 0       // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
-		unparsedRetries := 0         // count of resume retries for unparseable findings format
-		prevFindingsText := ""       // Story 9.3: previous cycle findings for incremental review context
-		wasSkipped := false          // Story 5.5: emergency skip exits without completedTasks++ or gate check
-		reviewExhausted := false     // BUG-2: review exhaust continues to next task instead of aborting
-		lastKnownSHA := ""           // Track last HEAD SHA for FinishTask on error paths (MINOR-2)
-		var lastDiffStats *DiffStats // DESIGN-4: last execute diff stats for review model selection
+		reviewFailedCount := 0            // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
+		unparsedRetries := 0              // count of resume retries for unparseable findings format
+		prevFindingsText := ""            // Story 9.3: previous cycle findings for incremental review context
+		prevFindingsHash := ""            // Story 27.2: P3 hallucination detection — hash of previous cycle findings
+		hallucCount := 0                  // Story 27.2: P3 consecutive identical-findings counter
+		wasSkipped := false               // Story 5.5: emergency skip exits without completedTasks++ or gate check
+		reviewExhausted := false          // BUG-2: review exhaust continues to next task instead of aborting
+		lastKnownSHA := ""                // Track last HEAD SHA for FinishTask on error paths (MINOR-2)
+		var lastDiffStats *DiffStats      // DESIGN-4: last execute diff stats for review model selection
 		skipExecutePhase := preFlightSkip // true when commit already exists → skip execute, go to review
 		for {
 			cycleStart := time.Now() // MINOR-7: track full cycle duration
@@ -1441,7 +1445,7 @@ func (r *Runner) execute(ctx context.Context) error {
 							if reason := ParseBlocker(string(raw.Stdout)); reason != "" {
 								taskEsc.BlockerReason = reason
 								log.Warn("BLOCKER detected", "task", taskText, "reason", reason)
-							taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+								taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
 									StepName: "BLOCKER", Action: "epic regen", Result: "blocker: " + reason,
 								})
 								action, blockerErr := r.handleEpicRegen(ctx, &taskEsc)
@@ -1589,6 +1593,8 @@ func (r *Runner) execute(ctx context.Context) error {
 											}
 										}
 										consecutiveNoCommit = 0 // AC-2: reset after handleStuck
+										prevFindingsHash = ""   // Story 27.2: reset P3 state
+										hallucCount = 0
 										if r.Metrics != nil {
 											r.Metrics.RecordRetry("stuck")
 										}
@@ -1705,11 +1711,15 @@ func (r *Runner) execute(ctx context.Context) error {
 								case escalationRewrite:
 									executeAttempts = 0
 									consecutiveNoCommit = 0
+									prevFindingsHash = ""
+									hallucCount = 0 // Story 27.2: reset P3 state
 									continue
 								case escalationEpicRegen:
 									// Epic regen overwrites sprint-tasks.md — reset counters for new tasks.
 									executeAttempts = 0
 									consecutiveNoCommit = 0
+									prevFindingsHash = ""
+									hallucCount = 0 // Story 27.2: reset P3 state
 									continue
 								case escalationHalt:
 									if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
@@ -1718,7 +1728,6 @@ func (r *Runner) execute(ctx context.Context) error {
 									// handleHalt returned nil = retry (gate retry)
 									executeAttempts = 0
 									continue
-
 
 								}
 							}
@@ -1894,6 +1903,34 @@ func (r *Runner) execute(ctx context.Context) error {
 				}
 				return budgetErr
 			}
+			// Story 27.2: P3 hallucination detection (AD-2, AD-3).
+			// When identical findings are returned across 3 consecutive cycles for a committed task,
+			// treat the task as clean - the reviewer is hallucinating the same issues.
+			// NOTE: rr.Findings here is unfiltered (FilterBySeverity runs later at ~line 1990);
+			// prevFindingsHash is updated with filtered findings at end of cycle. This asymmetry
+			// is deliberate: detect repeated reviewer responses before progressive filtering
+			// changes the visible set.
+			if len(rr.Findings) > 0 {
+				currentHash := hallucinationHash(rr.Findings)
+				if currentHash == prevFindingsHash && prevFindingsHash != "" &&
+					taskHashCommitted(ctx, r.Git, taskText) {
+					hallucCount++
+					if hallucCount >= 2 {
+						log.Warn("hallucination detected: findings unchanged",
+							"event", "hallucination_detected",
+							"task", taskText,
+							"method", "p3",
+							"findings_count", fmt.Sprintf("%d", len(rr.Findings)),
+							"hash", currentHash,
+							"hallucinationCount", fmt.Sprintf("%d", hallucCount),
+						)
+						rr.Findings = nil // trigger existing clean-state exit (lines ~1964-1975)
+					}
+				} else {
+					hallucCount = 0
+				}
+			}
+
 			if rr.Clean {
 				if r.Metrics != nil {
 					r.Metrics.RecordFindingsCycle(0)
@@ -2112,6 +2149,7 @@ func (r *Runner) execute(ctx context.Context) error {
 					fmt.Fprintf(&fb, "### [%s] %s\n", f.Severity, f.Description)
 				}
 				prevFindingsText = fb.String()
+				prevFindingsHash = hallucinationHash(rr.Findings) // Story 27.2: update for next cycle
 			}
 
 			reviewCycles++
@@ -2137,13 +2175,17 @@ func (r *Runner) execute(ctx context.Context) error {
 					// reviewCycles reset here; executeAttempts re-initializes each cycle iteration (line 1096).
 					reviewCycles = 0
 					consecutiveNoCommit = 0
-					continue // restart review cycle loop
+					prevFindingsHash = ""
+					hallucCount = 0 // Story 27.2: reset P3 state
+					continue        // restart review cycle loop
 
 				case escalationEpicRegen:
 					// Epic regen overwrites sprint-tasks.md — reset counters to give new tasks a chance.
 					reviewCycles = 0
 					consecutiveNoCommit = 0
-					continue // retry with regenerated tasks
+					prevFindingsHash = ""
+					hallucCount = 0 // Story 27.2: reset P3 state
+					continue        // retry with regenerated tasks
 
 				case escalationRetry:
 					continue // retry current task
@@ -2564,12 +2606,12 @@ func RunReview(ctx context.Context, rc RunConfig) error {
 		reviewTemplate,
 		config.TemplateData{},
 		map[string]string{
-			"__TASK_CONTENT__":      "review stub",
-			"__TASK_HASH__":         TaskHash("review stub"),
-			"__RALPH_KNOWLEDGE__":   "",
-			"__LEARNINGS_CONTENT__": "",
-			"__SERENA_HINT__":       "",
-			"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
+			"__TASK_CONTENT__":       "review stub",
+			"__TASK_HASH__":          TaskHash("review stub"),
+			"__RALPH_KNOWLEDGE__":    "",
+			"__LEARNINGS_CONTENT__":  "",
+			"__SERENA_HINT__":        "",
+			"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
 			"__TASKS_FILE_PATH__":    rc.TasksFile,
 			"__TASK_BASE_SHA__":      rc.TaskBaseSHA,
 			"__FINDINGS_FILE_PATH__": filepath.Join(rc.Cfg.ProjectRoot, "review-findings.md"),
@@ -2672,4 +2714,18 @@ func filesChanged(prev, current []string) bool {
 		}
 	}
 	return false
+}
+
+// hallucinationHash computes an order-independent 16-hex-char fingerprint of a findings slice.
+// Only Severity, Description, and Agent are included; File and Line are intentionally excluded
+// because a reviewer may report slightly different positions for the same logical issue.
+// Story 27.2: used by P3 hallucination detection in the review loop.
+func hallucinationHash(findings []ReviewFinding) string {
+	keys := make([]string, len(findings))
+	for i, f := range findings {
+		keys[i] = f.Severity + "||" + f.Description + "||" + f.Agent
+	}
+	sort.Strings(keys)
+	h := sha256.Sum256([]byte(strings.Join(keys, "\n")))
+	return hex.EncodeToString(h[:8])
 }

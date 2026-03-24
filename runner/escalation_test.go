@@ -4,13 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bmad-ralph/bmad-ralph/config"
+	"github.com/bmad-ralph/bmad-ralph/session"
 )
 
 // TestParseBlocker covers all parsing scenarios for the BLOCKER protocol (AC-1, AC-2, AC-5).
@@ -82,6 +86,155 @@ func TestParseBlocker(t *testing.T) {
 	}
 }
 
+// TestParseEnvSetup covers all parsing scenarios for the ENV_SETUP protocol (AC-1, AC-2, AC-5, AC-6, AC-7).
+func TestParseEnvSetup(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      string
+		wantDesc   string
+		wantFixCmd string
+	}{
+		{
+			"valid signal",
+			"Some output\n[ENV_SETUP: missing pnpm | npm install -g pnpm]\nMore output",
+			"missing pnpm",
+			"npm install -g pnpm",
+		},
+		{
+			"no signal",
+			"Regular session output with no env_setup signal",
+			"",
+			"",
+		},
+		{
+			"multiple signals first match",
+			"[ENV_SETUP: first desc | first cmd] then [ENV_SETUP: second desc | second cmd]",
+			"first desc",
+			"first cmd",
+		},
+		{
+			"case insensitive lowercase",
+			"[env_setup: missing tool | apt install tool]",
+			"missing tool",
+			"apt install tool",
+		},
+		{
+			"case insensitive mixed",
+			"[Env_Setup: Mixed Case | some cmd]",
+			"Mixed Case",
+			"some cmd",
+		},
+		{
+			"whitespace trimming",
+			"[ENV_SETUP:   extra spaces   |   cmd spaces   ]",
+			"extra spaces",
+			"cmd spaces",
+		},
+		{
+			"no pipe - description only",
+			"[ENV_SETUP: no fix command available]",
+			"no fix command available",
+			"",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotDesc, gotCmd := ParseEnvSetup(tt.input)
+			if gotDesc != tt.wantDesc {
+				t.Errorf("ParseEnvSetup(%q) desc = %q, want %q", tt.input, gotDesc, tt.wantDesc)
+			}
+			if gotCmd != tt.wantFixCmd {
+				t.Errorf("ParseEnvSetup(%q) fixCmd = %q, want %q", tt.input, gotCmd, tt.wantFixCmd)
+			}
+		})
+	}
+}
+
+// TestParseEnvSetup_PipeInFixCmd verifies that pipes in fix command are preserved (AC-5).
+func TestParseEnvSetup_PipeInFixCmd(t *testing.T) {
+	input := "[ENV_SETUP: missing pnpm | npm install -g pnpm | --force]"
+	wantDesc := "missing pnpm"
+	wantCmd := "npm install -g pnpm | --force"
+
+	gotDesc, gotCmd := ParseEnvSetup(input)
+	if gotDesc != wantDesc {
+		t.Errorf("ParseEnvSetup pipe-in-fixcmd desc = %q, want %q", gotDesc, wantDesc)
+	}
+	if gotCmd != wantCmd {
+		t.Errorf("ParseEnvSetup pipe-in-fixcmd fixCmd = %q, want %q", gotCmd, wantCmd)
+	}
+}
+
+// TestParseEnvSetup_EmptyFields verifies parsing with empty description and fixCmd (AC-7).
+func TestParseEnvSetup_EmptyFields(t *testing.T) {
+	input := "[ENV_SETUP: | ]"
+	wantDesc := ""
+	wantCmd := ""
+
+	gotDesc, gotCmd := ParseEnvSetup(input)
+	if gotDesc != wantDesc {
+		t.Errorf("ParseEnvSetup empty fields desc = %q, want %q", gotDesc, wantDesc)
+	}
+	if gotCmd != wantCmd {
+		t.Errorf("ParseEnvSetup empty fields fixCmd = %q, want %q", gotCmd, wantCmd)
+	}
+}
+
+// TestParseEnvBlocked covers all parsing scenarios for the ENV_BLOCKED protocol (AC-3, AC-4, AC-6, AC-7).
+func TestParseEnvBlocked(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			"valid signal",
+			"Some output\n[ENV_BLOCKED: Docker daemon not running]\nMore output",
+			"Docker daemon not running",
+		},
+		{
+			"no signal",
+			"Regular session output with no env_blocked signal",
+			"",
+		},
+		{
+			"multiple signals first match",
+			"[ENV_BLOCKED: first issue] then [ENV_BLOCKED: second issue]",
+			"first issue",
+		},
+		{
+			"case insensitive lowercase",
+			"[env_blocked: missing service]",
+			"missing service",
+		},
+		{
+			"case insensitive mixed",
+			"[Env_Blocked: Mixed Case Issue]",
+			"Mixed Case Issue",
+		},
+		{
+			"whitespace trimming",
+			"[ENV_BLOCKED:   extra spaces   ]",
+			"extra spaces",
+		},
+		{
+			"empty description",
+			"[ENV_BLOCKED: ]",
+			"",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ParseEnvBlocked(tt.input)
+			if got != tt.want {
+				t.Errorf("ParseEnvBlocked(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
 // TestEscalationAction_Constants verifies all 4 constants are distinct and non-zero (AC-1, AC-7).
 func TestEscalationAction_Constants(t *testing.T) {
 	tests := []struct {
@@ -91,7 +244,7 @@ func TestEscalationAction_Constants(t *testing.T) {
 		{"escalationRetry", escalationRetry},
 		{"escalationRewrite", escalationRewrite},
 		{"escalationEpicRegen", escalationEpicRegen},
-		{"escalationSkip", escalationSkip},
+		{"escalationHalt", escalationHalt},
 	}
 
 	seen := make(map[escalationAction]string)
@@ -128,6 +281,9 @@ func TestTaskEscalation_ZeroValue(t *testing.T) {
 	}
 	if te.OriginalTaskBackup != "" {
 		t.Errorf("OriginalTaskBackup = %q, want empty", te.OriginalTaskBackup)
+	}
+	if te.CurrentTaskText != "" {
+		t.Errorf("CurrentTaskText = %q, want empty", te.CurrentTaskText)
 	}
 }
 
@@ -257,35 +413,9 @@ func TestRunVerifyCommand_InvalidProjectRoot(t *testing.T) {
 	}
 }
 
-// TestRunner_HandleStubs verifies remaining 4 handler stubs return (escalationRetry, nil) (AC-4, AC-5, AC-7).
-// handleStuck is tested separately (Story 23.1) since it has real implementation.
-func TestRunner_HandleStubs(t *testing.T) {
-	r := &Runner{}
-	ctx := context.Background()
-	te := &TaskEscalation{}
-
-	tests := []struct {
-		name string
-		fn   func(context.Context, *TaskEscalation) (escalationAction, error)
-	}{
-		{"handleExhausted", r.handleExhausted},
-		{"handleSpinning", r.handleSpinning},
-		{"handleRewrite", r.handleRewrite},
-		{"handleEpicRegen", r.handleEpicRegen},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			action, err := tt.fn(ctx, te)
-			if err != nil {
-				t.Fatalf("%s returned error: %v", tt.name, err)
-			}
-			if action != escalationRetry {
-				t.Errorf("%s returned action %d, want escalationRetry (%d)", tt.name, action, escalationRetry)
-			}
-		})
-	}
-}
+// TestRunner_HandleStubs removed — all handler stubs now have full implementations:
+// handleStuck (Story 23.1), handleRewrite/handleSpinning (Story 23.4),
+// handleEpicRegen (Story 24.5), handleExhausted (Story 24.3).
 
 // TestRegenEpic_TemplateParses verifies embedded regen-epic.md is a valid Go template (AC-7).
 func TestRegenEpic_TemplateParses(t *testing.T) {
@@ -462,7 +592,7 @@ func TestRewriteTask_TemplateParses(t *testing.T) {
 		HasFileTree:     true,
 	}
 	replacements := map[string]string{
-		"__TASK_TEXT__":      "implement auth",
+		"__TASK_TEXT__":     "implement auth",
 		"__VERIFY_OUTPUT__": "FAIL: test_login",
 		"__FILE_TREE__":     "src/auth.go\nsrc/main.go",
 		"__LEARNINGS__":     "always check imports",
@@ -493,7 +623,7 @@ func TestRewriteTask_PromptContainsTask(t *testing.T) {
 func TestRewriteTask_PromptContainsErrors(t *testing.T) {
 	td := config.TemplateData{HasVerifyOutput: true, HasLearnings: false, HasFileTree: false}
 	replacements := map[string]string{
-		"__TASK_TEXT__":      "fix login",
+		"__TASK_TEXT__":     "fix login",
 		"__VERIFY_OUTPUT__": "FAIL: TestLogin expected 200 got 401",
 	}
 	prompt, err := config.AssemblePrompt(rewriteTemplate, td, replacements)
@@ -531,7 +661,7 @@ func TestRewriteTask_ConditionalSections(t *testing.T) {
 	// With all optional sections
 	td2 := config.TemplateData{HasVerifyOutput: true, HasLearnings: true, HasFileTree: true}
 	replacements2 := map[string]string{
-		"__TASK_TEXT__":      "task",
+		"__TASK_TEXT__":     "task",
 		"__VERIFY_OUTPUT__": "FAIL: broken test",
 		"__LEARNINGS__":     "lesson learned",
 		"__FILE_TREE__":     "src/main.go",
@@ -638,7 +768,7 @@ func TestRunDiagnostic_TemplateParses(t *testing.T) {
 		HasDirtyFiles:   true,
 	}
 	replacements := map[string]string{
-		"__TASK_TEXT__":      "implement login",
+		"__TASK_TEXT__":     "implement login",
 		"__VERIFY_OUTPUT__": "FAIL: test_auth",
 		"__FILE_TREE__":     "src/auth.go",
 		"__LEARNINGS__":     "check imports",
@@ -780,7 +910,7 @@ func TestRunDiagnostic_ConditionalSections(t *testing.T) {
 	// With all optional sections
 	td2 := config.TemplateData{HasVerifyOutput: true, HasLearnings: true, HasFileTree: true, HasDirtyFiles: true}
 	replacements2 := map[string]string{
-		"__TASK_TEXT__":      "task",
+		"__TASK_TEXT__":     "task",
 		"__VERIFY_OUTPUT__": "test errors here",
 		"__LEARNINGS__":     "learned something",
 		"__FILE_TREE__":     "file-tree.txt",
@@ -916,16 +1046,26 @@ func TestHandleStuck_RetriesIncrement(t *testing.T) {
 
 // TestHandleStuck_EscalatesToRewrite verifies ErrorInjectionRetries>=2 escalates to handleRewrite (AC-3).
 func TestHandleStuck_EscalatesToRewrite(t *testing.T) {
-	r := &Runner{Cfg: &config.Config{}}
-	te := &TaskEscalation{ErrorInjectionRetries: 2}
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: t.TempDir(),
+		},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
+			return "rewritten", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error {
+			return nil
+		},
+	}
+	te := &TaskEscalation{ErrorInjectionRetries: 2, CurrentTaskText: "stuck task"}
 
 	action, err := r.handleStuck(context.Background(), te)
 	if err != nil {
 		t.Fatalf("handleStuck returned error: %v", err)
 	}
-	// handleRewrite is still a stub returning escalationRetry.
-	if action != escalationRetry {
-		t.Errorf("action = %d, want escalationRetry (delegated to handleRewrite)", action)
+	// handleRewrite succeeds → escalationRewrite.
+	if action != escalationRewrite {
+		t.Errorf("action = %d, want escalationRewrite (%d)", action, escalationRewrite)
 	}
 	// ErrorInjectionRetries should NOT be incremented (delegation path).
 	if te.ErrorInjectionRetries != 2 {
@@ -935,16 +1075,28 @@ func TestHandleStuck_EscalatesToRewrite(t *testing.T) {
 
 // TestHandleStuck_M2FastPath verifies WasRewritten=true escalates directly to handleEpicRegen (AC-4).
 func TestHandleStuck_M2FastPath(t *testing.T) {
-	r := &Runner{Cfg: &config.Config{}}
-	te := &TaskEscalation{WasRewritten: true}
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] stuck task\n"), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+			return "- [ ] Regenerated task", nil
+		},
+	}
+	te := &TaskEscalation{WasRewritten: true, CurrentTaskText: "stuck task"}
 
 	action, err := r.handleStuck(context.Background(), te)
 	if err != nil {
 		t.Fatalf("handleStuck returned error: %v", err)
 	}
-	// handleEpicRegen is still a stub returning escalationRetry.
-	if action != escalationRetry {
-		t.Errorf("action = %d, want escalationRetry (delegated to handleEpicRegen)", action)
+	// handleEpicRegen delegates to RegenEpicFn → returns escalationEpicRegen.
+	if action != escalationEpicRegen {
+		t.Errorf("action = %d, want escalationEpicRegen (delegated to handleEpicRegen)", action)
 	}
 	// ErrorInjectionRetries should NOT be incremented (M-2 fast path skips Step 1).
 	if te.ErrorInjectionRetries != 0 {
@@ -974,18 +1126,2182 @@ func TestHandleStuck_EmptyVerifyCommand(t *testing.T) {
 
 // TestHandleStuck_M2BeforeRetryCheck verifies M-2 takes priority over ErrorInjectionRetries>=2 (AC-4).
 func TestHandleStuck_M2BeforeRetryCheck(t *testing.T) {
-	r := &Runner{Cfg: &config.Config{}}
-	te := &TaskEscalation{WasRewritten: true, ErrorInjectionRetries: 5}
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] priority task\n"), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+			return "- [ ] New task", nil
+		},
+	}
+	te := &TaskEscalation{WasRewritten: true, ErrorInjectionRetries: 5, CurrentTaskText: "priority task"}
 
 	action, err := r.handleStuck(context.Background(), te)
 	if err != nil {
 		t.Fatalf("handleStuck returned error: %v", err)
 	}
-	if action != escalationRetry {
-		t.Errorf("action = %d, want escalationRetry", action)
+	if action != escalationEpicRegen {
+		t.Errorf("action = %d, want escalationEpicRegen", action)
 	}
 	// M-2 fast path should NOT increment retries.
 	if te.ErrorInjectionRetries != 5 {
 		t.Errorf("ErrorInjectionRetries = %d, want 5 (unchanged)", te.ErrorInjectionRetries)
+	}
+}
+
+// --- Story 24.6: retryEscalationCall tests ---
+
+// retryTrackingSleep records sleep durations for escalation retry tests.
+type retryTrackingSleep struct {
+	count     int
+	durations []time.Duration
+}
+
+func (ts *retryTrackingSleep) fn(d time.Duration) {
+	ts.count++
+	ts.durations = append(ts.durations, d)
+}
+
+func TestRetryEscalationCall_Scenarios(t *testing.T) {
+	tests := []struct {
+		name       string
+		failCount  int // how many times fn fails before succeeding
+		wantErr    bool
+		wantSleeps int
+	}{
+		{
+			name:       "first attempt succeeds",
+			failCount:  0,
+			wantErr:    false,
+			wantSleeps: 0,
+		},
+		{
+			name:       "retry succeeds",
+			failCount:  1,
+			wantErr:    false,
+			wantSleeps: 1,
+		},
+		{
+			name:       "both fail",
+			failCount:  2,
+			wantErr:    true,
+			wantSleeps: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := &retryTrackingSleep{}
+			r := &Runner{
+				Cfg:     &config.Config{},
+				SleepFn: ts.fn,
+			}
+
+			callCount := 0
+			fn := func() error {
+				callCount++
+				if callCount <= tc.failCount {
+					return errors.New("model unavailable")
+				}
+				return nil
+			}
+
+			err := r.retryEscalationCall(context.Background(), "test-step", fn)
+
+			if tc.wantErr && err == nil {
+				t.Fatal("want error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("want nil, got error: %v", err)
+			}
+			if ts.count != tc.wantSleeps {
+				t.Errorf("sleep count = %d, want %d", ts.count, tc.wantSleeps)
+			}
+		})
+	}
+}
+
+// TestRetryEscalationCall_BackoffDuration verifies 5s backoff duration (AC-1).
+func TestRetryEscalationCall_BackoffDuration(t *testing.T) {
+	ts := &retryTrackingSleep{}
+	r := &Runner{
+		Cfg:     &config.Config{},
+		SleepFn: ts.fn,
+	}
+
+	callCount := 0
+	fn := func() error {
+		callCount++
+		if callCount == 1 {
+			return errors.New("fail once")
+		}
+		return nil
+	}
+
+	err := r.retryEscalationCall(context.Background(), "backoff-test", fn)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(ts.durations) != 1 {
+		t.Fatalf("sleep durations count = %d, want 1", len(ts.durations))
+	}
+	if ts.durations[0] != 5*time.Second {
+		t.Errorf("backoff duration = %v, want %v", ts.durations[0], 5*time.Second)
+	}
+}
+
+// TestRetryEscalationCall_ContextCancelled verifies no retry on cancelled context (AC-1).
+func TestRetryEscalationCall_ContextCancelled(t *testing.T) {
+	ts := &retryTrackingSleep{}
+	r := &Runner{
+		Cfg:     &config.Config{},
+		SleepFn: ts.fn,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	callCount := 0
+	fn := func() error {
+		callCount++
+		if callCount == 1 {
+			cancel() // cancel context after first failure
+			return errors.New("fail")
+		}
+		return nil
+	}
+
+	err := r.retryEscalationCall(ctx, "cancel-test", fn)
+	if err == nil {
+		t.Fatal("want error, got nil")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("want context.Canceled, got: %v", err)
+	}
+	if ts.count != 0 {
+		t.Errorf("sleep count = %d, want 0 (no sleep on context cancel)", ts.count)
+	}
+	if callCount != 1 {
+		t.Errorf("call count = %d, want 1 (no retry on context cancel)", callCount)
+	}
+}
+
+// TestRetryEscalationCall_BothFailReturnsLastError verifies the last error is returned.
+func TestRetryEscalationCall_BothFailReturnsLastError(t *testing.T) {
+	ts := &retryTrackingSleep{}
+	r := &Runner{
+		Cfg:     &config.Config{},
+		SleepFn: ts.fn,
+	}
+
+	callCount := 0
+	fn := func() error {
+		callCount++
+		return fmt.Errorf("attempt %d failed", callCount)
+	}
+
+	err := r.retryEscalationCall(context.Background(), "last-error", fn)
+	if err == nil {
+		t.Fatal("want error, got nil")
+	}
+	if !strings.Contains(err.Error(), "attempt 2 failed") {
+		t.Errorf("want last error 'attempt 2 failed', got: %v", err)
+	}
+}
+
+// --- Story 23.4: handleRewrite + handleSpinning tests ---
+
+// TestHandleRewrite_Scenarios tests handleRewrite success and failure paths (AC-1, AC-3, AC-4, AC-7).
+func TestHandleRewrite_Scenarios(t *testing.T) {
+	tests := []struct {
+		name          string
+		rewriteErr    error
+		replaceErr    error
+		wantAction    escalationAction
+		wantRewritten bool
+	}{
+		{
+			name:          "success",
+			wantAction:    escalationRewrite,
+			wantRewritten: true,
+		},
+		{
+			name:          "rewrite task fails",
+			rewriteErr:    errors.New("model unavailable"),
+			wantAction:    escalationEpicRegen, // handleEpicRegen returns escalationEpicRegen
+			wantRewritten: false,
+		},
+		{
+			name:          "replace task fails",
+			replaceErr:    errors.New("task not found in file"),
+			wantAction:    escalationEpicRegen, // handleEpicRegen returns escalationEpicRegen
+			wantRewritten: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var rewriteCallCount, replaceCallCount int
+			tmpDir := t.TempDir()
+			tasksFile := filepath.Join(tmpDir, "tasks.md")
+			if err := os.WriteFile(tasksFile, []byte("- [ ] original task text\n"), 0644); err != nil {
+				t.Fatalf("write tasks file: %v", err)
+			}
+
+			r := &Runner{
+				Cfg: &config.Config{
+					ProjectRoot: tmpDir,
+				},
+				TasksFile: tasksFile,
+				RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+					return "- [ ] Regenerated task", nil
+				},
+				RewriteTaskFn: func(_ context.Context, _ *config.Config, params RewriteParams) (string, error) {
+					rewriteCallCount++
+					if params.TaskText != "original task text" {
+						t.Errorf("RewriteParams.TaskText = %q, want %q", params.TaskText, "original task text")
+					}
+					if tc.rewriteErr != nil {
+						return "", tc.rewriteErr
+					}
+					return "rewritten task text", nil
+				},
+				ReplaceTaskFn: func(_, oldText, newText string) error {
+					replaceCallCount++
+					if oldText != "original task text" {
+						t.Errorf("ReplaceTask oldText = %q, want %q", oldText, "original task text")
+					}
+					if newText != "rewritten task text" {
+						t.Errorf("ReplaceTask newText = %q, want %q", newText, "rewritten task text")
+					}
+					return tc.replaceErr
+				},
+			}
+
+			te := &TaskEscalation{CurrentTaskText: "original task text"}
+			action, err := r.handleRewrite(context.Background(), te)
+			if err != nil {
+				t.Fatalf("handleRewrite returned error: %v", err)
+			}
+			if action != tc.wantAction {
+				t.Errorf("action = %d, want %d", action, tc.wantAction)
+			}
+			if te.WasRewritten != tc.wantRewritten {
+				t.Errorf("WasRewritten = %v, want %v", te.WasRewritten, tc.wantRewritten)
+			}
+
+			// Verify RewriteTask always called.
+			if rewriteCallCount != 1 {
+				t.Errorf("rewriteCallCount = %d, want 1", rewriteCallCount)
+			}
+
+			// ReplaceTask only called if RewriteTask succeeds.
+			wantReplaceCount := 1
+			if tc.rewriteErr != nil {
+				wantReplaceCount = 0
+			}
+			if replaceCallCount != wantReplaceCount {
+				t.Errorf("replaceCallCount = %d, want %d", replaceCallCount, wantReplaceCount)
+			}
+		})
+	}
+}
+
+// TestHandleRewrite_GathersContext verifies RunVerifyCommand, getFileTree, getLearningsContent
+// are called and their results passed to RewriteParams (AC-1, AC-7).
+func TestHandleRewrite_GathersContext(t *testing.T) {
+	dir := t.TempDir()
+	// Create LEARNINGS.md so getLearningsContent finds it.
+	learningsPath := filepath.Join(dir, "LEARNINGS.md")
+	if err := os.WriteFile(learningsPath, []byte("lesson one"), 0644); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	var capturedParams RewriteParams
+	r := &Runner{
+		Cfg: &config.Config{
+			VerifyCommand: "echo verify-output-here",
+			ProjectRoot:   dir,
+		},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, params RewriteParams) (string, error) {
+			capturedParams = params
+			return "new text", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error {
+			return nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "test task"}
+	action, err := r.handleRewrite(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleRewrite returned error: %v", err)
+	}
+	if action != escalationRewrite {
+		t.Errorf("action = %d, want escalationRewrite (%d)", action, escalationRewrite)
+	}
+
+	// Verify task text passed through.
+	if capturedParams.TaskText != "test task" {
+		t.Errorf("TaskText = %q, want %q", capturedParams.TaskText, "test task")
+	}
+	// Verify verify output captured.
+	if !strings.Contains(capturedParams.VerifyOutput, "verify-output-here") {
+		t.Errorf("VerifyOutput = %q, want to contain %q", capturedParams.VerifyOutput, "verify-output-here")
+	}
+	// Verify learnings captured.
+	if !strings.Contains(capturedParams.Learnings, "lesson one") {
+		t.Errorf("Learnings = %q, want to contain %q", capturedParams.Learnings, "lesson one")
+	}
+}
+
+// TestHandleSpinning_Routing verifies routing based on WasRewritten (AC-5, AC-6, AC-7).
+func TestHandleSpinning_Routing(t *testing.T) {
+	tests := []struct {
+		name         string
+		wasRewritten bool
+		wantAction   escalationAction
+	}{
+		{
+			name:         "not rewritten routes to handleRewrite",
+			wasRewritten: false,
+			wantAction:   escalationRewrite, // handleRewrite succeeds → escalationRewrite
+		},
+		{
+			name:         "already rewritten routes to handleEpicRegen",
+			wasRewritten: true,
+			wantAction:   escalationEpicRegen, // handleEpicRegen returns escalationEpicRegen
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tasksFile := filepath.Join(tmpDir, "tasks.md")
+			if err := os.WriteFile(tasksFile, []byte("- [ ] some task\n"), 0644); err != nil {
+				t.Fatalf("write tasks file: %v", err)
+			}
+
+			r := &Runner{
+				Cfg: &config.Config{
+					ProjectRoot: tmpDir,
+				},
+				TasksFile: tasksFile,
+				RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+					return "- [ ] Regenerated task", nil
+				},
+				RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
+					return "new text", nil
+				},
+				ReplaceTaskFn: func(_, _, _ string) error {
+					return nil
+				},
+			}
+
+			te := &TaskEscalation{
+				WasRewritten:    tc.wasRewritten,
+				CurrentTaskText: "some task",
+			}
+			action, err := r.handleSpinning(context.Background(), te)
+			if err != nil {
+				t.Fatalf("handleSpinning returned error: %v", err)
+			}
+			if action != tc.wantAction {
+				t.Errorf("action = %d, want %d", action, tc.wantAction)
+			}
+		})
+	}
+}
+
+// TestHandleSpinning_NotRewritten_SetsWasRewritten verifies that going through handleRewrite
+// via handleSpinning sets WasRewritten=true on success (AC-5).
+func TestHandleSpinning_NotRewritten_SetsWasRewritten(t *testing.T) {
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: t.TempDir(),
+		},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
+			return "new", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error {
+			return nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "task"}
+	_, err := r.handleSpinning(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleSpinning returned error: %v", err)
+	}
+	if !te.WasRewritten {
+		t.Error("WasRewritten should be true after successful handleRewrite via handleSpinning")
+	}
+}
+
+// --- Story 24.5: handleEpicRegen tests ---
+
+const multiEpicTasks = `## Epic: auth
+- [x] Implement login endpoint
+- [x] Add JWT token generation
+- [ ] Add password reset flow
+- [ ] Add email verification
+
+## Epic: payments
+- [ ] Integrate Stripe API
+- [ ] Add webhook handler
+`
+
+const singleEpicTasks = `- [x] Setup project
+- [x] Add database schema
+- [ ] Implement API endpoints
+- [ ] Write tests
+`
+
+// TestExtractEpicID_Scenarios verifies epicID extraction from tasks content (AC-1).
+func TestExtractEpicID_Scenarios(t *testing.T) {
+	tests := []struct {
+		name            string
+		content         string
+		taskText        string
+		wantID          string
+		wantErr         bool
+		wantErrContains string
+	}{
+		{
+			name:     "multi-epic finds correct epic",
+			content:  multiEpicTasks,
+			taskText: "Add password reset flow",
+			wantID:   "auth",
+		},
+		{
+			name:     "multi-epic finds second epic",
+			content:  multiEpicTasks,
+			taskText: "Integrate Stripe API",
+			wantID:   "payments",
+		},
+		{
+			name:     "single-epic returns default",
+			content:  singleEpicTasks,
+			taskText: "Implement API endpoints",
+			wantID:   "default",
+		},
+		{
+			name:            "task not found in any epic",
+			content:         multiEpicTasks,
+			taskText:        "nonexistent task",
+			wantErr:         true,
+			wantErrContains: "cannot determine epic ID",
+		},
+		{
+			name:            "task not found in single-epic",
+			content:         singleEpicTasks,
+			taskText:        "nonexistent task",
+			wantErr:         true,
+			wantErrContains: "cannot determine epic ID",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := extractEpicID(tc.content, tc.taskText)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Errorf("error = %q, want to contain %q", err.Error(), tc.wantErrContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if id != tc.wantID {
+				t.Errorf("epicID = %q, want %q", id, tc.wantID)
+			}
+		})
+	}
+}
+
+// TestExtractEpicSection_Scenarios verifies epic section extraction (AC-3).
+func TestExtractEpicSection_Scenarios(t *testing.T) {
+	tests := []struct {
+		name            string
+		content         string
+		epicID          string
+		wantDesc        string
+		wantCompleted   string
+		wantErr         bool
+		wantErrContains string
+	}{
+		{
+			name:          "extracts auth epic",
+			content:       multiEpicTasks,
+			epicID:        "auth",
+			wantDesc:      "auth",
+			wantCompleted: "- [x] Implement login endpoint\n- [x] Add JWT token generation",
+		},
+		{
+			name:          "payments epic has no completed",
+			content:       multiEpicTasks,
+			epicID:        "payments",
+			wantDesc:      "payments",
+			wantCompleted: "",
+		},
+		{
+			name:            "epic not found",
+			content:         multiEpicTasks,
+			epicID:          "nonexistent",
+			wantErr:         true,
+			wantErrContains: "epic \"nonexistent\" not found",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			desc, completed, err := extractEpicSection(tc.content, tc.epicID)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Errorf("error = %q, want to contain %q", err.Error(), tc.wantErrContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if desc != tc.wantDesc {
+				t.Errorf("epicDesc = %q, want %q", desc, tc.wantDesc)
+			}
+			if completed != tc.wantCompleted {
+				t.Errorf("completedTasks = %q, want %q", completed, tc.wantCompleted)
+			}
+		})
+	}
+}
+
+// TestReplaceEpicOpenTasks_Scenarios verifies open task replacement preserves completed (AC-3).
+func TestReplaceEpicOpenTasks_Scenarios(t *testing.T) {
+	tests := []struct {
+		name            string
+		content         string
+		epicID          string
+		newTasks        string
+		wantContains    []string
+		wantNotContains []string
+	}{
+		{
+			name:     "replaces open tasks in auth epic",
+			content:  multiEpicTasks,
+			epicID:   "auth",
+			newTasks: "- [ ] New auth task 1\n- [ ] New auth task 2",
+			wantContains: []string{
+				"- [x] Implement login endpoint",
+				"- [x] Add JWT token generation",
+				"- [ ] New auth task 1",
+				"- [ ] New auth task 2",
+				"## Epic: payments",
+				"- [ ] Integrate Stripe API",
+			},
+			wantNotContains: []string{
+				"Add password reset flow",
+				"Add email verification",
+			},
+		},
+		{
+			name:     "replaces open tasks in last epic (payments)",
+			content:  multiEpicTasks,
+			epicID:   "payments",
+			newTasks: "- [ ] New payment task",
+			wantContains: []string{
+				"## Epic: auth",
+				"- [ ] Add password reset flow",
+				"- [ ] New payment task",
+			},
+			wantNotContains: []string{
+				"Integrate Stripe API",
+				"Add webhook handler",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			result := replaceEpicOpenTasks(tc.content, tc.epicID, tc.newTasks)
+			for _, want := range tc.wantContains {
+				if !strings.Contains(result, want) {
+					t.Errorf("result missing %q\ngot:\n%s", want, result)
+				}
+			}
+			for _, notWant := range tc.wantNotContains {
+				if strings.Contains(result, notWant) {
+					t.Errorf("result should not contain %q\ngot:\n%s", notWant, result)
+				}
+			}
+		})
+	}
+}
+
+// TestHandleEpicRegen_Scenarios is a table-driven test covering handleEpicRegen
+// success, counter, max reached, regen error, and file overwrite (AC-1 through AC-7).
+func TestHandleEpicRegen_Scenarios(t *testing.T) {
+	tests := []struct {
+		name                string
+		tasksContent        string
+		taskText            string
+		presetCount         map[string]int
+		regenResult         string
+		regenErr            error
+		wantAction          escalationAction
+		wantErr             bool
+		wantErrContains     string
+		wantFileContains    []string
+		wantFileNotContains []string
+		wantCount           int // expected epicRegenCount for the relevant epicID after call
+	}{
+		{
+			name:         "multi-epic success overwrites open tasks",
+			tasksContent: multiEpicTasks,
+			taskText:     "Add password reset flow",
+			regenResult:  "- [ ] Redesigned auth flow\n- [ ] Add OAuth support",
+			wantAction:   escalationEpicRegen,
+			wantFileContains: []string{
+				"- [x] Implement login endpoint",
+				"- [x] Add JWT token generation",
+				"- [ ] Redesigned auth flow",
+				"- [ ] Add OAuth support",
+				"## Epic: payments",
+			},
+			wantFileNotContains: []string{
+				"Add password reset flow",
+				"Add email verification",
+			},
+			wantCount: 1,
+		},
+		{
+			name:         "single-epic (default) success",
+			tasksContent: singleEpicTasks,
+			taskText:     "Implement API endpoints",
+			regenResult:  "- [ ] New endpoint task",
+			wantAction:   escalationEpicRegen,
+			wantFileContains: []string{
+				"- [x] Setup project",
+				"- [x] Add database schema",
+				"- [ ] New endpoint task",
+			},
+			wantFileNotContains: []string{
+				"Implement API endpoints",
+				"Write tests",
+			},
+			wantCount: 1,
+		},
+		{
+			name:         "max reached returns halt",
+			tasksContent: multiEpicTasks,
+			taskText:     "Add password reset flow",
+			presetCount:  map[string]int{"auth": 1},
+			wantAction:   escalationHalt,
+			wantCount:    1, // unchanged
+		},
+		{
+			name:         "regen error returns halt",
+			tasksContent: multiEpicTasks,
+			taskText:     "Add password reset flow",
+			regenErr:     errors.New("model unavailable"),
+			wantAction:   escalationHalt,
+			wantCount:    0, // not incremented on error
+		},
+		{
+			name:         "empty regen result returns halt",
+			tasksContent: multiEpicTasks,
+			taskText:     "Add password reset flow",
+			regenResult:  "",
+			wantAction:   escalationHalt,
+			wantCount:    0,
+		},
+		{
+			name:         "task not found returns halt",
+			tasksContent: multiEpicTasks,
+			taskText:     "nonexistent task",
+			wantAction:   escalationHalt,
+			wantCount:    0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tasksFile := filepath.Join(tmpDir, "tasks.md")
+			if err := os.WriteFile(tasksFile, []byte(tc.tasksContent), 0644); err != nil {
+				t.Fatalf("write tasks file: %v", err)
+			}
+
+			var regenCallCount int
+			r := &Runner{
+				Cfg:            &config.Config{ProjectRoot: tmpDir},
+				TasksFile:      tasksFile,
+				epicRegenCount: tc.presetCount,
+				RegenEpicFn: func(_ context.Context, _ *config.Config, params RegenEpicParams) (string, error) {
+					regenCallCount++
+					if params.FailedTask != tc.taskText {
+						t.Errorf("FailedTask = %q, want %q", params.FailedTask, tc.taskText)
+					}
+					return tc.regenResult, tc.regenErr
+				},
+			}
+
+			te := &TaskEscalation{CurrentTaskText: tc.taskText}
+			action, err := r.handleEpicRegen(context.Background(), te)
+
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if tc.wantErrContains != "" && !strings.Contains(err.Error(), tc.wantErrContains) {
+					t.Errorf("error = %q, want to contain %q", err.Error(), tc.wantErrContains)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if action != tc.wantAction {
+				t.Errorf("action = %d, want %d", action, tc.wantAction)
+			}
+
+			// Check file contents for success cases.
+			if len(tc.wantFileContains) > 0 || len(tc.wantFileNotContains) > 0 {
+				data, readErr := os.ReadFile(tasksFile)
+				if readErr != nil {
+					t.Fatalf("read tasks file after regen: %v", readErr)
+				}
+				result := string(data)
+				for _, want := range tc.wantFileContains {
+					if !strings.Contains(result, want) {
+						t.Errorf("file missing %q\ngot:\n%s", want, result)
+					}
+				}
+				for _, notWant := range tc.wantFileNotContains {
+					if strings.Contains(result, notWant) {
+						t.Errorf("file should not contain %q\ngot:\n%s", notWant, result)
+					}
+				}
+			}
+
+			// Check counter.
+			epicID := "default"
+			if strings.Contains(tc.tasksContent, "## Epic:") {
+				id, _ := extractEpicID(tc.tasksContent, tc.taskText)
+				if id != "" {
+					epicID = id
+				}
+			}
+			gotCount := 0
+			if r.epicRegenCount != nil {
+				gotCount = r.epicRegenCount[epicID]
+			}
+			if gotCount != tc.wantCount {
+				t.Errorf("epicRegenCount[%q] = %d, want %d", epicID, gotCount, tc.wantCount)
+			}
+
+			// Verify RegenEpic NOT called when max reached or task not found.
+			if tc.presetCount != nil || tc.taskText == "nonexistent task" {
+				if tc.presetCount != nil && regenCallCount != 0 {
+					t.Errorf("RegenEpicFn called %d times, want 0 (max reached)", regenCallCount)
+				}
+			}
+		})
+	}
+}
+
+// TestHandleEpicRegen_ReadError verifies read failure returns error (AC-7).
+func TestHandleEpicRegen_ReadError(t *testing.T) {
+	r := &Runner{
+		Cfg:       &config.Config{},
+		TasksFile: filepath.Join(t.TempDir(), "nonexistent.md"),
+	}
+	te := &TaskEscalation{CurrentTaskText: "some task"}
+
+	action, err := r.handleEpicRegen(context.Background(), te)
+	if err == nil {
+		t.Fatal("expected error for nonexistent tasks file, got nil")
+	}
+	if !strings.Contains(err.Error(), "runner: epic regen: read tasks") {
+		t.Errorf("error = %q, want to contain %q", err.Error(), "runner: epic regen: read tasks")
+	}
+	if action != escalationHalt {
+		t.Errorf("action = %d, want escalationHalt", action)
+	}
+}
+
+// TestHandleEpicRegen_PreservesCompleted verifies completed tasks survive regen (AC-3).
+func TestHandleEpicRegen_PreservesCompleted(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte(multiEpicTasks), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, params RegenEpicParams) (string, error) {
+			// Verify completed tasks passed to RegenEpic.
+			if !strings.Contains(params.CompletedTasks, "Implement login endpoint") {
+				t.Errorf("CompletedTasks missing 'Implement login endpoint', got: %q", params.CompletedTasks)
+			}
+			if !strings.Contains(params.CompletedTasks, "Add JWT token generation") {
+				t.Errorf("CompletedTasks missing 'Add JWT token generation', got: %q", params.CompletedTasks)
+			}
+			return "- [ ] New auth task", nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "Add password reset flow"}
+	action, err := r.handleEpicRegen(context.Background(), te)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if action != escalationEpicRegen {
+		t.Errorf("action = %d, want escalationEpicRegen", action)
+	}
+
+	// Verify file preserves completed tasks.
+	data, _ := os.ReadFile(tasksFile)
+	result := string(data)
+	if !strings.Contains(result, "- [x] Implement login endpoint") {
+		t.Errorf("file missing completed task 'Implement login endpoint'\ngot:\n%s", result)
+	}
+	if !strings.Contains(result, "- [x] Add JWT token generation") {
+		t.Errorf("file missing completed task 'Add JWT token generation'\ngot:\n%s", result)
+	}
+}
+
+// TestHandleEpicRegen_BlockerReason verifies BlockerReason passed as FailureReason (AC-2).
+func TestHandleEpicRegen_BlockerReason(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte(singleEpicTasks), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+
+	var capturedReason string
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, params RegenEpicParams) (string, error) {
+			capturedReason = params.FailureReason
+			return "- [ ] Fixed task", nil
+		},
+	}
+
+	te := &TaskEscalation{
+		CurrentTaskText: "Implement API endpoints",
+		BlockerReason:   "missing database migration",
+	}
+	_, err := r.handleEpicRegen(context.Background(), te)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if capturedReason != "missing database migration" {
+		t.Errorf("FailureReason = %q, want %q", capturedReason, "missing database migration")
+	}
+}
+
+// TestHandleEpicRegen_DefaultFailureReason verifies default reason when no BlockerReason.
+func TestHandleEpicRegen_DefaultFailureReason(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte(singleEpicTasks), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+
+	var capturedReason string
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, params RegenEpicParams) (string, error) {
+			capturedReason = params.FailureReason
+			return "- [ ] Fixed task", nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "Implement API endpoints"}
+	_, err := r.handleEpicRegen(context.Background(), te)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if capturedReason != "task stuck after rewrite attempt" {
+		t.Errorf("FailureReason = %q, want %q", capturedReason, "task stuck after rewrite attempt")
+	}
+}
+
+// --- handleExhausted tests (Story 24.3) ---
+
+// exhaustedGitClient implements GitClient for handleExhausted tests.
+// Returns configurable dirty files.
+type exhaustedGitClient struct {
+	nopGitClient
+	dirty    []string
+	dirtyErr error
+}
+
+func (g *exhaustedGitClient) DirtyFiles(_ context.Context) ([]string, error) {
+	return g.dirty, g.dirtyErr
+}
+
+// TestHandleExhausted_Scenarios is a table-driven test covering diagnostic action routing,
+// M-1 continue limit, API error, and unknown action (AC-2, AC-3, AC-4, AC-6, AC-7).
+func TestHandleExhausted_Scenarios(t *testing.T) {
+	tests := []struct {
+		name                   string
+		diagResult             *DiagnosticResult
+		diagErr                error
+		continueCount          int // initial DiagnosticContinueCount
+		wantAction             escalationAction
+		wantContinueCountAfter int
+		wantRewriteCalled      bool
+		wantEpicRegenCalled    bool
+	}{
+		{
+			name:                   "continue under limit",
+			diagResult:             &DiagnosticResult{Action: "continue", Reason: "making progress"},
+			continueCount:          0,
+			wantAction:             escalationRetry,
+			wantContinueCountAfter: 1,
+		},
+		{
+			name:                   "continue at M-1 limit forces rewrite",
+			diagResult:             &DiagnosticResult{Action: "continue", Reason: "making progress"},
+			continueCount:          1,
+			wantAction:             escalationRewrite, // forced to rewrite
+			wantContinueCountAfter: 1,                 // not incremented
+			wantRewriteCalled:      true,
+		},
+		{
+			name:              "rewrite action",
+			diagResult:        &DiagnosticResult{Action: "rewrite", Reason: "approach wrong"},
+			wantAction:        escalationRewrite,
+			wantRewriteCalled: true,
+		},
+		{
+			name:                "prerequisite action",
+			diagResult:          &DiagnosticResult{Action: "prerequisite", Reason: "missing dependency"},
+			wantAction:          escalationHalt, // handleEpicRegen with no TasksFile → fails → escalationHalt
+			wantEpicRegenCalled: true,
+		},
+		{
+			name:              "API error falls back to rewrite",
+			diagErr:           errors.New("API timeout"),
+			wantAction:        escalationRewrite,
+			wantRewriteCalled: true,
+		},
+		{
+			name:              "unknown action falls back to rewrite",
+			diagResult:        &DiagnosticResult{Action: "unknown_action", Reason: "test"},
+			wantAction:        escalationRewrite,
+			wantRewriteCalled: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tasksPath := filepath.Join(tmpDir, "sprint-tasks.md")
+			tasksContent := "## Epic: test\n- [ ] Test task\n"
+			if err := os.WriteFile(tasksPath, []byte(tasksContent), 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			rewriteCalled := false
+			epicRegenCalled := false
+
+			r := &Runner{
+				Cfg: &config.Config{
+					ProjectRoot: tmpDir,
+				},
+				Git:       &exhaustedGitClient{dirty: []string{"main.go"}},
+				TasksFile: tasksPath,
+				RunDiagnosticFn: func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+					return tt.diagResult, tt.diagErr
+				},
+				RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
+					rewriteCalled = true
+					return "rewritten task", nil
+				},
+				ReplaceTaskFn: func(_, _, _ string) error {
+					return nil
+				},
+				RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+					epicRegenCalled = true
+					return "", errors.New("regen unavailable")
+				},
+			}
+
+			te := &TaskEscalation{
+				CurrentTaskText:         "Test task",
+				DiagnosticContinueCount: tt.continueCount,
+			}
+
+			action, err := r.handleExhausted(context.Background(), te)
+			if err != nil {
+				t.Fatalf("handleExhausted returned error: %v", err)
+			}
+			if action != tt.wantAction {
+				t.Errorf("action = %d, want %d", action, tt.wantAction)
+			}
+			if te.DiagnosticContinueCount != tt.wantContinueCountAfter {
+				t.Errorf("DiagnosticContinueCount = %d, want %d", te.DiagnosticContinueCount, tt.wantContinueCountAfter)
+			}
+			if rewriteCalled != tt.wantRewriteCalled {
+				t.Errorf("rewriteCalled = %v, want %v", rewriteCalled, tt.wantRewriteCalled)
+			}
+			if epicRegenCalled != tt.wantEpicRegenCalled {
+				t.Errorf("epicRegenCalled = %v, want %v", epicRegenCalled, tt.wantEpicRegenCalled)
+			}
+		})
+	}
+}
+
+// TestHandleExhausted_NoVerifyCommand verifies that when VerifyCommand is empty,
+// RunDiagnostic receives empty VerifyOutput (AC-5).
+func TestHandleExhausted_NoVerifyCommand(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	var capturedParams DiagnosticParams
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:   tmpDir,
+			VerifyCommand: "", // empty — no verify command configured
+		},
+		Git: &exhaustedGitClient{dirty: []string{"file.go"}},
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, params DiagnosticParams) (*DiagnosticResult, error) {
+			capturedParams = params
+			return &DiagnosticResult{Action: "continue", Reason: "test"}, nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "Some task"}
+	action, err := r.handleExhausted(context.Background(), te)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (%d)", action, escalationRetry)
+	}
+	if capturedParams.VerifyOutput != "" {
+		t.Errorf("VerifyOutput = %q, want empty (no verify command)", capturedParams.VerifyOutput)
+	}
+	if capturedParams.TaskText != "Some task" {
+		t.Errorf("TaskText = %q, want %q", capturedParams.TaskText, "Some task")
+	}
+}
+
+// --- Story 25.5: Step 5 Halt + Diagnostic Bundle + Human Gate + Persistence ---
+
+// TestDiagnosticBundle_ContainsAllFields verifies bundle has task, verify output, history, learnings (AC-1).
+func TestDiagnosticBundle_ContainsAllFields(t *testing.T) {
+	dir := t.TempDir()
+	learningsPath := filepath.Join(dir, "LEARNINGS.md")
+	if err := os.WriteFile(learningsPath, []byte("lesson one\nlesson two"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg := &config.Config{
+		VerifyCommand: "echo verify-output-test",
+		ProjectRoot:   dir,
+	}
+	taskEsc := &TaskEscalation{
+		CurrentTaskText: "Implement auth flow",
+		EscalationHistory: []EscalationStep{
+			{StepName: "STUCK", Action: "error injection x3", Result: "no progress"},
+			{StepName: "SPINNING", Action: "review cycles 3/3", Result: "exhausted"},
+		},
+	}
+
+	bundle := buildDiagnosticBundle(context.Background(), cfg, taskEsc)
+
+	if bundle.TaskText != "Implement auth flow" {
+		t.Errorf("TaskText = %q, want %q", bundle.TaskText, "Implement auth flow")
+	}
+	if !strings.Contains(bundle.VerifyOutput, "verify-output-test") {
+		t.Errorf("VerifyOutput = %q, want to contain %q", bundle.VerifyOutput, "verify-output-test")
+	}
+	if !strings.Contains(bundle.LearningsExcerpt, "lesson one") {
+		t.Errorf("LearningsExcerpt = %q, want to contain %q", bundle.LearningsExcerpt, "lesson one")
+	}
+	if len(bundle.EscalationHistory) != 2 {
+		t.Fatalf("EscalationHistory len = %d, want 2", len(bundle.EscalationHistory))
+	}
+	if bundle.EscalationHistory[0].StepName != "STUCK" {
+		t.Errorf("EscalationHistory[0].StepName = %q, want %q", bundle.EscalationHistory[0].StepName, "STUCK")
+	}
+	if bundle.EscalationHistory[1].StepName != "SPINNING" {
+		t.Errorf("EscalationHistory[1].StepName = %q, want %q", bundle.EscalationHistory[1].StepName, "SPINNING")
+	}
+}
+
+// TestFormatDiagnosticBundle_ContainsAllSections verifies formatted output includes all sections (AC-3).
+func TestFormatDiagnosticBundle_ContainsAllSections(t *testing.T) {
+	bundle := DiagnosticBundle{
+		TaskText:         "Build REST API",
+		VerifyOutput:     "FAIL: TestLogin",
+		LearningsExcerpt: "always validate input",
+		EscalationHistory: []EscalationStep{
+			{StepName: "STUCK", Action: "injection", Result: "no progress"},
+		},
+		AffectedEpics: []string{"epic-auth", "epic-api"},
+	}
+
+	text := formatDiagnosticBundle(bundle)
+
+	checks := []struct {
+		name   string
+		substr string
+	}{
+		{"header", "ESCALATION EXHAUSTED"},
+		{"task text", "Build REST API"},
+		{"verify output", "FAIL: TestLogin"},
+		{"learnings", "always validate input"},
+		{"history header", "Escalation History"},
+		{"history step", "STUCK"},
+		{"affected epics header", "Affected Epics"},
+		{"affected epic 1", "epic-auth"},
+		{"affected epic 2", "epic-api"},
+		{"retry option", "[R]etry"},
+		{"edit option", "[E]dit"},
+		{"stop option", "[S]top"},
+	}
+
+	for _, c := range checks {
+		if !strings.Contains(text, c.substr) {
+			t.Errorf("%s: formatted text missing %q", c.name, c.substr)
+		}
+	}
+}
+
+// TestHandleHalt_Interactive_GateShown verifies gate is shown with diagnostic bundle (AC-3).
+func TestHandleHalt_Interactive_GateShown(t *testing.T) {
+	var capturedText string
+	r := &Runner{
+		Cfg: &config.Config{
+			GatesEnabled: true,
+			ProjectRoot:  t.TempDir(),
+		},
+		EmergencyGatePromptFn: func(_ context.Context, text string) (*config.GateDecision, error) {
+			capturedText = text
+			return &config.GateDecision{Action: config.ActionQuit}, nil
+		},
+	}
+
+	taskEsc := &TaskEscalation{
+		CurrentTaskText: "test task halt",
+		EscalationHistory: []EscalationStep{
+			{StepName: "STUCK", Action: "test", Result: "failed"},
+		},
+	}
+
+	err := r.handleHalt(context.Background(), taskEsc)
+	if err == nil {
+		t.Fatal("expected error from ActionQuit, got nil")
+	}
+
+	if !strings.Contains(capturedText, "ESCALATION EXHAUSTED") {
+		t.Errorf("gate text missing %q", "ESCALATION EXHAUSTED")
+	}
+	if !strings.Contains(capturedText, "test task halt") {
+		t.Errorf("gate text missing task text %q", "test task halt")
+	}
+	if !strings.Contains(capturedText, "STUCK") {
+		t.Errorf("gate text missing escalation history step %q", "STUCK")
+	}
+}
+
+// TestHandleHalt_Interactive_RetryResetsLadder verifies gate Retry resets escalation (AC-3).
+func TestHandleHalt_Interactive_RetryResetsLadder(t *testing.T) {
+	r := &Runner{
+		Cfg: &config.Config{
+			GatesEnabled: true,
+			ProjectRoot:  t.TempDir(),
+		},
+		EmergencyGatePromptFn: func(_ context.Context, _ string) (*config.GateDecision, error) {
+			return &config.GateDecision{Action: config.ActionRetry}, nil
+		},
+	}
+
+	taskEsc := &TaskEscalation{
+		CurrentTaskText:         "task to retry",
+		WasRewritten:            true,
+		ErrorInjectionRetries:   3,
+		DiagnosticDone:          true,
+		DiagnosticContinueCount: 2,
+		EscalationHistory: []EscalationStep{
+			{StepName: "STUCK", Action: "test", Result: "test"},
+		},
+	}
+
+	err := r.handleHalt(context.Background(), taskEsc)
+	if err != nil {
+		t.Fatalf("expected nil (retry), got error: %v", err)
+	}
+
+	if taskEsc.WasRewritten {
+		t.Error("WasRewritten should be reset to false after retry")
+	}
+	if taskEsc.ErrorInjectionRetries != 0 {
+		t.Errorf("ErrorInjectionRetries = %d, want 0", taskEsc.ErrorInjectionRetries)
+	}
+	if taskEsc.DiagnosticDone {
+		t.Error("DiagnosticDone should be reset to false after retry")
+	}
+	if taskEsc.DiagnosticContinueCount != 0 {
+		t.Errorf("DiagnosticContinueCount = %d, want 0", taskEsc.DiagnosticContinueCount)
+	}
+	if taskEsc.EscalationHistory != nil {
+		t.Errorf("EscalationHistory should be nil after retry, got %v", taskEsc.EscalationHistory)
+	}
+}
+
+// TestHandleHalt_Interactive_StopCleanExit verifies gate Stop returns error (AC-3).
+func TestHandleHalt_Interactive_StopCleanExit(t *testing.T) {
+	r := &Runner{
+		Cfg: &config.Config{
+			GatesEnabled: true,
+			ProjectRoot:  t.TempDir(),
+		},
+		EmergencyGatePromptFn: func(_ context.Context, _ string) (*config.GateDecision, error) {
+			return &config.GateDecision{Action: config.ActionQuit}, nil
+		},
+	}
+
+	taskEsc := &TaskEscalation{CurrentTaskText: "stop task"}
+	err := r.handleHalt(context.Background(), taskEsc)
+	if err == nil {
+		t.Fatal("expected error from Stop, got nil")
+	}
+	if !strings.Contains(err.Error(), "runner: escalation halt") {
+		t.Errorf("error = %q, want to contain %q", err.Error(), "runner: escalation halt")
+	}
+}
+
+// TestHandleHalt_NonInteractive_SavesJSON verifies JSON file written (AC-4).
+func TestHandleHalt_NonInteractive_SavesJSON(t *testing.T) {
+	dir := t.TempDir()
+	r := &Runner{
+		Cfg: &config.Config{
+			GatesEnabled: false,
+			ProjectRoot:  dir,
+		},
+	}
+
+	taskEsc := &TaskEscalation{
+		CurrentTaskText: "non-interactive halt task",
+		EscalationHistory: []EscalationStep{
+			{StepName: "EXHAUSTED", Action: "diagnostic", Result: "exhausted"},
+		},
+	}
+
+	err := r.handleHalt(context.Background(), taskEsc)
+	if err == nil {
+		t.Fatal("expected error from non-interactive halt, got nil")
+	}
+
+	haltPath := filepath.Join(dir, ".ralph", "escalation-halt.json")
+	data, readErr := os.ReadFile(haltPath)
+	if readErr != nil {
+		t.Fatalf("escalation-halt.json not found: %v", readErr)
+	}
+	if !strings.Contains(string(data), "non-interactive halt task") {
+		t.Errorf("JSON file missing task text, got: %s", data)
+	}
+	if !strings.Contains(string(data), "EXHAUSTED") {
+		t.Errorf("JSON file missing escalation history, got: %s", data)
+	}
+}
+
+// TestHandleHalt_NonInteractive_ReturnsError verifies error message (AC-4).
+func TestHandleHalt_NonInteractive_ReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	r := &Runner{
+		Cfg: &config.Config{
+			GatesEnabled: false,
+			ProjectRoot:  dir,
+		},
+	}
+
+	taskEsc := &TaskEscalation{CurrentTaskText: "error message task test"}
+	err := r.handleHalt(context.Background(), taskEsc)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "escalation exhausted for task") {
+		t.Errorf("error = %q, want to contain %q", err.Error(), "escalation exhausted for task")
+	}
+	if !strings.Contains(err.Error(), "escalation-halt.json") {
+		t.Errorf("error = %q, want to contain %q", err.Error(), "escalation-halt.json")
+	}
+}
+
+// TestEscalationPersistence_SaveLoad verifies roundtrip (AC-6, AC-7).
+func TestEscalationPersistence_SaveLoad(t *testing.T) {
+	dir := t.TempDir()
+	state := map[string]*TaskEscalation{
+		"abc123": {
+			WasRewritten:          true,
+			ErrorInjectionRetries: 2,
+			DiagnosticDone:        true,
+			EscalationHistory: []EscalationStep{
+				{StepName: "STUCK", Action: "injection", Result: "no progress"},
+			},
+		},
+	}
+
+	if err := SaveEscalationState(dir, state); err != nil {
+		t.Fatalf("SaveEscalationState: %v", err)
+	}
+
+	loaded, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+
+	te, ok := loaded["abc123"]
+	if !ok {
+		t.Fatal("loaded state missing key 'abc123'")
+	}
+	if !te.WasRewritten {
+		t.Error("WasRewritten = false, want true")
+	}
+	if te.ErrorInjectionRetries != 2 {
+		t.Errorf("ErrorInjectionRetries = %d, want 2", te.ErrorInjectionRetries)
+	}
+	if !te.DiagnosticDone {
+		t.Error("DiagnosticDone = false, want true")
+	}
+	if len(te.EscalationHistory) != 1 {
+		t.Fatalf("EscalationHistory len = %d, want 1", len(te.EscalationHistory))
+	}
+	if te.EscalationHistory[0].StepName != "STUCK" {
+		t.Errorf("EscalationHistory[0].StepName = %q, want %q", te.EscalationHistory[0].StepName, "STUCK")
+	}
+}
+
+// TestEscalationPersistence_MissingFile verifies empty map on missing file (AC-7).
+func TestEscalationPersistence_MissingFile(t *testing.T) {
+	dir := t.TempDir()
+	loaded, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	if len(loaded) != 0 {
+		t.Errorf("loaded state len = %d, want 0", len(loaded))
+	}
+}
+
+// TestEscalationPersistence_CrashRecovery verifies state survives simulated crash (AC-6, AC-8).
+func TestEscalationPersistence_CrashRecovery(t *testing.T) {
+	dir := t.TempDir()
+	// Simulate: save state with WasRewritten=true.
+	state := map[string]*TaskEscalation{
+		"hash_abc": {
+			WasRewritten:            true,
+			ErrorInjectionRetries:   2,
+			DiagnosticDone:          true,
+			DiagnosticContinueCount: 1,
+			EscalationHistory: []EscalationStep{
+				{StepName: "STUCK", Action: "injection x2", Result: "escalated to rewrite"},
+				{StepName: "SPINNING", Action: "rewrite", Result: "still stuck"},
+			},
+		},
+	}
+	if err := SaveEscalationState(dir, state); err != nil {
+		t.Fatalf("SaveEscalationState: %v", err)
+	}
+
+	// Simulate crash → restart: load state.
+	loaded, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	te := loaded["hash_abc"]
+	if te == nil {
+		t.Fatal("expected escalation state for hash_abc")
+	}
+
+	// Verify WasRewritten persisted — prevents re-running Step 2.
+	if !te.WasRewritten {
+		t.Error("WasRewritten should be true after crash recovery")
+	}
+	if te.ErrorInjectionRetries != 2 {
+		t.Errorf("ErrorInjectionRetries = %d, want 2", te.ErrorInjectionRetries)
+	}
+	if !te.DiagnosticDone {
+		t.Error("DiagnosticDone should be true after crash recovery")
+	}
+	if te.DiagnosticContinueCount != 1 {
+		t.Errorf("DiagnosticContinueCount = %d, want 1", te.DiagnosticContinueCount)
+	}
+	if len(te.EscalationHistory) != 2 {
+		t.Fatalf("EscalationHistory len = %d, want 2", len(te.EscalationHistory))
+	}
+}
+
+// TestEscalationPersistence_TaskCompletion verifies entry removed on completion (AC-7).
+func TestEscalationPersistence_TaskCompletion(t *testing.T) {
+	dir := t.TempDir()
+	// Save state with two tasks.
+	state := map[string]*TaskEscalation{
+		"task_a": {WasRewritten: true, ErrorInjectionRetries: 1},
+		"task_b": {WasRewritten: false, ErrorInjectionRetries: 0},
+	}
+	if err := SaveEscalationState(dir, state); err != nil {
+		t.Fatalf("SaveEscalationState: %v", err)
+	}
+
+	// Remove completed task.
+	loaded, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	delete(loaded, "task_a")
+	if err := SaveEscalationState(dir, loaded); err != nil {
+		t.Fatalf("SaveEscalationState after delete: %v", err)
+	}
+
+	// Verify only task_b remains.
+	final, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState final: %v", err)
+	}
+	if _, ok := final["task_a"]; ok {
+		t.Error("task_a should be removed after completion")
+	}
+	if _, ok := final["task_b"]; !ok {
+		t.Error("task_b should still be present")
+	}
+}
+
+// TestEscalationStep_JSONTags verifies JSON serialization of EscalationStep (AC-1).
+func TestEscalationStep_JSONTags(t *testing.T) {
+	step := EscalationStep{
+		StepName: "BLOCKER",
+		Action:   "epic regen",
+		Result:   "regenerated",
+	}
+	data, err := json.Marshal(step)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	s := string(data)
+	if !strings.Contains(s, `"step"`) {
+		t.Errorf("JSON missing 'step' key, got: %s", s)
+	}
+	if !strings.Contains(s, `"action"`) {
+		t.Errorf("JSON missing 'action' key, got: %s", s)
+	}
+	if !strings.Contains(s, `"result"`) {
+		t.Errorf("JSON missing 'result' key, got: %s", s)
+	}
+}
+
+// TestHandleHalt_Interactive_RetryWithFeedback verifies feedback injection on retry (AC-3).
+func TestHandleHalt_Interactive_RetryWithFeedback(t *testing.T) {
+	dir := t.TempDir()
+	tasksFile := filepath.Join(dir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] feedback task\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	r := &Runner{
+		Cfg: &config.Config{
+			GatesEnabled: true,
+			ProjectRoot:  dir,
+		},
+		TasksFile: tasksFile,
+		EmergencyGatePromptFn: func(_ context.Context, _ string) (*config.GateDecision, error) {
+			return &config.GateDecision{
+				Action:   config.ActionRetry,
+				Feedback: "try a different approach",
+			}, nil
+		},
+	}
+
+	taskEsc := &TaskEscalation{CurrentTaskText: "feedback task"}
+	err := r.handleHalt(context.Background(), taskEsc)
+	if err != nil {
+		t.Fatalf("expected nil (retry with feedback), got: %v", err)
+	}
+
+	// Verify feedback injected into tasks file.
+	data, readErr := os.ReadFile(tasksFile)
+	if readErr != nil {
+		t.Fatalf("ReadFile: %v", readErr)
+	}
+	if !strings.Contains(string(data), "try a different approach") {
+		t.Errorf("tasks file missing feedback, got: %s", data)
+	}
+}
+
+// TestHandleExhausted_DirtyFilesPassedToParams verifies dirty files are included
+// in DiagnosticParams (AC-1 context gathering).
+func TestHandleExhausted_DirtyFilesPassedToParams(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	var capturedParams DiagnosticParams
+	r := &Runner{
+		Cfg: &config.Config{ProjectRoot: tmpDir},
+		Git: &exhaustedGitClient{dirty: []string{"main.go", "test.go"}},
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, params DiagnosticParams) (*DiagnosticResult, error) {
+			capturedParams = params
+			return &DiagnosticResult{Action: "continue", Reason: "test"}, nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "Task"}
+	_, err := r.handleExhausted(context.Background(), te)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.Contains(capturedParams.DirtyFiles, "main.go") {
+		t.Errorf("DirtyFiles = %q, want containing %q", capturedParams.DirtyFiles, "main.go")
+	}
+	if !strings.Contains(capturedParams.DirtyFiles, "test.go") {
+		t.Errorf("DirtyFiles = %q, want containing %q", capturedParams.DirtyFiles, "test.go")
+	}
+}
+
+// --- Story 26.6: ErrEnvFixLimit sentinel test ---
+
+// TestErrEnvFixLimit_Sentinel verifies ErrEnvFixLimit works with errors.Is (AC-5).
+func TestErrEnvFixLimit_Sentinel(t *testing.T) {
+	wrapped := fmt.Errorf("runner: env fix: %w", ErrEnvFixLimit)
+	if !errors.Is(wrapped, ErrEnvFixLimit) {
+		t.Error("errors.Is should match wrapped ErrEnvFixLimit")
+	}
+	if errors.Is(fmt.Errorf("unrelated error"), ErrEnvFixLimit) {
+		t.Error("errors.Is should not match unrelated error")
+	}
+}
+
+// --- Story 26.4: GenerateEnvFixTask tests ---
+
+// TestGenerateEnvFixTask_PromptContainsContext verifies the assembled prompt includes env issue details (AC-2).
+func TestGenerateEnvFixTask_PromptContainsContext(t *testing.T) {
+	td := config.TemplateData{}
+	replacements := map[string]string{
+		"__ENV_CATEGORY__": "missing_tool",
+		"__ENV_DETAIL__":   "pnpm not found",
+		"__ENV_FIX_CMD__":  "npm install -g pnpm",
+		"__FAILED_TASK__":  "implement user auth",
+	}
+
+	prompt, err := config.AssemblePrompt(envFixTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	checks := []struct {
+		name   string
+		substr string
+	}{
+		{"category", "missing_tool"},
+		{"detail", "pnpm not found"},
+		{"fix command", "npm install -g pnpm"},
+		{"failed task", "implement user auth"},
+	}
+	for _, c := range checks {
+		if !strings.Contains(prompt, c.substr) {
+			t.Errorf("prompt missing %s: %q", c.name, c.substr)
+		}
+	}
+}
+
+// TestGenerateEnvFixTask_RawErrorIncluded verifies raw error text appears in prompt when set (AC-5).
+func TestGenerateEnvFixTask_RawErrorIncluded(t *testing.T) {
+	td := config.TemplateData{HasRawError: true}
+	replacements := map[string]string{
+		"__ENV_CATEGORY__": "missing_tool",
+		"__ENV_DETAIL__":   "pnpm not found",
+		"__ENV_FIX_CMD__":  "npm install -g pnpm",
+		"__FAILED_TASK__":  "implement user auth",
+		"__RAW_ERROR__":    "bash: pnpm: command not found\nexit code 127",
+	}
+
+	prompt, err := config.AssemblePrompt(envFixTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	if !strings.Contains(prompt, "command not found") {
+		t.Error("prompt missing raw error text")
+	}
+	if !strings.Contains(prompt, "Raw Error Output") {
+		t.Error("prompt missing Raw Error Output section")
+	}
+}
+
+// TestGenerateEnvFixTask_RawErrorAbsent verifies raw error section absent when RawError empty (AC-5).
+func TestGenerateEnvFixTask_RawErrorAbsent(t *testing.T) {
+	td := config.TemplateData{HasRawError: false}
+	replacements := map[string]string{
+		"__ENV_CATEGORY__": "missing_tool",
+		"__ENV_DETAIL__":   "pnpm not found",
+		"__ENV_FIX_CMD__":  "npm install -g pnpm",
+		"__FAILED_TASK__":  "implement user auth",
+	}
+
+	prompt, err := config.AssemblePrompt(envFixTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	if strings.Contains(prompt, "Raw Error Output") {
+		t.Error("prompt should not contain Raw Error Output when HasRawError=false")
+	}
+}
+
+// TestGenerateEnvFixTask_SkipReviewAppended and _SkipReviewAlreadyPresent and _LLMFailure
+// are in runner/escalation_mock_test.go (package runner_test) to avoid import cycle with testutil.
+
+// TestGenerateEnvFixTask_PromptContainsSkipReviewInstruction verifies the prompt instructs LLM to include [skip-review] (AC-4).
+func TestGenerateEnvFixTask_PromptContainsSkipReviewInstruction(t *testing.T) {
+	td := config.TemplateData{}
+	replacements := map[string]string{
+		"__ENV_CATEGORY__": "missing_tool",
+		"__ENV_DETAIL__":   "test",
+		"__ENV_FIX_CMD__":  "test",
+		"__FAILED_TASK__":  "test",
+	}
+
+	prompt, err := config.AssemblePrompt(envFixTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	if !strings.Contains(prompt, "[skip-review]") {
+		t.Error("prompt missing [skip-review] instruction for LLM")
+	}
+}
+
+// --- Story 26.7: checkEnvRecovery + envRecovery tests (AC-8) ---
+
+// writeTestTasksFile creates a sprint-tasks.md in dir with the given content.
+func writeTestTasksFile(t *testing.T, dir, content string) string {
+	t.Helper()
+	p := filepath.Join(dir, "sprint-tasks.md")
+	if err := os.WriteFile(p, []byte(content), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+	return p
+}
+
+// nopSleep is a no-op sleep for tests that don't need timing.
+var nopSleep = func(time.Duration) {}
+
+// TestRunner_checkEnvRecovery_EnvSetup verifies ENV_SETUP signal triggers fix-task generation and insertion (AC-1, AC-2).
+func TestRunner_checkEnvRecovery_EnvSetup(t *testing.T) {
+	tmpDir := t.TempDir()
+	taskText := "implement feature X"
+	tasksPath := writeTestTasksFile(t, tmpDir, "- [ ] "+taskText+"\n")
+
+	var genCalled bool
+	var genIssue EnvIssue
+	var genFailedTask string
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: tasksPath,
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, issue EnvIssue, failedTask string) (string, error) {
+			genCalled = true
+			genIssue = issue
+			genFailedTask = failedTask
+			return "Install pnpm globally [skip-review]", nil
+		},
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("Error occurred\n[ENV_SETUP: pnpm missing | npm install -g pnpm]\nSession ended"),
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-1", &taskEsc, taskText, log)
+
+	if !handled {
+		t.Fatal("checkEnvRecovery should return true for ENV_SETUP signal")
+	}
+	if !genCalled {
+		t.Fatal("GenerateEnvFixFn was not called")
+	}
+	if genIssue.Category != "env_setup_signal" {
+		t.Errorf("issue.Category = %q, want %q", genIssue.Category, "env_setup_signal")
+	}
+	if genIssue.Detail != "pnpm missing" {
+		t.Errorf("issue.Detail = %q, want %q", genIssue.Detail, "pnpm missing")
+	}
+	if genIssue.FixCmd != "npm install -g pnpm" {
+		t.Errorf("issue.FixCmd = %q, want %q", genIssue.FixCmd, "npm install -g pnpm")
+	}
+	if genFailedTask != taskText {
+		t.Errorf("failedTask = %q, want %q", genFailedTask, taskText)
+	}
+	if taskEsc.EnvFixCount != 1 {
+		t.Errorf("EnvFixCount = %d, want 1", taskEsc.EnvFixCount)
+	}
+	// Verify fix-task was inserted into tasks file.
+	data, err := os.ReadFile(tasksPath)
+	if err != nil {
+		t.Fatalf("read tasks file: %v", err)
+	}
+	if !strings.Contains(string(data), "Install pnpm globally") {
+		t.Errorf("tasks file should contain fix-task, got:\n%s", string(data))
+	}
+	// Verify escalation history recorded.
+	if len(taskEsc.EscalationHistory) != 1 {
+		t.Fatalf("EscalationHistory len = %d, want 1", len(taskEsc.EscalationHistory))
+	}
+	if taskEsc.EscalationHistory[0].StepName != "ENV_RECOVERY" {
+		t.Errorf("step name = %q, want %q", taskEsc.EscalationHistory[0].StepName, "ENV_RECOVERY")
+	}
+}
+
+// TestRunner_checkEnvRecovery_EnvBlocked_NoGates verifies ENV_BLOCKED without gates triggers halt (AC-5).
+func TestRunner_checkEnvRecovery_EnvBlocked_NoGates(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:  tmpDir,
+			GatesEnabled: false,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_BLOCKED: PostgreSQL service is not running]"),
+	}
+	taskEsc := TaskEscalation{CurrentTaskText: "run migrations"}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-2", &taskEsc, "run migrations", log)
+
+	if !handled {
+		t.Fatal("checkEnvRecovery should return true for ENV_BLOCKED signal")
+	}
+	// Verify escalation history recorded.
+	if len(taskEsc.EscalationHistory) != 1 {
+		t.Fatalf("EscalationHistory len = %d, want 1", len(taskEsc.EscalationHistory))
+	}
+	if taskEsc.EscalationHistory[0].StepName != "ENV_BLOCKED" {
+		t.Errorf("step name = %q, want %q", taskEsc.EscalationHistory[0].StepName, "ENV_BLOCKED")
+	}
+	if !strings.Contains(taskEsc.EscalationHistory[0].Result, "PostgreSQL") {
+		t.Errorf("result should contain env description, got %q", taskEsc.EscalationHistory[0].Result)
+	}
+}
+
+// TestRunner_checkEnvRecovery_EnvBlocked_WithGates verifies ENV_BLOCKED with gates triggers gate prompt (AC-5).
+func TestRunner_checkEnvRecovery_EnvBlocked_WithGates(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	var gateCalled bool
+	var gateText string
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:  tmpDir,
+			GatesEnabled: true,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+		EmergencyGatePromptFn: func(_ context.Context, text string) (*config.GateDecision, error) {
+			gateCalled = true
+			gateText = text
+			return &config.GateDecision{Action: config.ActionQuit}, nil
+		},
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_BLOCKED: Redis not available]"),
+	}
+	taskEsc := TaskEscalation{CurrentTaskText: "cache setup"}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-3", &taskEsc, "cache setup", log)
+
+	if !handled {
+		t.Fatal("checkEnvRecovery should return true for ENV_BLOCKED with gates")
+	}
+	if !gateCalled {
+		t.Fatal("EmergencyGatePromptFn was not called")
+	}
+	if !strings.Contains(gateText, "Redis not available") {
+		t.Errorf("gate text should contain env description, got %q", gateText)
+	}
+	if !strings.Contains(gateText, "ENVIRONMENT BLOCKED") {
+		t.Errorf("gate text should contain ENVIRONMENT BLOCKED header, got %q", gateText)
+	}
+}
+
+// TestRunner_checkEnvRecovery_MaxEnvFix verifies env-fix limit returns false (AC-4).
+func TestRunner_checkEnvRecovery_MaxEnvFix(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_SETUP: pnpm missing | npm install -g pnpm]"),
+	}
+	taskEsc := TaskEscalation{EnvFixCount: 2} // already at limit
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-4", &taskEsc, "build app", log)
+
+	if handled {
+		t.Fatal("checkEnvRecovery should return false when EnvFixCount >= 2")
+	}
+}
+
+// TestRunner_checkEnvRecovery_NoIssue verifies no env issue returns false.
+func TestRunner_checkEnvRecovery_NoIssue(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("Normal output without any env signals"),
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	// Note: JSONL detection will fail (no JSONL file exists), which is expected — logs warning and returns false.
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-5", &taskEsc, "normal task", log)
+
+	if handled {
+		t.Fatal("checkEnvRecovery should return false when no env issue detected")
+	}
+	if taskEsc.EnvFixCount != 0 {
+		t.Errorf("EnvFixCount = %d, want 0", taskEsc.EnvFixCount)
+	}
+}
+
+// TestRunner_checkEnvRecovery_EnvBlockedPriority verifies ENV_BLOCKED takes priority over ENV_SETUP (AC-5).
+func TestRunner_checkEnvRecovery_EnvBlockedPriority(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	var gateCalled bool
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:  tmpDir,
+			GatesEnabled: true,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+		EmergencyGatePromptFn: func(_ context.Context, _ string) (*config.GateDecision, error) {
+			gateCalled = true
+			return &config.GateDecision{Action: config.ActionQuit}, nil
+		},
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			t.Fatal("GenerateEnvFixFn should NOT be called when ENV_BLOCKED is present")
+			return "", nil
+		},
+	}
+
+	// Both signals present — ENV_BLOCKED should win.
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_BLOCKED: service down]\n[ENV_SETUP: pnpm missing | npm install -g pnpm]"),
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-6", &taskEsc, "some task", log)
+
+	if !handled {
+		t.Fatal("checkEnvRecovery should return true for ENV_BLOCKED")
+	}
+	if !gateCalled {
+		t.Fatal("EmergencyGatePromptFn should be called for ENV_BLOCKED")
+	}
+}
+
+// TestRunner_envRecovery_DangerousCommand verifies dangerous fix commands are blocked.
+func TestRunner_envRecovery_DangerousCommand(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			t.Fatal("GenerateEnvFixFn should NOT be called for dangerous commands")
+			return "", nil
+		},
+	}
+
+	issue := EnvIssue{
+		Category: "missing_tool",
+		Detail:   "node missing",
+		FixCmd:   "sudo rm -rf /usr && reinstall node",
+		Count:    1,
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.envRecovery(context.Background(), issue, &taskEsc, "build app", log)
+
+	if handled {
+		t.Fatal("envRecovery should return false for dangerous fix commands")
+	}
+	if taskEsc.EnvFixCount != 0 {
+		t.Errorf("EnvFixCount = %d, want 0 (should not increment for blocked commands)", taskEsc.EnvFixCount)
+	}
+}
+
+// TestRunner_envRecovery_GenFailure verifies graceful handling when fix-task generation fails.
+func TestRunner_envRecovery_GenFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			return "", errors.New("LLM unavailable")
+		},
+	}
+
+	issue := EnvIssue{
+		Category: "missing_tool",
+		Detail:   "pnpm missing",
+		FixCmd:   "npm install -g pnpm",
+		Count:    1,
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.envRecovery(context.Background(), issue, &taskEsc, "build app", log)
+
+	if handled {
+		t.Fatal("envRecovery should return false when generation fails")
+	}
+	if taskEsc.EnvFixCount != 0 {
+		t.Errorf("EnvFixCount = %d, want 0", taskEsc.EnvFixCount)
+	}
+}
+
+// TestRunner_envRecovery_RetryOnFailure verifies retryEscalationCall retries GenerateEnvFixFn on first failure (AC-6).
+func TestRunner_envRecovery_RetryOnFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	taskText := "build app"
+	tasksPath := writeTestTasksFile(t, tmpDir, "- [ ] "+taskText+"\n")
+
+	callCount := 0
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: tasksPath,
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			callCount++
+			if callCount == 1 {
+				return "", errors.New("API rate limit")
+			}
+			return "Install pnpm [skip-review]", nil
+		},
+	}
+
+	issue := EnvIssue{
+		Category: "missing_tool",
+		Detail:   "pnpm missing",
+		FixCmd:   "npm install -g pnpm",
+		Count:    1,
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.envRecovery(context.Background(), issue, &taskEsc, taskText, log)
+
+	if !handled {
+		t.Fatal("envRecovery should return true after successful retry")
+	}
+	if callCount != 2 {
+		t.Errorf("GenerateEnvFixFn call count = %d, want 2 (initial + retry)", callCount)
+	}
+	if taskEsc.EnvFixCount != 1 {
+		t.Errorf("EnvFixCount = %d, want 1", taskEsc.EnvFixCount)
+	}
+}
+
+// TestRunner_checkEnvRecovery_AuditTrail verifies that after envRecovery the fix-task
+// is inserted as "- [ ]" (unchecked) in the tasks file (Story 26.7 AC-7).
+func TestRunner_checkEnvRecovery_AuditTrail(t *testing.T) {
+	tmpDir := t.TempDir()
+	taskText := "build app"
+	tasksPath := writeTestTasksFile(t, tmpDir, "- [ ] "+taskText+"\n")
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: tasksPath,
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			return "Install missing tool [skip-review]", nil
+		},
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_SETUP: tool missing | apt install tool]"),
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-audit", &taskEsc, taskText, log)
+	if !handled {
+		t.Fatal("checkEnvRecovery should return true for ENV_SETUP signal")
+	}
+
+	// AC-7: fix-task must be inserted as unchecked "- [ ]" in the tasks file.
+	data, err := os.ReadFile(tasksPath)
+	if err != nil {
+		t.Fatalf("read tasks file: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "- [ ] Install missing tool [skip-review]") {
+		t.Errorf("tasks file should contain fix-task as unchecked '- [ ]', got:\n%s", content)
+	}
+	// Verify fix-task appears BEFORE the original task.
+	fixIdx := strings.Index(content, "Install missing tool")
+	origIdx := strings.Index(content, taskText)
+	if fixIdx == -1 || origIdx == -1 || fixIdx >= origIdx {
+		t.Errorf("fix-task (idx=%d) must appear before original task (idx=%d) in file:\n%s", fixIdx, origIdx, content)
+	}
+}
+
+// TestRunner_envRecovery_RetryOnFirstFailure is a dedicated test verifying that
+// retryEscalationCall retries GenerateEnvFixFn on first failure (Story 26.4 AC-6).
+func TestRunner_envRecovery_RetryOnFirstFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	taskText := "run tests"
+	tasksPath := writeTestTasksFile(t, tmpDir, "- [ ] "+taskText+"\n")
+
+	callCount := 0
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: tasksPath,
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			callCount++
+			if callCount == 1 {
+				return "", errors.New("transient API error")
+			}
+			return "Fix env issue [skip-review]", nil
+		},
+	}
+
+	issue := EnvIssue{
+		Category: "missing_tool",
+		Detail:   "node not found",
+		FixCmd:   "nvm install 20",
+		Count:    1,
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.envRecovery(context.Background(), issue, &taskEsc, taskText, log)
+
+	if !handled {
+		t.Fatal("envRecovery should return true after successful retry")
+	}
+	if callCount != 2 {
+		t.Errorf("GenerateEnvFixFn call count = %d, want 2 (first fails, retry succeeds)", callCount)
+	}
+	if taskEsc.EnvFixCount != 1 {
+		t.Errorf("EnvFixCount = %d, want 1", taskEsc.EnvFixCount)
+	}
+}
+
+// TestRunner_checkEnvRecovery_ThirdEnvFixReturnsLimit verifies that the third env-fix attempt
+// for the same task is rejected (EnvFixCount >= 2 → returns false) (Story 26.6 AC-5).
+// The env-fix limit (2) is enforced in checkEnvRecovery, not in InsertTaskBefore.
+func TestRunner_checkEnvRecovery_ThirdEnvFixReturnsLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	taskText := "compile project"
+	tasksPath := writeTestTasksFile(t, tmpDir, "- [ ] "+taskText+"\n")
+
+	genCount := 0
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: tasksPath,
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			genCount++
+			return fmt.Sprintf("fix-%d [skip-review]", genCount), nil
+		},
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_SETUP: tool missing | apt install tool]"),
+	}
+	log := NopLogger()
+
+	// 1st env fix → success.
+	taskEsc := TaskEscalation{}
+	handled1 := r.checkEnvRecovery(context.Background(), raw, "sess-1", &taskEsc, taskText, log)
+	if !handled1 {
+		t.Fatal("1st checkEnvRecovery should return true")
+	}
+	if taskEsc.EnvFixCount != 1 {
+		t.Fatalf("after 1st: EnvFixCount = %d, want 1", taskEsc.EnvFixCount)
+	}
+
+	// 2nd env fix → success (limit is 2, so EnvFixCount < 2 passes).
+	handled2 := r.checkEnvRecovery(context.Background(), raw, "sess-2", &taskEsc, taskText, log)
+	if !handled2 {
+		t.Fatal("2nd checkEnvRecovery should return true")
+	}
+	if taskEsc.EnvFixCount != 2 {
+		t.Fatalf("after 2nd: EnvFixCount = %d, want 2", taskEsc.EnvFixCount)
+	}
+
+	// 3rd env fix → rejected (EnvFixCount >= 2).
+	handled3 := r.checkEnvRecovery(context.Background(), raw, "sess-3", &taskEsc, taskText, log)
+	if handled3 {
+		t.Error("3rd checkEnvRecovery should return false (env fix limit reached)")
+	}
+	// GenerateEnvFixFn should NOT be called for the 3rd attempt.
+	if genCount != 2 {
+		t.Errorf("GenerateEnvFixFn call count = %d, want 2 (3rd attempt rejected before generation)", genCount)
 	}
 }

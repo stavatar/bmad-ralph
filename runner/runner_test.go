@@ -1078,8 +1078,8 @@ func TestRunner_Execute_NoCommitTaskAlreadyCommitted(t *testing.T) {
 	mock := &testutil.MockGitClient{
 		HeadCommits: []string{"aaa", "aaa"}, // same SHA = no commit
 		LogOnelineResponses: [][]string{
-			{"def456 unrelated commit"},                       // ReconcileOnStartup: no match
-			{"def456 unrelated commit"},                       // PreFlightCheck (main loop): no match → run execute
+			{"def456 unrelated commit"},                      // ReconcileOnStartup: no match
+			{"def456 unrelated commit"},                      // PreFlightCheck (main loop): no match → run execute
 			{"abc123 feat [task:" + taskHash + "] fix task"}, // taskHashCommitted: found
 		},
 	}
@@ -2125,7 +2125,7 @@ func TestResumeExtraction_RecordsMetrics(t *testing.T) {
 	cfg.ModelExecute = "opus"
 
 	_, _ = testutil.SetupMockClaude(t, testutil.Scenario{
-		Name:  "resume-metrics",
+		Name: "resume-metrics",
 		Steps: []testutil.ScenarioStep{
 			{Type: "execute", ExitCode: 0, SessionID: "rm-001"},
 		},
@@ -8094,8 +8094,8 @@ func TestRunner_Execute_BlockerIdempotent(t *testing.T) {
 		TasksFile:       tasksPath,
 		ReviewFn:        reviewAndMarkDoneFn(tasksPath, nil),
 		ResumeExtractFn: noopResumeExtractFn,
-		SleepFn:   noopSleepFn,
-		Knowledge: &runner.NoOpKnowledgeWriter{},
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
 		RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
 			return "- [ ] Regenerated task after blocker", nil
 		},
@@ -8534,10 +8534,10 @@ func TestRunner_Execute_FullEscalationChain(t *testing.T) {
 	regenCount := 0
 
 	r := &runner.Runner{
-		Cfg:       cfg,
-		Git:       mock,
-		TasksFile: tasksPath,
-		ReviewFn:  fatalReviewFn(t), // review should never be called (no commits)
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ReviewFn:        fatalReviewFn(t), // review should never be called (no commits)
 		ResumeExtractFn: noopResumeExtractFn,
 		SleepFn:         noopSleepFn,
 		Knowledge:       &runner.NoOpKnowledgeWriter{},
@@ -8743,5 +8743,171 @@ func TestRunner_Execute_NoSkipReviewWithCommit(t *testing.T) {
 	// AC-6: ReviewFn MUST be called for normal task (no [skip-review]).
 	if reviewCalled != 1 {
 		t.Errorf("ReviewFn called %d times, want 1 (normal task goes through review)", reviewCalled)
+	}
+}
+
+// TestRunner_Execute_P3HallucinationDetected verifies that when a reviewer returns
+// identical findings across 3 consecutive review cycles for a committed task, P3
+// hallucination detection accepts the task as clean (Story 27.2 AC-8).
+func TestRunner_Execute_P3HallucinationDetected(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 3 execute sessions, one per review cycle.
+	scenario := testutil.Scenario{
+		Name: "p3-hallucination-detected",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "p3-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "p3-002"},
+			{Type: "execute", ExitCode: 0, SessionID: "p3-003"},
+		},
+	}
+
+	// Compute [task:HASH] marker for the task text in oneOpenTask.
+	taskLine := "- [ ] Task one"
+	marker := fmt.Sprintf("deadbeef [task:%s]", runner.TaskHash(taskLine))
+
+	// HeadCommit call plan (6 calls total, 3 commit pairs):
+	//   cycleStart1=a00, headAfter1=a01 → commit detected, cycle 1 execute done
+	//   cycleStart2=a01, headAfter2=a02 → commit detected, cycle 2 execute done
+	//   cycleStart3=a02, headAfter3=a03 → commit detected, cycle 3 execute done; P3 fires in review
+	//
+	// LogOneline call plan (4 calls):
+	//   call 0: ReconcileOnStartup → PreFlightCheck → [] (no marker)
+	//   call 1: PreFlightCheck (direct) → [] (preFlightSkip=false)
+	//   call 2: P3 cycle-2 check → [marker] (taskHashCommitted=true, hallucCount→1)
+	//   call 3: P3 cycle-3 check → [marker] (taskHashCommitted=true, hallucCount→2 → fires)
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"a00", "a01"},
+			[2]string{"a01", "a02"},
+			[2]string{"a02", "a03"},
+		),
+		LogOnelineResponses: [][]string{
+			{},       // call 0: ReconcileOnStartup/PreFlightCheck
+			{},       // call 1: PreFlightCheck direct → preFlightSkip=false
+			{marker}, // calls 2+: P3 taskHashCommitted checks → marker found
+		},
+	}
+
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 1) // MaxReviewIterations=3 (default); MaxIterations=1
+
+	reviewCount := 0
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			// Always return the same single CRITICAL finding — identical hash across all cycles.
+			return runner.ReviewResult{
+				Findings: []runner.ReviewFinding{
+					{Severity: "CRITICAL", Description: "Auth bypass", Agent: "security"},
+				},
+			}, nil
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: want nil (P3 clean exit), got error: %v", err)
+	}
+
+	// AC-8: task accepted as clean → marked done via SkipTask.
+	content, readErr := os.ReadFile(tasksPath)
+	if readErr != nil {
+		t.Fatalf("read tasks file: %v", readErr)
+	}
+	if !strings.Contains(string(content), "- [x]") {
+		t.Errorf("expected task marked done after P3, tasks file:\n%s", string(content))
+	}
+
+	// AC-8: exactly 3 review cycles until P3 fires on the 3rd.
+	if reviewCount != 3 {
+		t.Errorf("ReviewFn called %d times, want 3 (P3 fires on cycle 3)", reviewCount)
+	}
+
+	// P3 checks start from cycle 2 (when prevFindingsHash is set): expect >= 4 LogOneline calls.
+	if mock.LogOnelineCount < 4 {
+		t.Errorf("LogOnelineCount = %d, want >= 4 (2 preflight + 2 P3 checks)", mock.LogOnelineCount)
+	}
+}
+
+// TestRunner_Execute_P3NotFiredWithoutTaskCommit verifies that P3 hallucination detection
+// does NOT fire when taskHashCommitted returns false, even if findings hash is identical
+// across cycles (Story 27.2 AC-8). The runner exhausts review cycles and returns error.
+func TestRunner_Execute_P3NotFiredWithoutTaskCommit(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 3 execute sessions for 3 review cycles before spinning fires.
+	scenario := testutil.Scenario{
+		Name: "p3-no-commit-marker",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "p3nc-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "p3nc-002"},
+			{Type: "execute", ExitCode: 0, SessionID: "p3nc-003"},
+		},
+	}
+
+	// All LogOneline calls return [] → taskHashCommitted always false.
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"b00", "b01"},
+			[2]string{"b01", "b02"},
+			[2]string{"b02", "b03"},
+		),
+		LogOnelineResponses: [][]string{
+			{}, // all calls: no task marker → taskHashCommitted=false
+		},
+	}
+
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 1) // MaxReviewIterations=3; spinning fires after 3 cycles
+
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			// Identical findings every cycle — P3 must not fire (no committed marker).
+			return runner.ReviewResult{
+				Findings: []runner.ReviewFinding{
+					{Severity: "CRITICAL", Description: "Auth bypass", Agent: "security"},
+				},
+			}, nil
+		},
+		// Force escalation to halt immediately (no real rewrite/regen sessions needed).
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ runner.RewriteParams) (string, error) {
+			return "", fmt.Errorf("rewrite disabled in test")
+		},
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ runner.RegenEpicParams) (string, error) {
+			return "", fmt.Errorf("regen disabled in test")
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	// P3 must NOT have fired — runner should return error (escalation exhausted).
+	if err == nil {
+		t.Fatal("Execute: want error (spinning exhausted), got nil — P3 may have fired without commit marker")
+	}
+	if !strings.Contains(err.Error(), "escalation exhausted") {
+		t.Errorf("error must contain 'escalation exhausted', got: %v", err)
+	}
+
+	// Task must remain open (not marked done via P3 clean exit).
+	content, readErr := os.ReadFile(tasksPath)
+	if readErr != nil {
+		t.Fatalf("read tasks file: %v", readErr)
+	}
+	if strings.Contains(string(content), "- [x]") {
+		t.Errorf("expected task to remain open (P3 should not fire), tasks file:\n%s", string(content))
 	}
 }

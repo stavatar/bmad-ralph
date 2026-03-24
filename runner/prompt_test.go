@@ -31,11 +31,14 @@ func executeReplacements() map[string]string {
 // placeholders set to empty. Callers override specific keys as needed.
 func reviewReplacements() map[string]string {
 	return map[string]string{
-		"__TASK_CONTENT__":      "",
-		"__RALPH_KNOWLEDGE__":   "",
-		"__LEARNINGS_CONTENT__": "",
-		"__SERENA_HINT__":       "",
-		"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
+		"__TASK_CONTENT__":       "",
+		"__RALPH_KNOWLEDGE__":    "",
+		"__LEARNINGS_CONTENT__":  "",
+		"__SERENA_HINT__":        "",
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__TASKS_FILE_PATH__":    "sprint-tasks.md",
+		"__TASK_BASE_SHA__":      "abc123",
+		"__FINDINGS_FILE_PATH__": "review-findings.md",
 	}
 }
 
@@ -75,66 +78,53 @@ func TestPrompt_Execute_WithFindings(t *testing.T) {
 		t.Fatalf("AssemblePrompt error: %v", err)
 	}
 
-	// Verify all 8 required items from AC #1 (7 sections + format contract injection)
+	// Verify key sections present in restructured prompt
 	checks := []struct {
 		name    string
 		substr  string
 		present bool
 	}{
-		// AC #1 required sections
-		{"999-rules guardrail section", "999-Rules Guardrails", true},
-		{"ATDD instruction", "Acceptance Test-Driven Development", true},
-		{"zero-skip policy", "Zero-Skip Policy", true},
-		{"red-green cycle", "Red-Green Cycle", true},
-		{"self-directing instruction", "sprint-tasks.md", true},
-		{"source story context instruction", "source:`", true},
-		{"source fallback on missing file", "файл отсутствует", true},
-		{"mutation asymmetry", "Mutation Asymmetry", true},
-		{"commit on green only", "when ALL tests pass (green)", true},
-		// Format contract removed — placeholder must be absent
-		{"format contract title", "Sprint Tasks Format Specification", false},
-		// Findings section present (AC #2)
+		// Primacy zone: task + findings
+		{"task section", "## Task", true},
 		{"findings header", "Review Findings", true},
-		{"findings instruction", "MUST FIX FIRST", true},
+		{"findings scope check", "Fix In-Scope Only", true},
 		{"findings content injected", "Missing input validation", true},
 		{"findings content severity", "[HIGH]", true},
-		// No-findings proceed absent (AC #3)
-		{"no proceed instruction", "No pending review findings", false},
-		// Placeholders replaced
-		{"no format placeholder", "__FORMAT_CONTRACT__", false},
+		// Workflow
+		{"workflow section", "## Workflow", true},
+		{"workflow source field", "source:", true},
+		{"workflow failing test", "failing test", true},
+		{"workflow minimal code", "minimal code", true},
+		{"workflow task hash in commit", "[task:", true},
+		{"workflow stop", "Do not look for the next task", true},
+		// Constraints: scope
+		{"scope section", "### Scope", true},
+		{"scope only task", "Implement ONLY the task above", true},
+		{"scope only required files", "directly required by the task", true},
+		{"scope no task markers", "MUST NOT modify task markers", true},
+		// Constraints: testing
+		{"testing AC must have test", "Every acceptance criterion", true},
+		{"testing never skip", "Never skip, xfail", true},
+		// Constraints: commit
+		{"commit when tests pass", "MUST `git add` and `git commit` when all tests pass", true},
+		{"commit not with failing", "MUST NOT commit with failing tests", true},
+		{"commit message format", "Commit Message Format", true},
+		{"commit marker critical", "[task:__TASK_HASH__]", false}, // should be replaced
+		// Signals
+		{"blocker signal", "[BLOCKER:", true},
+		{"env setup signal", "[ENV_SETUP:", true},
+		{"env blocked signal", "[ENV_BLOCKED:", true},
+		// Guardrails
+		{"guardrails section", "Guardrails", true},
+		{"guardrail no destructive", "destructive commands", true},
+		{"guardrail no linters", "linters", true},
+		{"guardrail no secrets", "secrets", true},
+		// Recency zone: final commit reminder
+		{"recency commit reminder", "Commit before session ends", true},
+		// Absent: old sections removed
+		{"no format contract", "Sprint Tasks Format Specification", false},
 		{"no findings placeholder", "__FINDINGS_CONTENT__", false},
-		// 999-rules specific items (FR36)
-		{"rule no delete files", "Do NOT delete files outside", true},
-		{"rule no destructive commands", "destructive commands", true},
-		{"rule no skip tests", "Do NOT skip", true},
-		{"rule no disable linters", "Do NOT disable linters", true},
-		// ATDD specific (FR37)
-		{"ATDD every AC must have test", "Every acceptance criterion", true},
-		// Zero-skip specific (FR38)
-		{"zero-skip never xfail", "NEVER use xfail", true},
-		// Red-green specific
-		{"red phase", "failing test", true},
-		{"green phase", "minimal code", true},
-		// Self-directing scan removed — FIRST task is now injected via __TASK_CONTENT__
-		{"self-directing scan absent", "FIRST task marked", false},
-		// Mutation asymmetry specific
-		{"mutation no modify markers", "MUST NOT modify task status markers", true},
-		// Commit rules (FR8)
-		{"commit never with failing", "NEVER commit with failing tests", true},
-		// Session completion (BUG-6)
-		{"session completion section", "Session Completion", true},
-		{"session stop after one task", "STOP the session immediately", true},
-		{"session one task only", "exactly one task", true},
-		// Rule 10 (BUG-6)
-		{"rule 10 no extra tasks", "Do NOT work on tasks you did not select", true},
-		// Task scope (DESIGN-2)
-		{"task scope section", "Task Scope", true},
-		{"task scope only required files", "directly required by the current task", true},
-		{"task scope no drive-by", "no drive-by refactoring", true},
-		// BLOCKER Protocol (Story 22.6)
-		{"blocker signal section", "BLOCKER Signal", true},
-		{"blocker format", "[BLOCKER:", true},
-		{"blocker when not to use", "When NOT to use", true},
+		{"no proceed when findings", "No pending review findings", false},
 	}
 	for _, c := range checks {
 		t.Run(c.name, func(t *testing.T) {
@@ -168,35 +158,22 @@ func TestPrompt_Execute_WithoutFindings(t *testing.T) {
 		substr  string
 		present bool
 	}{
-		// All required items still present (AC #1)
-		{"999-rules guardrail section", "999-Rules Guardrails", true},
-		{"ATDD instruction", "Acceptance Test-Driven Development", true},
-		{"zero-skip policy", "Zero-Skip Policy", true},
-		{"red-green cycle", "Red-Green Cycle", true},
-		{"self-directing instruction", "sprint-tasks.md", true},
-		{"source story context instruction", "source:`", true},
-		{"source fallback on missing file", "файл отсутствует", true},
-		{"mutation asymmetry", "Mutation Asymmetry", true},
-		{"commit on green only", "when ALL tests pass (green)", true},
-		{"format contract title", "Sprint Tasks Format Specification", false},
+		// Key sections present without findings
+		{"task section", "## Task", true},
+		{"workflow section", "## Workflow", true},
+		{"constraints section", "## Constraints", true},
+		{"scope only task", "Implement ONLY the task above", true},
+		{"scope required files", "directly required by the task", true},
+		{"testing section", "### Testing", true},
+		{"commit section", "### Commit", true},
+		{"guardrails section", "Guardrails", true},
 		// No findings section (AC #3)
 		{"no findings header", "Review Findings", false},
-		{"no findings instruction", "MUST FIX FIRST", false},
-		// Proceed instruction present (AC #3)
-		{"proceed instruction", "No pending review findings", true},
-		// Placeholders replaced / absent
-		{"no format placeholder", "__FORMAT_CONTRACT__", false},
 		{"no findings placeholder", "__FINDINGS_CONTENT__", false},
 		// Gates absent by default
-		{"no gates section", "GATES ARE ENABLED", false},
-		// Session completion (BUG-6)
-		{"session completion section", "Session Completion", true},
-		{"session stop after one task", "STOP the session immediately", true},
-		// Rule 10 (BUG-6)
-		{"rule 10 no extra tasks", "Do NOT work on tasks you did not select", true},
-		// Task scope (DESIGN-2)
-		{"task scope section", "Task Scope", true},
-		{"task scope only required files", "directly required by the current task", true},
+		{"no gates section", "Gates are enabled", false},
+		// Recency reminder
+		{"recency commit reminder", "Commit before session ends", true},
 	}
 	for _, c := range checks {
 		t.Run(c.name, func(t *testing.T) {
@@ -242,14 +219,13 @@ func TestPrompt_Execute_FormatContract(t *testing.T) {
 		})
 	}
 
-	// These markers still appear in other sections (Mutation Asymmetry, Commit Rules)
+	// These markers still appear in other sections (Scope, Commit Rules)
 	present := []struct {
 		name   string
 		marker string
 	}{
-		{"TaskOpen in Mutation Asymmetry", config.TaskOpen},
-		{"TaskDone in Mutation Asymmetry", config.TaskDone},
-		{"GateTag in Commit Rules", config.GateTag},
+		{"task markers in scope", "task markers"},
+		{"GateTag in commit rules", config.GateTag},
 		{"source field in workflow", "source:"},
 	}
 	for _, m := range present {
@@ -278,13 +254,11 @@ func TestPrompt_Execute_WithGates(t *testing.T) {
 		substr  string
 		present bool
 	}{
-		{"gates section present", "GATES ARE ENABLED", true},
-		{"gates pause instruction", "pause AFTER your session", true},
+		{"gates section present", "Gates are enabled", true},
+		{"gates pause instruction", "pauses AFTER your session", true},
 		{"gates GATE tag reference", "[GATE]", true},
 		// Core sections still present with gates
-		{"999-rules still present", "999-Rules Guardrails", true},
-		{"self-directing scan absent", "FIRST task marked", false},
-		{"proceed section present", "No pending review findings", true},
+		{"guardrails still present", "Guardrails", true},
 		// No findings section (HasFindings=false)
 		{"no findings header", "Review Findings", false},
 	}
@@ -393,7 +367,7 @@ func TestPrompt_Review(t *testing.T) {
 		{"clean sprint-tasks.md ref", "sprint-tasks.md", true},
 		{"clean atomic operation", "atomically", true},
 		{"clean no git commands", "MUST NOT run any git", true},
-		{"clean only allowed files constraint", "ONLY modify sprint-tasks.md, review-findings.md, and LEARNINGS.md", true},
+		{"clean only allowed files constraint", "ONLY modify", true},
 		// Findings write (Story 4.6)
 		{"findings overwrite instruction", "overwrite review-findings", true},
 		{"findings never appended", "never appended", true},
@@ -731,14 +705,13 @@ func TestPrompt_Execute_KnowledgeSections(t *testing.T) {
 	}{
 		{"distilled knowledge section", "Distilled Knowledge", true},
 		{"distilled content injected", "Distilled testing patterns here", true},
-		{"recent learnings section", "Недавние знания", true},
+		{"recent learnings section", "Recent Learnings", true},
 		{"learnings content injected", "Recent learning about assertions", true},
 		{"self-review section present", "Self-Review", true},
-		{"self-review instruction", "Re-read the top 5 most recent learnings", true},
+		{"self-review instruction", "Re-read the top 5 recent learnings", true},
 		{"no knowledge placeholder", "__RALPH_KNOWLEDGE__", false},
 		{"no learnings placeholder", "__LEARNINGS_CONTENT__", false},
-		// Ordering: learnings BEFORE distilled BEFORE guardrails (learnings in primacy zone)
-		{"guardrails still present", "999-Rules Guardrails", true},
+		{"guardrails still present", "Guardrails", true},
 	}
 	for _, c := range checks {
 		t.Run(c.name, func(t *testing.T) {
@@ -752,15 +725,15 @@ func TestPrompt_Execute_KnowledgeSections(t *testing.T) {
 		})
 	}
 
-	// Verify ordering: learnings → distilled → guardrails (learnings in primacy zone after task)
-	idxLearnings := strings.Index(got, "Недавние знания")
+	// Verify ordering: reference (learnings, distilled) BEFORE constraints (guardrails)
+	idxLearnings := strings.Index(got, "Recent Learnings")
 	idxDistilled := strings.Index(got, "Distilled Knowledge")
-	idxGuardrails := strings.Index(got, "999-Rules Guardrails")
-	if idxLearnings >= idxDistilled {
-		t.Errorf("Recent Learnings (at %d) should come BEFORE Distilled Knowledge (at %d)", idxLearnings, idxDistilled)
+	idxGuardrails := strings.Index(got, "Guardrails")
+	if idxLearnings >= idxGuardrails {
+		t.Errorf("Recent Learnings (at %d) should come BEFORE Guardrails (at %d)", idxLearnings, idxGuardrails)
 	}
 	if idxDistilled >= idxGuardrails {
-		t.Errorf("Distilled Knowledge (at %d) should come BEFORE 999-Rules Guardrails (at %d)", idxDistilled, idxGuardrails)
+		t.Errorf("Distilled Knowledge (at %d) should come BEFORE Guardrails (at %d)", idxDistilled, idxGuardrails)
 	}
 
 	goldenTest(t, "TestPrompt_Execute_KnowledgeSections", got)
@@ -829,7 +802,7 @@ func TestPrompt_Execute_NoKnowledge(t *testing.T) {
 		{"no knowledge placeholder", "__RALPH_KNOWLEDGE__", false},
 		{"no learnings placeholder", "__LEARNINGS_CONTENT__", false},
 		{"no self-review", "Self-Review", false},
-		{"guardrails present", "999-Rules Guardrails", true},
+		{"guardrails present", "Guardrails (override all other instructions)", true},
 		{"format contract absent", "Sprint Tasks Format", false},
 	}
 	for _, c := range checks {
@@ -849,10 +822,13 @@ func TestPrompt_Execute_NoKnowledge(t *testing.T) {
 func TestPrompt_Review_KnowledgeSections(t *testing.T) {
 	data := config.TemplateData{}
 	replacements := map[string]string{
-		"__TASK_CONTENT__":      "Implement feature X",
-		"__RALPH_KNOWLEDGE__":   "Distilled review patterns",
-		"__LEARNINGS_CONTENT__": "Recent review learning",
-		"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
+		"__TASK_CONTENT__":       "Implement feature X",
+		"__RALPH_KNOWLEDGE__":    "Distilled review patterns",
+		"__LEARNINGS_CONTENT__":  "Recent review learning",
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__TASKS_FILE_PATH__":    "sprint-tasks.md",
+		"__TASK_BASE_SHA__":      "abc123",
+		"__FINDINGS_FILE_PATH__": "review-findings.md",
 	}
 
 	got, err := config.AssemblePrompt(reviewTemplate, data, replacements)
@@ -891,10 +867,13 @@ func TestPrompt_Review_KnowledgeSections(t *testing.T) {
 func TestPrompt_Review_NoLearningsContent(t *testing.T) {
 	data := config.TemplateData{}
 	replacements := map[string]string{
-		"__TASK_CONTENT__":      "Review task",
-		"__RALPH_KNOWLEDGE__":   "Some rules",
-		"__LEARNINGS_CONTENT__": "", // H7: review overrides to empty
-		"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
+		"__TASK_CONTENT__":       "Review task",
+		"__RALPH_KNOWLEDGE__":    "Some rules",
+		"__LEARNINGS_CONTENT__":  "", // H7: review overrides to empty
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__TASKS_FILE_PATH__":    "sprint-tasks.md",
+		"__TASK_BASE_SHA__":      "abc123",
+		"__FINDINGS_FILE_PATH__": "review-findings.md",
 	}
 
 	got, err := config.AssemblePrompt(reviewTemplate, data, replacements)
@@ -917,10 +896,13 @@ func TestPrompt_Review_NoLearningsContent(t *testing.T) {
 func TestPrompt_Review_InvariantUpdated(t *testing.T) {
 	data := config.TemplateData{}
 	replacements := map[string]string{
-		"__TASK_CONTENT__":      "Review task",
-		"__RALPH_KNOWLEDGE__":   "",
-		"__LEARNINGS_CONTENT__": "",
-		"__AGENT_PROMPTS__":     BuildAgentPromptsContent(),
+		"__TASK_CONTENT__":       "Review task",
+		"__RALPH_KNOWLEDGE__":    "",
+		"__LEARNINGS_CONTENT__":  "",
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__TASKS_FILE_PATH__":    "sprint-tasks.md",
+		"__TASK_BASE_SHA__":      "abc123",
+		"__FINDINGS_FILE_PATH__": "review-findings.md",
 	}
 
 	got, err := config.AssemblePrompt(reviewTemplate, data, replacements)
@@ -1177,7 +1159,6 @@ func TestPrompt_Review_FullDiffMode(t *testing.T) {
 		substr string
 	}{
 		{"no incremental header", "Incremental Review"},
-		{"no git diff instruction", "git diff HEAD~1..HEAD"},
 		{"no prev findings placeholder", "__PREV_FINDINGS__"},
 		{"no budget instruction", "НЕ БОЛЕЕ"},
 	}
@@ -1237,29 +1218,29 @@ func TestPrompt_Execute_ScopeBoundarySection(t *testing.T) {
 		t.Fatalf("AssemblePrompt error: %v", err)
 	}
 
-	// AC#1: section header present
-	if !strings.Contains(got, "## SCOPE BOUNDARY (MANDATORY)") {
-		t.Error("execute prompt missing '## SCOPE BOUNDARY (MANDATORY)' section")
+	// AC#1: scope section header present under Constraints
+	if !strings.Contains(got, "### Scope") {
+		t.Error("execute prompt missing '### Scope' section")
 	}
-	// AC#1: contains task-specific instruction
-	if !strings.Contains(got, "Реализуй ТОЛЬКО текущую задачу: Implement login feature") {
-		t.Error("scope boundary missing task-specific instruction with actual task text")
+	// AC#1: contains task-only instruction
+	if !strings.Contains(got, "Implement ONLY the task above") {
+		t.Error("scope section missing task-only instruction")
 	}
-	// AC#1: contains prohibition
-	if !strings.Contains(got, "НЕ реализуй другие задачи из sprint-tasks.md") {
-		t.Error("scope boundary missing prohibition instruction")
+	// AC#1: contains prohibition for other tasks
+	if !strings.Contains(got, "Do not work on other tasks") {
+		t.Error("scope section missing prohibition for other tasks")
 	}
-	// AC#1: contains pre-commit check
-	if !strings.Contains(got, "Перед коммитом проверь") {
-		t.Error("scope boundary missing pre-commit check instruction")
+	// AC#1: contains pre-commit file check
+	if !strings.Contains(got, "Before commit: verify every changed file relates to this task") {
+		t.Error("scope section missing pre-commit file check instruction")
 	}
-	// AC#1: contains rollback instruction (section-scoped phrase)
-	if !strings.Contains(got, "откати их через git checkout") {
-		t.Error("scope boundary missing git checkout rollback instruction")
+	// AC#1: contains rollback instruction
+	if !strings.Contains(got, "Revert unrelated changes via `git checkout`") {
+		t.Error("scope section missing git checkout rollback instruction")
 	}
-	// AC#5: uniqueness — SCOPE BOUNDARY appears exactly once
-	if count := strings.Count(got, "SCOPE BOUNDARY"); count != 1 {
-		t.Errorf("SCOPE BOUNDARY should appear once, got %d", count)
+	// AC#5: uniqueness — Scope section appears exactly once
+	if count := strings.Count(got, "### Scope"); count != 1 {
+		t.Errorf("### Scope should appear once, got %d", count)
 	}
 }
 
@@ -1372,15 +1353,135 @@ func TestPrompt_Execute_TaskHashMarker(t *testing.T) {
 		t.Error("execute prompt missing [task:<hash>] marker after replacement")
 	}
 	// AC#8: instruction text present
-	if !strings.Contains(got, "В конце commit message добавь маркер") {
+	if !strings.Contains(got, "Every commit MUST end with `[task:") {
 		t.Error("execute prompt missing task marker instruction text")
 	}
 	// AC#8: example present
-	if !strings.Contains(got, "feat: add user validation [task:a1b2c3]") {
+	if !strings.Contains(got, "feat(auth): add JWT validation [task:a1b2c3]") {
 		t.Error("execute prompt missing task marker example")
 	}
 	// Verify no unreplaced __TASK_HASH__ remains
 	if strings.Contains(got, "__TASK_HASH__") {
 		t.Error("execute prompt still contains unreplaced __TASK_HASH__")
+	}
+}
+
+// TestPrompt_Execute_EnvIssuesSection verifies execute.md contains "Signals" section
+// covering ENV_SETUP and ENV_BLOCKED signals (AC-1).
+func TestPrompt_Execute_EnvIssuesSection(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	if !strings.Contains(got, "### Signals") {
+		t.Error("execute prompt missing '### Signals' section header")
+	}
+}
+
+// TestPrompt_Execute_EnvSetupExamples verifies prompt contains ENV_SETUP signal format (AC-3).
+func TestPrompt_Execute_EnvSetupExamples(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	// New prompt contains the ENV_SETUP format template with pipe separator
+	if !strings.Contains(got, "[ENV_SETUP: description | fix_command]") {
+		t.Error("execute prompt missing ENV_SETUP format template")
+	}
+	// ENV_SETUP is followed by stop instruction
+	if !strings.Contains(got, "Then stop immediately") {
+		t.Error("execute prompt missing stop instruction after ENV_SETUP")
+	}
+}
+
+// TestPrompt_Execute_EnvBlockedExamples verifies prompt contains ENV_BLOCKED signal format (AC-4).
+func TestPrompt_Execute_EnvBlockedExamples(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	// New prompt contains the ENV_BLOCKED format template
+	if !strings.Contains(got, "[ENV_BLOCKED: description]") {
+		t.Error("execute prompt missing ENV_BLOCKED format template")
+	}
+	// ENV_BLOCKED cannot be auto-fixed description
+	if !strings.Contains(got, "cannot be auto-fixed") {
+		t.Error("execute prompt missing ENV_BLOCKED auto-fix distinction")
+	}
+}
+
+// TestPrompt_Execute_Rule6Updated verifies guardrails contain ENV_SETUP signal reference (AC-2).
+func TestPrompt_Execute_Rule6Updated(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	// Guardrails rule 4 references ENV_SETUP signal
+	if !strings.Contains(got, "signal `[ENV_SETUP]`") {
+		t.Error("execute prompt guardrails missing 'signal `[ENV_SETUP]`' text")
+	}
+	// Signals section describes orchestrator creating fix task
+	if !strings.Contains(got, "The orchestrator will create a fix task") {
+		t.Error("execute prompt missing orchestrator fix task instruction")
+	}
+}
+
+// TestPrompt_Execute_EnvStopInstruction verifies prompt contains stop instruction after ENV signals (AC-5).
+func TestPrompt_Execute_EnvStopInstruction(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	// Both ENV_SETUP and ENV_BLOCKED are followed by "Then stop immediately"
+	if count := strings.Count(got, "Then stop immediately"); count < 2 {
+		t.Errorf("expected 'Then stop immediately' at least 2 times (for ENV_SETUP and ENV_BLOCKED), got %d", count)
+	}
+}
+
+// TestPrompt_Execute_EnvVsBlockerDistinction verifies prompt distinguishes ENV_SETUP/ENV_BLOCKED from BLOCKER (AC-6).
+func TestPrompt_Execute_EnvVsBlockerDistinction(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	// BLOCKER is for architectural/impossible issues
+	if !strings.Contains(got, "fundamentally impossible") {
+		t.Error("execute prompt missing BLOCKER description (fundamentally impossible)")
+	}
+	// BLOCKER triggers escalation
+	if !strings.Contains(got, "The orchestrator will escalate") {
+		t.Error("execute prompt missing BLOCKER escalation description")
+	}
+	// ENV_SETUP is for broken environment (different from BLOCKER)
+	if !strings.Contains(got, "environment is broken") {
+		t.Error("execute prompt missing ENV_SETUP environment description")
+	}
+	// Do not use BLOCKER for difficulties
+	if !strings.Contains(got, "Do not use BLOCKER for difficulties") {
+		t.Error("execute prompt missing BLOCKER usage constraint")
 	}
 }

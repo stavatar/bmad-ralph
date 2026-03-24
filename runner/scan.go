@@ -70,6 +70,55 @@ func ScanTasks(content string) (ScanResult, error) {
 	return result, nil
 }
 
+// HasSkipReview reports whether task text contains the [skip-review] marker
+// indicating review should be skipped. Case-sensitive match (marker is machine-generated).
+func HasSkipReview(taskText string) bool {
+	return strings.Contains(taskText, skipReviewMarker)
+}
+
+// InsertTaskBefore reads tasksFile, inserts "- [ ] newTask" on the line immediately
+// above the first occurrence of "- [ ] beforeTask" (or "- [x] beforeTask"), and writes
+// the file back. Preserves the indentation of the target line.
+// Returns error if beforeTask is not found or on file I/O failure.
+func InsertTaskBefore(tasksFile, beforeTask, newTask string) error {
+	content, err := os.ReadFile(tasksFile)
+	if err != nil {
+		return fmt.Errorf("runner: insert task: read: %w", err)
+	}
+
+	lines := strings.Split(string(content), "\n")
+	searchOpen := "- [ ] " + beforeTask
+	searchDone := "- [x] " + beforeTask
+
+	insertIdx := -1
+	indent := ""
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.Contains(trimmed, searchOpen) || strings.Contains(trimmed, searchDone) {
+			insertIdx = i
+			indent = line[:len(line)-len(trimmed)]
+			break
+		}
+	}
+
+	if insertIdx == -1 {
+		return fmt.Errorf("runner: insert task: task not found in file")
+	}
+
+	newLine := indent + "- [ ] " + newTask
+	// Insert newLine before insertIdx.
+	updated := make([]string, 0, len(lines)+1)
+	updated = append(updated, lines[:insertIdx]...)
+	updated = append(updated, newLine)
+	updated = append(updated, lines[insertIdx:]...)
+
+	if err := os.WriteFile(tasksFile, []byte(strings.Join(updated, "\n")), 0644); err != nil {
+		return fmt.Errorf("runner: insert task: write: %w", err)
+	}
+
+	return nil
+}
+
 // ReplaceTask replaces an open task line in tasksFile with a rewritten version.
 // Searches for "- [ ] <oldText>" and replaces first match with "- [ ] [REWRITTEN] <newText>".
 // Returns error if the old task is not found or if file I/O fails.
