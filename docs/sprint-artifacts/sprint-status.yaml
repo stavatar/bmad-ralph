@@ -1,4 +1,4 @@
-# generated: 2026-03-17
+# generated: 2026-03-24
 # project: bmad-ralph
 # tracking_system: file-system
 # story_location: docs/sprint-artifacts
@@ -26,7 +26,7 @@
 # - SM typically drafts next story ONLY after previous one is 'done' to incorporate learnings
 # - Dev moves story to 'review', dev reviews, then Dev moves to 'done'
 
-generated: 2026-03-17
+generated: 2026-03-24
 project: bmad-ralph
 tracking_system: file-system
 story_location: docs/sprint-artifacts
@@ -351,30 +351,63 @@ development_status:
   epic-22-retrospective: optional
 
   # Epic 23: Stuck Recovery — Error Injection + Task Rewrite (6 stories)
-  epic-23: in-progress
+  epic-23: done
   23-1-error-injection-step1-handlestuck: done
   23-2-haiku-rewrite-prompt-rewritetask: done
   23-3-replacetask-step2-integration: done
-  23-4-handlerewrite-handlespinning: ready-for-dev
-  23-5-spinning-trigger-integration-gatesenabled: backlog
-  23-6-m2-wasrewritten-fast-path-blocker-fast-path: ready-for-dev
+  23-4-handlerewrite-handlespinning: done
+  23-5-spinning-trigger-integration-gatesenabled: done
+  23-6-m2-wasrewritten-fast-path-blocker-fast-path: done
   epic-23-retrospective: optional
 
   # Epic 24: Smart Diagnosis + Epic Regeneration (6 stories)
-  epic-24: backlog
+  epic-24: done
   24-1-getfiletree-getlearningscontent-helpers: done
   24-2-haiku-diagnostic-prompt-rundiagnostic: done
-  24-3-step0-integration-exhausted-trigger: backlog
+  24-3-step0-integration-exhausted-trigger: done
   24-4-epic-regen-prompt-regenepic: done
-  24-5-step3-integration-handleepicregen: backlog
+  24-5-step3-integration-handleepicregen: done
   24-6-model-fallback-api-errors: done
   epic-24-retrospective: optional
 
   # Epic 25: Cascade Safety + Tail Replan (5 stories)
-  epic-25: backlog
+  epic-25: done
   25-1-cascadeskip-bfs-dag: done
-  25-2-cascade-skip-integration-wave-loop: review
+  25-2-cascade-skip-integration-wave-loop: done
   25-3-genwave-retry-exponential-backoff: done
-  25-4-tail-replan-wave-loop-restructure-m5: backlog
-  25-5-step5-cascade-finalization-taskescalation-persistence: backlog
+  25-4-tail-replan-wave-loop-restructure-m5: done
+  25-5-step5-halt-diagnostic-human-gate-persistence: done
   epic-25-retrospective: optional
+
+  # ═══════════════════════════════════════════════════════════════
+  # ENV AUTO-RECOVERY — docs/epics-env-auto-recovery.md
+  # Подсистема автоматического восстановления окружения
+  # Epics: docs/epics-env-auto-recovery.md (Epic 26, 8 stories)
+  # ═══════════════════════════════════════════════════════════════
+
+  # Epic 26: Environment Auto-Recovery (8 stories)
+  epic-26: done
+  26-1-env-setup-blocked-signal-parser: done
+  26-2-jsonl-env-pattern-registry-detector: done
+  26-3-execute-prompt-env-protocol: done
+  26-4-llm-fix-task-generation: done
+  26-5-skip-review-marker: done
+  26-6-insert-task-before: done
+  26-7-orchestration-env-recovery: done
+  26-8-dangerous-command-blacklist: done
+  epic-26-retrospective: optional
+
+  # ═══════════════════════════════════════════════════════════════
+  # ANTI-HALLUCINATION — docs/prd-anti-hallucination.md + docs/architecture-anti-hallucination.md
+  # Детекция галлюцинирующих reviewer findings
+  # Epics: docs/epics/epic-27-anti-hallucination-reviewer-detection-stories.md (Epic 27, 5 stories)
+  # ═══════════════════════════════════════════════════════════════
+
+  # Epic 27: Anti-Hallucination Reviewer Detection (5 stories)
+  epic-27: done
+  27-1-findings-go-numberfindings-removefindings: done
+  27-2-p3-hallucination-detection-review-loop: done
+  27-3-p1-findings-invalid-parser-execute-loop: done
+  27-4-execute-md-instructions-integration-tests: done
+  27-5-preflight-go-logoneline-limit-20-50: done
+  epic-27-retrospective: optional

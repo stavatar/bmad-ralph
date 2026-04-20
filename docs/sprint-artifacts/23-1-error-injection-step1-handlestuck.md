@@ -1,6 +1,6 @@
 # Story 23.1: Error Injection — Step 1 + handleStuck
 
-Status: review
+Status: done
 
 ## Story
 

@@ -1,6 +1,6 @@
 # Story 24.6: Model Fallback при API Errors
 
-Status: review
+Status: done
 
 ## Story
 

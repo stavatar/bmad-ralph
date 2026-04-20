@@ -1,6 +1,6 @@
 # Story 25.2: Cascade Skip Integration в Wave Loop
 
-Status: review
+Status: done
 
 ## Story
 

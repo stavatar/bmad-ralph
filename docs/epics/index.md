@@ -18,5 +18,7 @@
   - [Epic 7: Observability & Metrics — Stories](epic-7-observability-metrics-stories.md)
   - [Epic 8: Serena Memory Sync — Stories](epic-8-serena-memory-sync-stories.md)
   - [Epic 9: Ralph Run Robustness — Stories](epic-9-ralph-run-robustness-stories.md)
+  - [Epic 10: Context Window Observability — Stories](epic-10-context-window-observability-stories.md)
+  - [Epic 27: Anti-Hallucination Reviewer Detection — Stories](epic-27-anti-hallucination-reviewer-detection-stories.md)
   - [FR Coverage Matrix](#fr-coverage-matrix)
   - [Summary](#summary)

@@ -1,6 +1,6 @@
 # Story 22.4: Skip Resume при Stuck + Crash Detection
 
-Status: review
+Status: done
 
 ## Story
 

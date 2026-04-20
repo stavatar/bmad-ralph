@@ -1,8 +1,9 @@
 # bmad-ralph -- Сводный трекер проблем
 
-Дата: 2026-03-16
+Дата: 2026-03-16 | Верификация против кода: 2026-03-16
 Источники: 9 документов, 13 исследований (14 конкурентов, 30+ систем), 35 дефектов adversarial review, 19 замечаний критики, 9 issues wave 2, 3 файла fix-criticism
-**Всего: 24 проблемы | 21 открытых | 2 закрытых (P-23, P-24) | 1 понижен P1→P2 (P-09)**
+**Всего: 24 проблемы | 20 открытых | 3 закрытых (P-05, P-23, P-24) | 1 понижен P1→P2 (P-09)**
+**Верификация: 9 проблем проверены против кода — 7 корректны, 1 уточнена+закрыта (P-05), 1 исправлена (P-10)**
 
 ---
 
@@ -22,6 +23,7 @@
 | 10 | Wave state waveResults recovery при resume | `b252712` |
 | 11 | Ранняя валидация epic-plan (P-23) -- уже реализовано в plan/validate.go (9 проверок) | -- |
 | 12 | Filtered findings=0 guard (P-24) -- исправлено в runner.go:1632-1645 | `b252712` |
+| 13 | P-05: CurrentEpic устанавливается перед выполнением + SaveState до runner.Run | pending |
 
 ---
 
@@ -141,18 +143,20 @@
 
 ---
 
-### P-05: Per-epic state persistence [P1] [M]
+### P-05: CurrentEpic не устанавливается при выполнении [P1] [M]
 
-**Суть:** State сохраняется после волны целиком. При crash 2 из 3 эпиков волны потеряны -- при рестарте вся волна переисполняется. Нужно сохранять state после каждого эпика.
+**Суть:** State уже сохраняется per-epic (`cmd/ralph/run.go:275`), однако поле `CurrentEpic` в EpicState никогда не устанавливается в ID текущего выполняемого эпика -- оно только сбрасывается в `""` после завершения (строка 274). При crash во время выполнения эпика невозможно определить, какой эпик прервался. ~~Ранее считалось что state сохраняется per-wave -- верификация (2026-03-16) показала что это per-epic.~~
 
-**Почему важно:** Устраняет критику З-3 (wave-level atomicity грубая). При wave из 5 эпиков и crash после 3-го -- экономия 3 * $0.50-2.00 на повторном execute. Temporal использует Saga с per-step compensations; Conductor трекает `[x]` на уровне subtask.
+**Почему важно:** При crash между `session.Execute()` и `SaveState()` завершённый-но-несохранённый эпик будет переисполнен. Temporal использует Saga с per-step compensations; Conductor трекает `[x]` на уровне subtask.
 
-**Предлагаемое решение:** Разбить execute блок на per-epic цикл. После каждого эпика -- обновить state. При crash recovery -- пропускать завершённые эпики. Поле `CurrentEpic` уже существует в EpicState.
+**Предлагаемое решение:** Установить `state.CurrentEpic = epicID` ПЕРЕД запуском эпика + SaveState до runner.Run, чтобы при crash recovery было ясно какой эпик прервался.
 
-**Архитектурные блокеры из adversarial review:**
-- F2.2-D1 (CRITICAL): runner.Run обрабатывает ВСЕ open задачи в sprint-tasks.md. Per-epic execution требует per-epic файлы или scope filter в runner. Масштаб рефакторинга недооценён
-- F2.2-D2 (HIGH): CurrentEpic не устанавливается в SaveState
-- F2.2-D3 (MEDIUM): Оценка "~80 строк" занижена -- реально 150-200+ из-за изменения RunnerFn контракта
+**Решение (2026-03-16):** `state.CurrentEpic = epicID` + `SaveState()` добавлены в `cmd/ralph/run.go` перед вызовом `runner.Run()`. После завершения эпика `CurrentEpic` сбрасывается в `""` (уже было). Блокер F2.2-D2 закрыт.
+
+**Оставшиеся архитектурные блокеры:**
+- F2.2-D1 (CRITICAL): runner.Run обрабатывает ВСЕ open задачи в sprint-tasks.md. Per-epic execution требует per-epic файлы или scope filter в runner. Масштаб рефакторинга недооценён — НЕ относится к P-05, это отдельная проблема per-epic scope
+- ~~F2.2-D2 (HIGH): CurrentEpic не устанавливается ПЕРЕД выполнением эпика~~ — **ЗАКРЫТ**
+- F2.2-D3 (MEDIUM): Оценка "~80 строк" занижена — НЕ относится к P-05, это оценка per-epic scope refactoring
 
 **Источник:** Критика З-3, fix-criticism-replanning-checkpointing.md (Вариант A), fix-criticism-unified-plan.md (Проблема 3), final-implementation-plan.md (2.2)
 **Ссылки:**
@@ -163,7 +167,7 @@
 - `docs/sprint-artifacts/final-plan-review.md` (F2.2-D1..D3)
 - `docs/sprint-artifacts/research-workflow-engines.md` (Temporal Saga per-step compensations)
 - `docs/sprint-artifacts/research-conductor-deep.md` (Conductor fcoury -- subtask `[x]` tracking)
-**Статус:** Открыт
+**Статус:** Закрыт — исправлено в cmd/ralph/run.go (CurrentEpic + SaveState перед runner.Run)
 **Зависимости:** P-01 (cascade skip -- per-epic skip logic)
 
 ---
@@ -270,11 +274,13 @@
 
 ### P-10: Wave regeneration ломает reconcile [P1] [S]
 
-**Суть:** При повторном запуске `ralph plan --interleaved --force` для wave 2 GenerateWave перегенерирует задачи с новыми task hash'ами. ReconcileOnStartup не может сопоставить старые коммиты `[task:abc123]` с новыми hash'ами. Задачи считаются невыполненными -- бесконечный loop.
+**Суть:** При повторном запуске `ralph plan --interleaved` для wave 2 GenerateWave может перегенерировать задачи с новыми task hash'ами. ReconcileOnStartup не может сопоставить старые коммиты `[task:abc123]` с новыми hash'ами. Задачи считаются невыполненными -- бесконечный loop.
 
-**Почему важно:** Стоимость: ~$3.00 (перезапуск уже сделанных задач). Epic file caching (dca1654) смягчает проблему, но не решает полностью при `--force`.
+**Почему важно:** Стоимость: ~$3.00 (перезапуск уже сделанных задач). Epic file caching (dca1654) смягчает проблему через hash-сравнение (EpicPlanHash + CompletedHash).
 
-**Предлагаемое решение:** Дополнительная проверка: если файл `epic-N-{id}.md` уже существует И sprint-tasks.md содержит задачи для этого эпика -- skip generation. Частично решено через caching (кеш по хешу epic-plan + completed), но `--force` обходит кеш.
+**Уточнение (верификация 2026-03-16):** ~~Ранее считалось что `--force` обходит кеш~~ -- на самом деле `--force` (флаг `cmd/ralph/plan.go:31`) обходит ТОЛЬКО size warning (`checkSizeGuard`), а не кеширование. Кеш управляется hash-сравнением в `loadCachedWaveTasks` и обновляется автоматически при изменении epic-plan или списка completed. Проблема перегенерации возникает только при реальном изменении содержимого плана.
+
+**Предлагаемое решение:** Дополнительная проверка: если файл `epic-N-{id}.md` уже существует И sprint-tasks.md содержит задачи для этого эпика -- skip generation. Частично решено через caching (кеш по хешу epic-plan + completed).
 
 **Архитектурные блокеры:** нет
 **Источник:** issues-wave2.md (W2-3)
@@ -654,12 +660,12 @@ Adversarial review выявил CRITICAL дефект F2.3-D1: `for waveIdx` ц�
 | P-02 | BLOCKER marker в execute | P0 | S | Research, plan 1.3 | -- | Открыт |
 | P-03 | GenWave retry + backoff | P0 | S | Критика З-6, fix-gates, plan 1.2 | -- | Открыт |
 | P-04 | Трёхслойная blocker detection | P1 | L | Research, reactive design, plan 2.1 | P-02 | Открыт |
-| P-05 | Per-epic state persistence | P1 | M | Критика З-3, fix-checkpoint, plan 2.2 | P-01 | Открыт |
+| P-05 | CurrentEpic не устанавливается при выполнении | P1 | M | Критика З-3, fix-checkpoint, plan 2.2 | P-01 | Закрыт (run.go: CurrentEpic + SaveState) |
 | P-06 | Tail replan | P1 | L | Критика З-2/З-16/З-17, plan 2.3 | P-05 | Открыт |
 | P-07 | InjectSharedFileDeps | P1 | M | Критика З-5, fix-deps, plan 2.4 | -- | Открыт |
 | P-08 | verify_command | P1 | S | Критика З-4/З-13/З-14, fix-gates, plan 3.1 | -- | Открыт |
 | P-09 | Max turns для fix-сессий | P2 | S | Wave2 W2-2, CLAUDE.md | -- | Открыт (понижен с P1, частично решено DynamicChunkSize) |
-| P-10 | Wave regeneration при --force | P1 | S | Wave2 W2-3 | -- | Частично |
+| P-10 | Wave regeneration (hash mismatch) | P1 | S | Wave2 W2-3 | -- | Частично (--force не влияет на кеш) |
 | P-11 | Resume skip при stuck | P2 | S | Wave2 W2-4, review E.2 | -- | Открыт |
 | P-12 | 4-level classification | P2 | M | Plan 3.2 | P-04 | Открыт |
 | P-13 | Fallback prompt strategy | P2 | S | Plan 3.3 | P-12 | Открыт |
@@ -675,7 +681,7 @@ Adversarial review выявил CRITICAL дефект F2.3-D1: `for waveIdx` ц�
 | P-23 | Ранняя валидация epic-plan | P3 | XS | Критика З-10 | -- | Закрыт (реализовано в plan/validate.go) |
 | P-24 | Filtered findings=0 guard | P3 | XS | CLAUDE.md бэклог | -- | Закрыт (b252712, runner.go:1632-1645) |
 
-**Итого: 24 проблемы (21 открытых + 2 закрытых + 1 понижен): 3 P0, 6 P1, 7 P2, 6 P3 (2 closed)**
+**Итого: 24 проблемы (20 открытых + 3 закрытых + 1 понижен): 3 P0, 5 P1, 7 P2, 6 P3 (3 closed: P-05, P-23, P-24)**
 
 ---
 
@@ -739,3 +745,199 @@ Adversarial review выявил CRITICAL дефект F2.3-D1: `for waveIdx` ц�
 | W2-7: Auto-distill | РЕШЕНО | ИСПРАВЛЕНО (b252712) |
 | W2-8: clean=false findings=false | РЕШЕНО | ИСПРАВЛЕНО (b252712) |
 | W2-9: Wave state resume | РЕШЕНО | ИСПРАВЛЕНО (b252712) |
+
+---
+
+## Верификация против кода (2026-03-16)
+
+9 проблем проверены через анализ исходного кода (Serena + Explore agents):
+
+| Issue | Вердикт | Ключевые находки |
+|-------|---------|-----------------|
+| P-01 | **Корректен** | `runInterleaved` не проверяет зависимости skipped эпиков. `completedEpics` не обновляется при skip (goto waveEnd пропускает строки 747-749) |
+| P-02 | **Корректен** | 0 вхождений "BLOCKER" в Go/промптах. Нет парсинга в runner.go, нет Blocker Protocol в execute.md |
+| P-03 | **Корректен** | Execute: exponential backoff `1<<n` (runner.go:1408-1430). GenWave: `if genErr != nil { return }` (plan.go:689) — мгновенный fatal |
+| P-05 | **Уточнён → Закрыт** | State сохраняется per-epic (run.go:275), НЕ per-wave. `CurrentEpic` теперь устанавливается + SaveState перед runner.Run |
+| P-07 | **Корректен** | DAG строится только из `depends_on` (epic.go:69-72). shared_files — только validation warning (validate.go:150-177) |
+| P-08 | **Корректен** | Нет `VerifyCommand` в Config. Единственный критерий успеха: `headAfter != cycleStartSHA` |
+| P-10 | **Исправлен** | `--force` обходит ТОЛЬКО size warning (`checkSizeGuard`), а не кеширование. Кеш управляется EpicPlanHash + CompletedHash |
+| P-11 | **Корректен** | `ResumeExtractFn` вызывается безусловно (runner.go:1424) без guard на `retryReason` |
+| P-24 | **Корректен** | Guard `if len(rr.Findings) == 0 { break }` подтверждён в runner.go:1632-1645 |
+
+---
+
+## Кластерный анализ проблем (2026-03-16)
+
+### Кластеры корневых причин
+
+**Кластер A: "DAG игнорируется в runtime"** → P-01, P-07, P-18, P-21
+DAG используется только для группировки в волны, а runtime-оркестрация зависимости игнорирует. Нет enforcement что зависимый эпик не запускается при skipped dependency, shared_files не влияют на scheduling, инварианты не формализованы, breaking changes не обнаруживаются.
+
+**Кластер B: "Нет понимания 'почему задача не получилась'"** → P-02, P-04, P-12, P-13, P-14, P-19
+Система не умеет классифицировать причину неудачи. Всё — одинаковый retry. Нет structured exit signal от Claude, нет автоматического определения blocker, бинарный success/fail вместо градации, нет выбора стратегии retry, нет persistence blocker entity.
+
+**Кластер C: "Frozen plan"** → P-06, P-22
+Epic-plan генерируется один раз и не пересматривается. LEARNINGS и метрики не влияют на оставшийся план.
+
+**Кластер D: "Нет объективной верификации"** → P-08, P-21
+Единственный критерий успеха — HEAD changed. Нет запуска тестов, нет проверки компиляции. P-21 — та же verify_command между волнами.
+
+**Кластер E: "Асимметрия error recovery"** → P-03, P-11
+Execute имеет полный retry+backoff+gate, GenWave — мгновенный fatal, Resume — безусловный запуск.
+
+**Кластер F: "Review не адаптируется к масштабу"** → P-09, P-15, P-16
+5 sub-agents для тривиальных задач, max_turns не учитывает findings count, context overflow при большом diff.
+
+**Независимые:** P-10 (hash stability, частично решён), P-17 (NDI checkpoints, R&D), P-20 (output contract)
+
+### Каскады исправлений (fix A → упрощает B)
+
+```
+P-02 (BLOCKER marker) ──→ P-04 (3-layer detection) ──→ P-12 (4-level classification) ──→ P-13 (fallback strategy)
+                                                    ├──→ P-14 (blocker persistence)
+                                                    └──→ P-19 (micro-diagnostic)
+
+P-01 (cascade skip)    ──→ P-18 (формальные инварианты — skipSet = 1 строка проверки)
+                       └──→ P-07 (InjectSharedFileDeps — новые deps подхватываются skipSet)
+
+P-08 (verify_command)  ──→ P-21 (runtime-несовместимости — та же функция между волнами)
+
+P-06 (tail replan)     ──→ P-22 (LEARNINGS → replan — доп. trigger для shouldReplan())
+```
+
+### Архитектурные вопросы (обновлено 2026-03-17)
+
+**ВАЖНО:** Q1 (failure classification), Q2 (DAG enforcement), Q3 (replanning), Q4 (verify_command), Q6 (micro-diagnostic) **объединены в один вопрос** — это неразрывная система "обнаружение проблем + реакция + адаптация плана". Cascade skip — безусловный фундамент для всех вариантов.
+
+#### Ключевые находки из ресёрча (30+ систем, 14 конкурентов)
+
+- **Ни один конкурент** не комбинирует: failure diagnosis + cascade skip + tail replan
+- Детерминистические слои (behavioral, BLOCKER marker, regex) дёшевы, но **не умеют рассуждать** — знают ЧТО сломалось, но не ПОЧЕМУ план надо менять и КАК
+- LLM-вызовы умеют рассуждать, но стоят денег и могут галлюцинировать
+- verify_command — **фундамент** (без объективного теста всё на слабых сигналах "HEAD changed")
+- Haiku: используется как diagnostic (Step 0) и rewrite (Step 2) в единой лестнице. Модель настраиваемая через `diagnostic_model`/`rewrite_model`
+- Task rewrite через Haiku **принят** как Step 2 лестницы (ранее отвергнут как "micro-replan через execute.md" — теперь отдельная дешёвая сессия)
+- Living Plan **отвергнут** — overengineering для single-user CLI
+- Claude следует ЗАДАЧЕ, не LEARNINGS (R-4) — LEARNINGS = контекст для rewriter/replanner
+
+#### Безусловный фундамент (во ВСЕХ вариантах)
+
+1. **Cascade skip** — epic failed/skipped → все транзитивно зависимые auto-skip через BFS по DAG
+2. **verify_command** — объективный тест (`go test`, `npm test`) после коммита, перед review
+3. **GenWave retry** — exponential backoff для генерации волн (устраняет асимметрию error recovery)
+4. **BLOCKER marker** — prompt instruction в execute.md + regex парсинг `[BLOCKER: reason]` (бесплатный бонус, ненадёжен сам по себе)
+
+#### Решение: Cascade skip → автоматический rewrite/regen через единую лестницу
+
+Cascade skip = **временное состояние**. Ни одна задача не пропускается навсегда (R-2).
+
+При любом stuck/spinning/exhausted → единая лестница эскалации (Steps 0-5) автоматически пытается исправить задачу через rewrite → epic regen → tail replan. Нет порога ">50%" — реагируем на каждый случай. См. "ПРИНЯТОЕ РЕШЕНИЕ" ниже.
+
+---
+
+### ПРИНЯТОЕ РЕШЕНИЕ: Единая эскалационная лестница (2026-03-17)
+
+**Статус:** APPROVED WITH CHANGES (верификация: verification-3trigger-design.md)
+
+#### Принцип: одна лестница, три точки входа
+
+Единая цепочка эскалации от дешёвого к дорогому. Три триггера — не отдельные системы, а **точки входа** в ту же лестницу:
+
+```
+Step 0: Haiku diagnostic ($0.02) — "continue / rewrite / add prerequisite"
+  ↓
+Step 1: Error injection ($0) — verify_command errors в prompt, 2 retry
+  ↓
+Step 2: Haiku rewrite ($0.05) — переписать задачу, reset counters, retry
+  ↓  (если после rewrite опять stuck → пропустить Step 1, сразу Step 3: M-2)
+Step 3: Epic regen ($0.30) — перегенерировать оставшиеся задачи эпика
+  ↓
+Step 4: Tail replan ($0.50-1.00) — перегенерировать ВСЕ оставшиеся волны
+  ↓
+Step 5: Cascade skip (temporary) + лог диагностики для человека
+```
+
+**Быстрый путь:** BLOCKER marker → сразу Step 3 (M-3), минуя Steps 1-2.
+
+#### Три триггера = три точки входа
+
+| Триггер | Определение | Точка входа |
+|---------|------------|-------------|
+| **STUCK** | progressFiles() не меняются 3 итерации. Claude ничего не делает. | Step 1 (Error injection) |
+| **SPINNING** | Все review-циклы исчерпаны (max_review_iterations=6), dirty files менялись, но задача не завершилась. Задача описана неправильно. | Step 2 (Haiku rewrite) |
+| **EXHAUSTED** | Все 3 execute-попытки (max_iterations=3) в одном review-цикле исчерпаны без коммита. Claude работал (dirty files менялись), но не смог завершить ни одну попытку. | Step 0 (Haiku diagnostic) |
+
+#### Обязательные изменения (M-1..M-5 из верификации)
+
+- **M-1:** "continue" из Step 0 = сброс executeAttempts + 1 доп. review cycle. Max 1 continue на задачу.
+- **M-2:** После Step 2 (rewrite), повторный stuck → сразу Step 3 (пропуск Step 1). Флаг `wasRewritten`.
+- **M-3:** BLOCKER marker → быстрый путь сразу в Step 3 (epic regen).
+- **M-4:** Truncate verify_command output до 2000 символов.
+- **M-5:** Wave loop restructure для Step 4 (tail replan) — outer/inner loop pattern.
+
+#### Настраиваемые модели
+
+```yaml
+diagnostic_model: "claude-haiku-4-5"    # Step 0: diagnostic
+rewrite_model: "claude-haiku-4-5"       # Step 2: task rewrite
+regen_model: "claude-sonnet-4-6"        # Steps 3-4: epic/plan regen
+```
+
+#### Контекст для каждого шага
+
+| Шаг | Получает |
+|-----|---------|
+| Step 0 (diagnostic) | Task description + verify errors + LEARNINGS + file tree |
+| Step 1 (error injection) | verify_command output (truncated 2000 chars) |
+| Step 2 (rewrite) | Task + verify errors + LEARNINGS + file tree |
+| Step 3 (epic regen) | Epic desc + completed tasks + failed tasks + errors + LEARNINGS |
+| Step 4 (tail replan) | Epic-plan + completed epics + failed + LEARNINGS + code state |
+
+#### Ключевые находки из верификации
+
+- STUCK и EXHAUSTED **взаимно исключают** друг друга (dirty files либо менялись, либо нет)
+- Step 3 (epic regen) **НЕ требует restructure** wave loop — runner.Run перечитывает sprint-tasks.md каждую итерацию
+- Без verify_command лестница работает, но значительно менее эффективна
+- Cascade skip = **временное состояние** до replan (R-2: ни одна задача не пропускается навсегда)
+
+#### Реализация
+
+| Фаза | Что | LOC | Дни |
+|------|-----|-----|-----|
+| Phase 1 | Foundation (F-1..F-5) + С-1,С-2,С-4 + Steps 1-2 (error injection + Haiku rewrite) | ~550 | 10-12 |
+| Phase 2 | Step 0 (diagnostic) + Step 3 (epic regen) + Step 4 (tail replan) + M-1..M-5 | ~350 | 7-10 |
+| Phase 3 | Tiered review (С-5) + Reference patching (proactive) + Rollback | ~200 | 5-7 |
+| **Итого** | | **~1100** | **22-29** |
+
+---
+
+### Полная карта issues → решения (ФИНАЛЬНАЯ)
+
+| Issue | Решение | Фаза | Статус |
+|-------|---------|------|--------|
+| P-01 | F-1: Cascade skip (BFS по DAG, temporary) | Phase 1 | ✅ Foundation |
+| P-02 | F-4: BLOCKER marker + M-3 быстрый путь в Step 3 | Phase 1 | ✅ Foundation |
+| P-03 | F-3: GenWave retry + backoff | Phase 1 | ✅ Foundation |
+| P-04 | F-5 + С-1: progressFiles() + stuck_threshold=3 + С-4 crash detection | Phase 1 | ✅ Foundation |
+| P-05 | Закрыт (CurrentEpic fix) | — | ✅ Done |
+| P-06 | Steps 2-4: Haiku rewrite → Epic regen → Tail replan (автоматический) | Phase 1-2 | ✅ Решён |
+| P-07 | Growth backlog (sequential execution = no conflicts сейчас) | Growth | Backlog |
+| P-08 | F-2: verify_command (фундамент для всей лестницы) | Phase 1 | ✅ Foundation |
+| P-09 | С-5: Tiered review (light для мелких дифов) | Phase 3 | Phase 3 |
+| P-10 | Частично решено кешированием + epic regen при необходимости | Phase 2 | Backlog |
+| P-11 | С-2: Skip resume при stuck | Phase 1 | ✅ Решён |
+| P-12 | 3 триггера (STUCK/SPINNING/EXHAUSTED) заменяют 4-level classification | Phase 1-2 | ✅ Заменён |
+| P-13 | Step 2 (Haiku rewrite) заменяет fallback prompt strategy | Phase 1 | ✅ Заменён |
+| P-14 | Entity cascade через LEARNINGS контекст в Steps 2-4 | Phase 2 | Phase 2 |
+| P-15 | С-5: Tiered review | Phase 3 | Phase 3 |
+| P-16 | С-5: Гарантированный review output | Phase 3 | Phase 3 |
+| P-17 | F-5 (dirty files сохраняются) снижает потребность | — | Backlog |
+| P-18 | М-2, M-3 (флаги wasRewritten, BLOCKER fast path) = частичные инварианты | Phase 2 | Phase 2 |
+| P-19 | Step 0 (Haiku diagnostic) заменяет micro-diagnostic | Phase 2 | ✅ Заменён |
+| P-20 | Нет реальных проблем | — | Backlog |
+| P-21 | verify_command (F-2) между волнами | Phase 2 | Phase 2 |
+| P-22 | LEARNINGS как контекст для Steps 2-4 | Phase 1 | ✅ Решён |
+| P-23 | Закрыт (plan/validate.go) | — | ✅ Done |
+| P-24 | Закрыт (runner.go guard) | — | ✅ Done |
+
+**Итого: 10 решено/заменено, 3 закрыто ранее, 5 в Phase 2-3, 3 в Growth/Backlog, 3 уже done = 24/24 учтены**

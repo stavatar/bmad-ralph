@@ -1,6 +1,6 @@
 # Story 25.3: GenWave Retry + Exponential Backoff
 
-Status: review
+Status: done
 
 ## Story
 

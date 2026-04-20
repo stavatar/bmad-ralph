@@ -1,6 +1,6 @@
 # Story 24.2: Haiku Diagnostic Prompt + RunDiagnostic Function
 
-Status: review
+Status: done
 
 ## Story
 

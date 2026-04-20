@@ -1,6 +1,6 @@
 # Story 23.2: Haiku Rewrite Prompt + RewriteTask Function
 
-Status: review
+Status: done
 
 ## Story
 

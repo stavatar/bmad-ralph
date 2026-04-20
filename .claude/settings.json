@@ -1,36 +1,47 @@
 {
   "hooks": {
-    "SessionStart": [
+    "PostToolUse": [
       {
-        "matcher": "",
         "hooks": [
           {
-            "type": "command",
-            "command": "cat .claude/critical-rules.md"
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/fix-crlf.sh",
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "Edit|Write"
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "command": ".ralph/hooks/count-compact.sh",
+            "type": "command"
+          }
+        ],
+        "matcher": "auto"
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "Edit|Write",
         "hooks": [
           {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/pre-edit-checklist.sh"
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/pre-edit-checklist.sh",
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": "Edit|Write"
       }
     ],
-    "PostToolUse": [
+    "SessionStart": [
       {
-        "matcher": "Edit|Write",
         "hooks": [
           {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/fix-crlf.sh"
+            "command": "cat .claude/critical-rules.md",
+            "type": "command"
           }
-        ]
+        ],
+        "matcher": ""
       }
     ]
   }

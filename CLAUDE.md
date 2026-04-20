@@ -95,6 +95,11 @@ See `docs/project-context.md` for full architecture context.
 
 ## Growth: Идеи для будущих итераций (не реализовывать сейчас)
 
+- **InjectSharedFileDeps (P-07):** Когда параллельный run будет реализован (git worktree),
+  добавить `InjectSharedFileDeps()` в plan/epic.go — пересекающиеся shared_files между
+  эпиками автоматически создают implicit depends_on, предотвращая merge conflicts.
+  Сейчас неактуально: эпики в волне выполняются последовательно.
+
 - **Динамическое встраивание LEARNINGS в workflow:** Парсить LEARNINGS.md и вставлять
   релевантные записи прямо в шаги execute-workflow (например, "session must skip RED" →
   Step 2: "If test file already exists — skip RED phase"). Требует LLM-классификации
@@ -114,3 +119,4 @@ See `docs/project-context.md` for full architecture context.
 
 - **Execute turns vs review findings**: при лимите 11 ходов executor может не успеть исправить все замечания ревью + написать тесты + закоммитить. Проблема особенно острая когда: (1) findings много (3+), (2) fix требует отладки (сложные тесты), (3) executor тратит ходы на диагностику. Варианты решения: адаптивный лимит ходов в зависимости от числа findings, разбивка findings на несколько execute-циклов по одному, или отдельная фаза commit после execute.
 - **Filtered findings = 0 → execute**: когда runner фильтрует findings до 0 (бюджет исчерпан или все ниже порога), он всё равно запускает следующий execute-цикл. Executor видит findings в review-findings.md и застревает. Нужно: если after_filter=0 → принять как clean, не стартовать execute.
+- **no_commit but already committed → forced commit**: когда runner определяет что task уже закоммичен (`git log --grep='task:HASH'` находит коммит) но текущая попытка не сделала новый коммит, runner должен выполнить принудительный `git add -A && git commit` перед тем как принять задачу как done — иначе незакоммиченные изменения из рабочего дерева теряются молча.

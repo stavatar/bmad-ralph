@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Контекстное окно LLM: относительная vs абсолютная деградация</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 13px; color: #1a1a1a; background: #f8f9fa; line-height: 1.55; }
+  .page { max-width: 1100px; margin: 0 auto; background: #fff; }
+
+  .header { background: #003d5c; color: #fff; padding: 28px 40px 20px; }
+  .header .label { font-size: 10px; letter-spacing: 2px; text-transform: uppercase; color: #7ab3cc; margin-bottom: 8px; }
+  .header h1 { font-size: 21px; font-weight: 700; line-height: 1.3; margin-bottom: 5px; }
+  .header .subtitle { font-size: 12px; color: #a8cfe0; }
+  .header .meta { margin-top: 12px; font-size: 11px; color: #7ab3cc; display: flex; gap: 24px; }
+
+  .dashboard { background: #003d5c; border-top: 1px solid #1a5570; padding: 14px 40px 18px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .metric-card { background: #00537a; padding: 11px 13px; }
+  .metric-card .m-label { font-size: 9px; color: #7ab3cc; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 3px; }
+  .metric-card .m-value { font-size: 18px; font-weight: 700; color: #fff; }
+  .metric-card .m-sub { font-size: 10px; color: #a8cfe0; margin-top: 2px; }
+
+  .content { padding: 28px 40px; }
+  .section { margin-bottom: 28px; }
+  .section h2 { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #003d5c; border-bottom: 2px solid #003d5c; padding-bottom: 5px; margin-bottom: 14px; }
+  .section h3 { font-size: 12px; font-weight: 700; color: #003d5c; margin: 14px 0 7px; }
+  p { margin-bottom: 9px; color: #333; font-size: 12.5px; }
+
+  .callout { padding: 12px 16px; margin: 12px 0; font-size: 12px; }
+  .callout-answer { background: #d1fae5; border-left: 4px solid #059669; }
+  .callout-answer strong { display: block; color: #065f46; margin-bottom: 3px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .callout-warn { background: #fef3c7; border-left: 4px solid #d97706; }
+  .callout-warn strong { display: block; color: #92400e; margin-bottom: 3px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .callout-info { background: #e0f2fe; border-left: 4px solid #0284c7; }
+  .callout-info strong { display: block; color: #0c4a6e; margin-bottom: 3px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+
+  table { width: 100%; border-collapse: collapse; margin: 10px 0 14px; font-size: 12px; }
+  th { background: #003d5c; color: #fff; padding: 7px 10px; text-align: left; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  td { padding: 6px 10px; border-bottom: 1px solid #e9ecef; vertical-align: middle; }
+  tr:nth-child(even) td { background: #f8f9fa; }
+  tr:hover td { background: #e8f4f8; }
+  .td-best { color: #065f46; font-weight: 700; }
+  .td-bad { color: #991b1b; }
+  .td-mid { color: #92400e; }
+  .td-na { color: #9ca3af; font-style: italic; }
+
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 10px 0; }
+  .box { border: 1px solid #e9ecef; padding: 14px; }
+  .box h4 { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 10px; color: #003d5c; }
+  .box p { font-size: 12px; margin-bottom: 6px; }
+
+  .zones { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 10px 0; }
+  .zone { padding: 10px 12px; text-align: center; }
+  .zone .z-range { font-size: 11px; font-weight: 700; margin-bottom: 3px; }
+  .zone .z-pct { font-size: 9px; color: #6b7280; margin-bottom: 4px; }
+  .zone .z-rel { font-size: 18px; font-weight: 700; margin-bottom: 3px; }
+  .zone .z-label { font-size: 10px; }
+  .zone-1 { background: #d1fae5; }
+  .zone-2 { background: #bbf7d0; }
+  .zone-3 { background: #fef3c7; }
+  .zone-4 { background: #fee2e2; }
+
+  .answer-block { background: #003d5c; color: #fff; padding: 16px 20px; margin: 16px 0; }
+  .answer-block h3 { font-size: 12px; color: #7ab3cc; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 10px; font-weight: 600; }
+  .answer-block .q { font-size: 13px; font-weight: 700; margin-bottom: 6px; }
+  .answer-block .a { font-size: 12px; color: #a8cfe0; line-height: 1.5; }
+  .answer-block .a strong { color: #fff; }
+
+  .rec-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin: 10px 0; }
+  .rec-card { background: #f8f9fa; border-top: 3px solid #003d5c; padding: 12px; }
+  .rec-card h4 { font-size: 11px; font-weight: 700; color: #003d5c; margin-bottom: 6px; }
+  .rec-card p { font-size: 11px; color: #4b5563; margin-bottom: 4px; }
+
+  .footer { background: #f8f9fa; border-top: 1px solid #e9ecef; padding: 14px 40px; font-size: 11px; color: #6b7280; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+<div class="page">
+
+<div class="header">
+  <div class="label">Исследовательский отчёт — Deep Mode</div>
+  <h1>Контекстное окно LLM: относительная vs абсолютная деградация</h1>
+  <div class="subtitle">Правило 40–50%, архитектура RoPE, сравнение 200K и 1M моделей — применение к Claude 4.6</div>
+  <div class="meta">
+    <span>27 марта 2026</span>
+    <span>22 источника</span>
+    <span>RULER · NoLiMa · Chroma · YaRN · EMNLP 2025</span>
+  </div>
+</div>
+
+<div class="dashboard">
+  <div class="metric-card">
+    <div class="m-label">Эффективный контекст</div>
+    <div class="m-value">50–65%</div>
+    <div class="m-sub">RULER: от рекламируемого максимума</div>
+  </div>
+  <div class="metric-card">
+    <div class="m-label">Claude 4.6 безопасно</div>
+    <div class="m-value">~400K</div>
+    <div class="m-sub">токенов (40% от 1M) для 85%+ качества</div>
+  </div>
+  <div class="metric-card">
+    <div class="m-label">Деградация тип</div>
+    <div class="m-value">Относит.</div>
+    <div class="m-sub">привязана к % заполнения, не к абс. числу</div>
+  </div>
+  <div class="metric-card">
+    <div class="m-label">100K в 1M vs 200K</div>
+    <div class="m-value">Разное</div>
+    <div class="m-sub">10% fill vs 50% fill — разный RoPE сигнал</div>
+  </div>
+</div>
+
+<div class="content">
+
+<!-- Три ключевых ответа -->
+<div class="answer-block">
+  <h3>Три ключевых вопроса — три ответа</h3>
+  <div class="q">1. Деградация относительная или абсолютная?</div>
+  <div class="a" style="margin-bottom:12px;"><strong>Преимущественно относительная.</strong> Правило 40–50% считается от максимального окна модели. Для 1M-модели безопасная зона — 400–500K, не 80–100K.</div>
+  <div class="q">2. Одинаково ли 100K в 200K-модели и в 1M-модели?</div>
+  <div class="a" style="margin-bottom:12px;"><strong>Нет, не одинаково</strong> — по позиционной логике RoPE: в 200K-модели 100K = 50% заполнения, в 1M-модели 100K = 10%. При одинаковых весах (вероятный случай для Claude 4.6) — разница минимальна при 100K токенах, но принципиальна при 300K+.</div>
+  <div class="q">3. Актуальны ли старые исследования (до 2024) для Claude 4.6?</div>
+  <div class="a"><strong>Принципы — да, цифры — нет.</strong> U-кривая внимания и RoPE decay работают. Но Claude 4.6 деградирует в 3–5× медленнее, чем Claude 3.5. Пороги 2023 года неприменимы.</div>
+</div>
+
+<!-- Откуда взялось правило 40-50% -->
+<div class="section">
+  <h2>1. Откуда взялось правило 40–50%</h2>
+  <p>Правило появилось как практическая рекомендация в 2023–2024 годах на основе трёх независимых исследований: RULER (NVIDIA), NoLiMa (Adobe), и «Lost in the Middle» (Stanford/MIT). Все три изучали модели с контекстными окнами 128K–200K и обнаружили, что производительность заметно деградирует задолго до достижения технического максимума.</p>
+  <p>Ключевой вопрос, который оставался открытым: применимо ли это к 1M-моделям, и от какого числа считать 40–50%? Ответ, подтверждённый шестью независимыми источниками: <strong>от максимального окна той модели, которую вы используете</strong>.</p>
+
+  <h3>RULER: реальный контекст = 50–65% рекламируемого [1]</h3>
+  <p>NVIDIA разработала бенчмарк RULER для измерения разрыва между заявленным и реальным контекстом. Он расширяет задачи beyond NIAH (needle-in-a-haystack) с добавлением multi-hop reasoning.</p>
+  <table>
+    <thead><tr><th>Модель (заявл. контекст)</th><th>Точность @ 4K</th><th>Точность @ 128K</th><th>Падение</th></tr></thead>
+    <tbody>
+      <tr><td>GPT-4-1106 (128K)</td><td class="td-best">96,6%</td><td>81,2%</td><td class="td-mid">−15,4 пп</td></tr>
+      <tr><td>Llama 3.1-70B (128K)</td><td class="td-best">96,5%</td><td>66,6%</td><td class="td-bad">−29,9 пп</td></tr>
+    </tbody>
+  </table>
+  <div class="callout callout-answer">
+    <strong>Вывод RULER</strong>
+    Деградация происходит пропорционально к заполнению окна. Большинство моделей сохраняют приемлемое качество в 50–65% от максимума. Для 1M-модели это 500–650K токенов.
+  </div>
+
+  <h3>NoLiMa: эффективная длина — относительная метрика [2]</h3>
+  <p>Adobe Research (ICML 2025) ввела строгое определение: «эффективная длина» = максимальная тестируемая длина, где модель сохраняет ≥85% своего результата при 1K токенах. Это <em>относительная</em> метрика — 85% от собственного базового результата модели, не от абсолютного числа.</p>
+  <table>
+    <thead><tr><th>Модель</th><th>1K (база)</th><th>8K</th><th>32K</th><th>Падение</th></tr></thead>
+    <tbody>
+      <tr><td>GPT-4o</td><td class="td-best">98,1%</td><td>89,2%</td><td>69,7%</td><td class="td-mid">−28,4 пп</td></tr>
+      <tr><td>Claude 3.5 Sonnet</td><td>85,4%</td><td>61,7%</td><td>29,8%</td><td class="td-bad">−55,6 пп</td></tr>
+      <tr><td>Llama 3.3 70B</td><td>94,2%</td><td>72,1%</td><td>42,7%</td><td class="td-bad">−51,5 пп</td></tr>
+    </tbody>
+  </table>
+  <div class="callout callout-warn">
+    <strong>Важное ограничение</strong>
+    Эти данные — Claude 3.5 Sonnet, не 4.6. Тест ограничен 32K токенами. Для Claude 4.6 с 1M окном числа принципиально лучше.
+  </div>
+</div>
+
+<!-- Архитектура RoPE -->
+<div class="section">
+  <h2>2. Почему RoPE делает деградацию относительной</h2>
+  <p>Rotary Position Embedding (RoPE, Su et al., 2021) — доминирующее позиционное кодирование в современных LLM. Ключевое свойство: RoPE имеет встроенный <em>long-term decay</em> — внимание к токенам экспоненциально затухает с увеличением расстояния [4][5].</p>
+
+  <div class="two-col">
+    <div class="box">
+      <h4>200K модель — токен на позиции 100K</h4>
+      <p>Относительная позиция: <strong>50% от максимума</strong></p>
+      <p>RoPE-вращение: высокая фаза → умеренное внимание</p>
+      <p>Эффект: "середина" документа → потеря внимания</p>
+      <p>Аналог: токен находится в "danger zone" lost-in-the-middle</p>
+    </div>
+    <div class="box">
+      <h4>1M модель — токен на позиции 100K</h4>
+      <p>Относительная позиция: <strong>10% от максимума</strong></p>
+      <p>RoPE-вращение: низкая фаза → высокое внимание</p>
+      <p>Эффект: "начало" документа → максимальная надёжность</p>
+      <p>Аналог: токен находится в "safe zone" первой десятой части</p>
+    </div>
+  </div>
+
+  <p>YaRN (Peng et al., ICLR 2024) — наиболее эффективный метод расширения контекста — подтвердил: при правильном расширении модели <strong>сохраняют краткоконтекстные способности</strong> без потерь [6]. Это означает, что 1M-обученная модель при коротких входах работает не хуже 200K-модели при коротких входах.</p>
+
+  <div class="callout callout-answer">
+    <strong>Ответ на вопрос: одинаково ли 100K в 200K- и 1M-модели?</strong>
+    Если Claude 4.6 обучался нативно с 1M θ (вероятно), то через `sonnet` и `sonnet[1m]` при 100K входных токенов — результат идентичен (один model ID, одни веса). Разница проявляется только при превышении 200K. Если бы это были архитектурно разные модели с разным θ — 100K в 1M-модели было бы надёжнее из-за меньшего relative fill.
+  </div>
+</div>
+
+<!-- Абсолютный эффект -->
+<div class="section">
+  <h2>3. Абсолютный эффект: длина контекста вредит сама по себе</h2>
+  <p>«Context Length Alone Hurts LLM Performance Despite Perfect Retrieval» (EMNLP Findings 2025) — критически важный эксперимент: что если заполнять контекст только пробелами? [7]</p>
+  <table>
+    <thead><tr><th>Условие</th><th>Модель</th><th>Потеря качества</th></tr></thead>
+    <tbody>
+      <tr><td>30K пробельных токенов (whitespace padding)</td><td>Llama-3.1-8B</td><td class="td-mid">минимум −7%</td></tr>
+      <tr><td>30K пробельных токенов</td><td>Llama-3.1-8B, VarSum</td><td class="td-bad">−48%</td></tr>
+      <tr><td>30K пробельных токенов</td><td>Llama-3.1-8B, GSM8K</td><td class="td-bad">−30%</td></tr>
+      <tr><td>Реальные дистракторы</td><td>Разные модели</td><td class="td-bad">до −85%</td></tr>
+    </tbody>
+  </table>
+  <p>Это доказывает: помимо относительного эффекта заполнения, существует <strong>абсолютный эффект присутствия токенов</strong>. Каждый лишний токен разбавляет внимание, даже если не несёт смысла.</p>
+  <div class="callout callout-info">
+    <strong>Соотношение эффектов</strong>
+    Абсолютный эффект реален, но на порядок слабее относительного. Для Claude 4.6 при 100K токенах он составляет ~2–3% против −13,6 пп от перехода 256K→1M (относительный). Доминирует относительный.
+  </div>
+</div>
+
+<!-- Зоны надёжности для Claude 4.6 -->
+<div class="section">
+  <h2>4. Зоны надёжности для Claude 4.6 (1M окно)</h2>
+  <div class="zones">
+    <div class="zone zone-1">
+      <div class="z-range">0 – 130K</div>
+      <div class="z-pct">0–13% заполнения</div>
+      <div class="z-rel" style="color:#065f46;">95%+</div>
+      <div class="z-label">Точечный retrieval надёжен</div>
+    </div>
+    <div class="zone zone-2">
+      <div class="z-range">130K – 400K</div>
+      <div class="z-pct">13–40% заполнения</div>
+      <div class="z-rel" style="color:#166534;">85–95%</div>
+      <div class="z-label">Рассуждение, QA надёжны</div>
+    </div>
+    <div class="zone zone-3">
+      <div class="z-range">400K – 700K</div>
+      <div class="z-pct">40–70% заполнения</div>
+      <div class="z-rel" style="color:#92400e;">78–85%</div>
+      <div class="z-label">Умеренная деградация</div>
+    </div>
+    <div class="zone zone-4">
+      <div class="z-range">700K – 1M</div>
+      <div class="z-pct">70–100% заполнения</div>
+      <div class="z-rel" style="color:#991b1b;">&lt;78%</div>
+      <div class="z-label">Заметная деградация</div>
+    </div>
+  </div>
+
+  <table style="margin-top:14px;">
+    <thead><tr><th>Требование к надёжности</th><th>Макс. токенов для Claude 4.6 [1M]</th><th>Для старой 200K модели</th></tr></thead>
+    <tbody>
+      <tr><td>95%+ (точечный retrieval)</td><td class="td-best">≤130K</td><td>≤26K (было в старых тестах)</td></tr>
+      <tr><td>90%+ (рассуждение)</td><td class="td-best">≤250K</td><td>≤50K</td></tr>
+      <tr><td>85%+ (суммаризация, QA)</td><td>≤400K</td><td>≤80K</td></tr>
+      <tr><td>78–85% (принять деградацию)</td><td>≤700K</td><td>≤140K</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout callout-warn">
+    <strong>Синтетика vs практика</strong>
+    MRCR-бенчмарки дают оптимистичные цифры (91,9% при 256K для Opus 4.6). Реальные сессии Claude Code показывают деградацию с ~200K — потому что органически накопленный контекст содержит значительно больше семантических дистракторов, чем синтетический MRCR-тест.
+  </div>
+</div>
+
+<!-- Рекомендации -->
+<div class="section">
+  <h2>5. Практические рекомендации</h2>
+  <div class="rec-grid">
+    <div class="rec-card">
+      <h4>sonnet vs sonnet[1m]</h4>
+      <p>Если задача ≤150K — используй `sonnet`. Результат идентичен `sonnet[1m]`, без extra usage charges.</p>
+      <p>Если задача 150K–500K — только `sonnet[1m]`. Это 15–50% заполнения, высокое качество.</p>
+    </div>
+    <div class="rec-card">
+      <h4>Размещение критики</h4>
+      <p>Lost in the Middle актуален для Claude 4.6. Критические факты — в начало или конец контекста.</p>
+      <p>Середина длинного документа всегда хуже начала/конца.</p>
+    </div>
+    <div class="rec-card">
+      <h4>Мониторинг сессий</h4>
+      <p>При >40% заполнения (`/status` в Claude Code) — рассмотри новую сессию.</p>
+      <p>Opus 4.6 с Context Compaction управляет этим автоматически. Sonnet 4.6 — нет.</p>
+    </div>
+  </div>
+</div>
+
+<!-- Прикладной кейс -->
+<div class="section">
+  <h2>6. Прикладной кейс: bmad-ralph execute/review сессии</h2>
+  <p>Конкретный сценарий, для которого проводилось исследование: ralph-сессии (execute, review и другие) регулярно заполняют контекст до <strong>70–80% от 200K</strong> — около 140–160K токенов за сессию. Это глубоко за пределами зоны эффективного контекста.</p>
+  <table>
+    <thead><tr><th>Параметр</th><th>Текущее (sonnet 200K)</th><th>С sonnet[1m]</th></tr></thead>
+    <tbody>
+      <tr><td>Типичный объём сессии</td><td>140–160K токенов</td><td>140–160K токенов</td></tr>
+      <tr><td>% заполнения окна</td><td class="td-bad"><strong>70–80% — зона деградации</strong></td><td class="td-best"><strong>14–16% — зелёная зона</strong></td></tr>
+      <tr><td>Положение по RULER</td><td class="td-bad">за пределами эффективного контекста</td><td class="td-best">глубоко в «безопасной» зоне</td></tr>
+      <tr><td>Instruction following</td><td class="td-mid">умеренно снижено</td><td class="td-best">близко к максимуму</td></tr>
+      <tr><td>Стоимость за токен (API)</td><td>$3/$15 per MTok</td><td class="td-best">$3/$15 per MTok — одинаково</td></tr>
+    </tbody>
+  </table>
+  <div class="callout callout-answer">
+    <strong>Вывод</strong>
+    Переход execute/review сессий на <code>sonnet[1m]</code> полностью обоснован. Те же 140–160K токенов при 1M = 14–16% заполнения — идеальная зона. Цена через API одинакова. Включить: <code>ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-4-6[1m]</code> в конфиге ralph.
+  </div>
+</div>
+
+<!-- Библиография краткая -->
+<div class="section">
+  <h2>Ключевые источники</h2>
+  <table>
+    <thead><tr><th>#</th><th>Источник</th><th>Вклад</th></tr></thead>
+    <tbody>
+      <tr><td>[1]</td><td>NVIDIA RULER (2024)</td><td>Эффективный контекст = 50–65% рекламируемого</td></tr>
+      <tr><td>[2]</td><td>Adobe NoLiMa (ICML 2025)</td><td>Эффективная длина как относительная метрика (85% от базы)</td></tr>
+      <tr><td>[3]</td><td>Chroma Context Rot (2025)</td><td>Все 18 frontier-моделей деградируют; Claude — медленнее всех</td></tr>
+      <tr><td>[4]</td><td>RoFormer / RoPE (2021)</td><td>Long-term decay в RoPE — архитектурная причина деградации</td></tr>
+      <tr><td>[5]</td><td>Lost in the Middle (MIT/TACL 2024)</td><td>U-образная кривая внимания, −30% при середине документа</td></tr>
+      <tr><td>[6]</td><td>YaRN (ICLR 2024)</td><td>Расширение контекста сохраняет краткоконтекстные способности</td></tr>
+      <tr><td>[7]</td><td>Context Length Alone Hurts (EMNLP 2025)</td><td>Абсолютный эффект: даже пробелы снижают качество</td></tr>
+      <tr><td>[8]</td><td>Anthropic Opus 4.6 System Card (2026)</td><td>MRCR v2: 91,9% при 256K → 78,3% при 1M для Opus 4.6</td></tr>
+    </tbody>
+  </table>
+</div>
+
+</div>
+
+<div class="footer">
+  <span>Контекстное окно LLM: деградация | 27 марта 2026 | Deep mode</span>
+  <span>22 источника · RULER · NoLiMa · Chroma · YaRN · EMNLP 2025</span>
+</div>
+
+</div>
+</body>
+</html>

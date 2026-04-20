@@ -1,0 +1,426 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Claude 4.6: 200K vs 1M — Sonnet и Opus</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 13px; color: #1a1a1a; background: #f8f9fa; line-height: 1.5; }
+  .page { max-width: 1100px; margin: 0 auto; background: #fff; }
+
+  /* Header */
+  .header { background: #003d5c; color: #fff; padding: 28px 40px 20px; }
+  .header .label { font-size: 10px; letter-spacing: 2px; text-transform: uppercase; color: #7ab3cc; margin-bottom: 8px; }
+  .header h1 { font-size: 22px; font-weight: 700; line-height: 1.3; margin-bottom: 6px; }
+  .header .subtitle { font-size: 13px; color: #a8cfe0; }
+  .header .meta { margin-top: 14px; font-size: 11px; color: #7ab3cc; display: flex; gap: 24px; }
+
+  /* Metrics dashboard */
+  .dashboard { background: #003d5c; border-top: 1px solid #1a5570; padding: 16px 40px 20px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  .metric-card { background: #00537a; padding: 12px 14px; }
+  .metric-card .m-label { font-size: 10px; color: #7ab3cc; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 4px; }
+  .metric-card .m-value { font-size: 20px; font-weight: 700; color: #fff; }
+  .metric-card .m-sub { font-size: 10px; color: #a8cfe0; margin-top: 2px; }
+
+  /* Content */
+  .content { padding: 32px 40px; }
+
+  /* Sections */
+  .section { margin-bottom: 32px; }
+  .section h2 { font-size: 14px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; color: #003d5c; border-bottom: 2px solid #003d5c; padding-bottom: 6px; margin-bottom: 16px; }
+  .section h3 { font-size: 13px; font-weight: 700; color: #003d5c; margin: 16px 0 8px; }
+
+  p { margin-bottom: 10px; color: #333; }
+
+  /* Alert box */
+  .alert { background: #fff8e1; border-left: 4px solid #f59e0b; padding: 12px 16px; margin: 12px 0; font-size: 12px; color: #6b4a00; }
+  .alert strong { display: block; margin-bottom: 4px; }
+
+  .info-box { background: #e8f4f8; border-left: 4px solid #003d5c; padding: 12px 16px; margin: 12px 0; font-size: 12px; }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; margin: 12px 0 16px; font-size: 12px; }
+  th { background: #003d5c; color: #fff; padding: 8px 10px; text-align: left; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }
+  td { padding: 7px 10px; border-bottom: 1px solid #e9ecef; vertical-align: middle; }
+  tr:nth-child(even) td { background: #f8f9fa; }
+  tr:hover td { background: #e8f4f8; }
+
+  /* Badges */
+  .badge { display: inline-block; padding: 2px 7px; font-size: 10px; font-weight: 700; letter-spacing: 0.5px; }
+  .badge-opus { background: #003d5c; color: #fff; }
+  .badge-sonnet { background: #0e7490; color: #fff; }
+  .badge-parity { background: #d1d5db; color: #374151; }
+  .badge-na { background: #fee2e2; color: #991b1b; }
+  .badge-yes { background: #d1fae5; color: #065f46; }
+  .badge-no { background: #fee2e2; color: #991b1b; }
+
+  /* Model columns */
+  .val-sonnet { color: #0e7490; font-weight: 700; }
+  .val-opus { color: #003d5c; font-weight: 700; }
+  .val-unknown { color: #9ca3af; font-style: italic; }
+  .val-highlight { background: #fef3c7; font-weight: 700; }
+
+  /* Two-column layout */
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin: 12px 0; }
+  .model-box { border: 1px solid #e9ecef; padding: 16px; }
+  .model-box.sonnet { border-top: 3px solid #0e7490; }
+  .model-box.opus { border-top: 3px solid #003d5c; }
+  .model-box h4 { font-size: 12px; font-weight: 700; margin-bottom: 10px; }
+  .model-box.sonnet h4 { color: #0e7490; }
+  .model-box.opus h4 { color: #003d5c; }
+  .model-box ul { list-style: none; }
+  .model-box ul li { font-size: 12px; padding: 3px 0; border-bottom: 1px solid #f3f4f6; color: #374151; }
+  .model-box ul li:last-child { border-bottom: none; }
+  .model-box ul li span { float: right; font-weight: 700; }
+
+  /* Zones */
+  .zone-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0; }
+  .zone { padding: 12px; text-align: center; }
+  .zone.green { background: #d1fae5; }
+  .zone.yellow { background: #fef3c7; }
+  .zone.red { background: #fee2e2; }
+  .zone .z-range { font-size: 11px; font-weight: 700; margin-bottom: 4px; }
+  .zone .z-label { font-size: 10px; color: #6b7280; }
+  .zone .z-desc { font-size: 11px; margin-top: 4px; }
+
+  /* Recommendation table */
+  .rec-table td:first-child { font-weight: 600; }
+  .rec-table td:nth-child(2) { font-weight: 700; color: #003d5c; }
+  .rec-table td:nth-child(3) { color: #6b7280; font-size: 11px; }
+
+  /* Footer */
+  .footer { background: #f8f9fa; border-top: 1px solid #e9ecef; padding: 16px 40px; font-size: 11px; color: #6b7280; display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+<div class="page">
+
+<!-- Header -->
+<div class="header">
+  <div class="label">Исследовательский отчёт — Anthropic Claude 4.6</div>
+  <h1>200K vs 1M контекст: Sonnet 4.6 и Opus 4.6</h1>
+  <div class="subtitle">Производительность, деградация и практические рекомендации</div>
+  <div class="meta">
+    <span>26 марта 2026</span>
+    <span>18 источников</span>
+    <span>Deep mode</span>
+    <span>Claude Code / bmad-ralph</span>
+  </div>
+</div>
+
+<!-- Dashboard -->
+<div class="dashboard">
+  <div class="metric-card">
+    <div class="m-label">Opus MRCR @ 256K</div>
+    <div class="m-value">91,9%</div>
+    <div class="m-sub">vs Sonnet 90,6% — паритет</div>
+  </div>
+  <div class="metric-card">
+    <div class="m-label">Opus MRCR @ 1M</div>
+    <div class="m-value">78,3%</div>
+    <div class="m-sub">−13,6 пп деградации</div>
+  </div>
+  <div class="metric-card">
+    <div class="m-label">Sonnet BFS @ 1M</div>
+    <div class="m-value">73,8</div>
+    <div class="m-sub">vs Opus 38,7 — Sonnet лучше!</div>
+  </div>
+  <div class="metric-card">
+    <div class="m-label">1M GA дата</div>
+    <div class="m-value">13.03</div>
+    <div class="m-sub">2026, оба модели, стандартная цена</div>
+  </div>
+</div>
+
+<div class="content">
+
+<!-- Ключевое уточнение -->
+<div class="alert">
+  <strong>Важно: нет отдельных моделей "-1m"</strong>
+  API-идентификаторы <code>claude-sonnet-4-6-1m</code> и <code>claude-opus-4-6-1m</code> не существуют. Оба суффикса — маркетинговое обозначение. Model ID: <code>claude-sonnet-4-6</code> и <code>claude-opus-4-6</code>. С 13 марта 2026 оба принимают до 1M токенов по стандартной цене. Сравнение "200K vs 1M" — это поведение одной модели при разном заполнении окна.
+</div>
+
+<!-- Быстрое сравнение -->
+<div class="section">
+  <h2>Быстрое сравнение: оба модели 200K vs 1M</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Метрика</th>
+        <th>Sonnet @ ≤200K</th>
+        <th>Opus @ ≤200K</th>
+        <th>Sonnet @ 1M</th>
+        <th>Opus @ 1M</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>MRCR v2 (8-needle)</td>
+        <td class="val-sonnet">90,6%</td>
+        <td class="val-opus">91,9%</td>
+        <td class="val-unknown">не опубликован</td>
+        <td class="val-opus">78,3%</td>
+      </tr>
+      <tr>
+        <td>BFS (граф-навигация)</td>
+        <td>—</td>
+        <td>—</td>
+        <td class="val-sonnet val-highlight">73,8</td>
+        <td>38,7</td>
+      </tr>
+      <tr>
+        <td>Parents-256K</td>
+        <td class="val-sonnet">97,9%</td>
+        <td>95,4%</td>
+        <td>—</td>
+        <td>—</td>
+      </tr>
+      <tr>
+        <td>Context Compaction</td>
+        <td><span class="badge badge-no">✗</span></td>
+        <td><span class="badge badge-no">✗</span></td>
+        <td><span class="badge badge-no">✗</span></td>
+        <td><span class="badge badge-yes">✓ эксклюзив</span></td>
+      </tr>
+      <tr>
+        <td>Max output tokens</td>
+        <td>64K</td>
+        <td>128K</td>
+        <td>64K</td>
+        <td>128K</td>
+      </tr>
+      <tr>
+        <td>Цена за 900K input</td>
+        <td class="val-sonnet">$2,70</td>
+        <td>$4,50</td>
+        <td class="val-sonnet">$2,70</td>
+        <td>$4,50</td>
+      </tr>
+      <tr>
+        <td>Деградация 256K→1M</td>
+        <td>—</td>
+        <td>—</td>
+        <td class="val-unknown">неизвестна</td>
+        <td class="val-opus">−13,6 пп</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- Два блока моделей -->
+<div class="section">
+  <h2>Детальный анализ по моделям</h2>
+  <div class="two-col">
+    <!-- Sonnet -->
+    <div class="model-box sonnet">
+      <h4>Claude Sonnet 4.6</h4>
+      <ul>
+        <li>MRCR @ 256K: <span class="val-sonnet">90,6%</span></li>
+        <li>MRCR @ 1M: <span class="val-unknown">не опубликован</span></li>
+        <li>BFS @ 1M: <span class="val-sonnet">73,8 ✓ (лучше Opus!)</span></li>
+        <li>Parents-256K: <span class="val-sonnet">97,9% ✓</span></li>
+        <li>Context Compaction: <span style="color:#991b1b">✗ нет</span></li>
+        <li>1M стало доступно: <span>13 марта 2026 (GA)</span></li>
+        <li>Max output: <span>64K токенов</span></li>
+        <li>Цена: <span>$3/$15 per MTok</span></li>
+      </ul>
+      <div style="margin-top:10px; font-size:11px; color:#374151;">
+        <strong>Практически до 400K:</strong> стабильная работа без заметной деградации.<br>
+        <strong>При 1M:</strong> лучше Opus на BFS-паттернах; MRCR неизвестен.<br>
+        <strong>Риск:</strong> нет Context Compaction, деградация неуправляема.
+      </div>
+    </div>
+    <!-- Opus -->
+    <div class="model-box opus">
+      <h4>Claude Opus 4.6</h4>
+      <ul>
+        <li>MRCR @ 256K: <span class="val-opus">91,9%</span></li>
+        <li>MRCR @ 1M: <span class="val-opus">78,3% (лидер рынка)</span></li>
+        <li>BFS @ 1M: <span style="color:#991b1b">38,7 ✗ (хуже Sonnet)</span></li>
+        <li>Parents-256K: <span>95,4%</span></li>
+        <li>Context Compaction: <span style="color:#065f46">✓ эксклюзив</span></li>
+        <li>1M GA: <span>13 марта 2026</span></li>
+        <li>Max output: <span class="val-opus">128K токенов</span></li>
+        <li>Цена: <span>$5/$25 per MTok</span></li>
+      </ul>
+      <div style="margin-top:10px; font-size:11px; color:#374151;">
+        <strong>До 400K:</strong> практически идеальная точность retrieval.<br>
+        <strong>При 1M:</strong> 78,3% MRCR — в 3× лучше ближайшего конкурента.<br>
+        <strong>Преимущество:</strong> Context Compaction = управляемая деградация.
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Профиль деградации Opus -->
+<div class="section">
+  <h2>Профиль деградации Opus 4.6 по зонам</h2>
+  <p>Для Opus 4.6 доступны измеренные данные. Sonnet 4.6 деградирует аналогично, но без количественных данных.</p>
+  <div class="zone-grid">
+    <div class="zone green">
+      <div class="z-range">0 – 400K токенов</div>
+      <div class="z-label">Зона высокого качества</div>
+      <div class="z-desc">Практически идеальная точность. Retrieval без потерь. Рекомендуемый диапазон для обоих моделей.</div>
+    </div>
+    <div class="zone yellow">
+      <div class="z-range">400K – 600K</div>
+      <div class="z-label">Зона умеренной деградации</div>
+      <div class="z-desc">"Фаззинг": правильное имя, ошибочное число. Модель иногда игнорирует ранние решения. Self-reported снижение.</div>
+    </div>
+    <div class="zone red">
+      <div class="z-range">600K – 1M</div>
+      <div class="z-label">Зона управляемой деградации</div>
+      <div class="z-desc">78,3% MRCR — высокий показатель, но заметная потеря vs 256K. Context Compaction (Opus) помогает. Модель сама рекомендует перезапуск при ~480K.</div>
+    </div>
+  </div>
+  <div class="info-box" style="margin-top:12px;">
+    <strong>Разрыв теория vs практика:</strong> синтетические тесты (78,3% MRCR) показывают лучший результат, чем пользовательский опыт в реальных сессиях (деградация с ~200K). Это объясняется структурой реальных сессий: органически накопленный контекст сложнее синтетических иголок в стоге сена.
+  </div>
+</div>
+
+<!-- Ключевой парадокс -->
+<div class="section">
+  <h2>Парадокс BFS: Sonnet лучше Opus при 1M</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Тест</th>
+        <th>Sonnet 4.6 @ 1M</th>
+        <th>Opus 4.6 @ 1M</th>
+        <th>Победитель</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>MRCR v2 (точечный поиск фактов)</td>
+        <td class="val-unknown">не опубликован</td>
+        <td class="val-opus">78,3%</td>
+        <td><span class="badge badge-opus">Opus</span></td>
+      </tr>
+      <tr>
+        <td>BFS (граф-навигация, связи)</td>
+        <td class="val-sonnet val-highlight">73,8</td>
+        <td>38,7</td>
+        <td><span class="badge badge-sonnet">Sonnet ×1,9</span></td>
+      </tr>
+      <tr>
+        <td>Parents-256K (иерархические связи)</td>
+        <td class="val-sonnet">97,9%</td>
+        <td>95,4%</td>
+        <td><span class="badge badge-sonnet">Sonnet</span></td>
+      </tr>
+      <tr>
+        <td>Hallucination (Vectara FaithJudge)</td>
+        <td class="val-sonnet">10,6%</td>
+        <td>12,2%</td>
+        <td><span class="badge badge-sonnet">Sonnet (меньше)</span></td>
+      </tr>
+    </tbody>
+  </table>
+  <p style="font-size:12px; color:#4b5563;">BFS превосходство Sonnet говорит о разных архитектурных стратегиях обработки длинного контекста. Opus оптимизирован под точечный retrieval; Sonnet — под системный обход связанных узлов.</p>
+</div>
+
+<!-- Стоимость -->
+<div class="section">
+  <h2>Стоимость при разной длине контекста</h2>
+  <table>
+    <thead>
+      <tr><th>Сценарий</th><th>Sonnet 4.6</th><th>Opus 4.6</th><th>Разница</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Запрос 50K токенов</td><td>$0,15</td><td>$0,25</td><td>1,67×</td></tr>
+      <tr><td>Запрос 200K токенов</td><td>$0,60</td><td>$1,00</td><td>1,67×</td></tr>
+      <tr><td>Запрос 500K токенов</td><td>$1,50</td><td>$2,50</td><td>1,67×</td></tr>
+      <tr><td>Запрос 900K токенов (input)</td><td class="val-sonnet">$2,70</td><td>$4,50</td><td>1,67×</td></tr>
+      <tr><td>Benchmark max-effort (output)</td><td>~$4 200</td><td class="val-opus">~$4 000</td><td>Sonnet дороже (!)</td></tr>
+    </tbody>
+  </table>
+  <div class="alert">
+    <strong>Парадокс стоимости в max-effort режиме</strong>
+    Sonnet 4.6 в adaptive thinking max использует 280M output tokens vs 160M у Opus 4.6. При своей более низкой цене ($15 vs $25/MTok) итоговая стоимость Sonnet ($4 200) всё равно превышает Opus ($4 000). За длинный контекст + максимальное мышление Sonnet не обязательно дешевле.
+  </div>
+</div>
+
+<!-- Рекомендации -->
+<div class="section">
+  <h2>Рекомендации</h2>
+  <table class="rec-table">
+    <thead>
+      <tr><th>Сценарий</th><th>Модель</th><th>Контекст</th><th>Причина</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Поиск конкретных фактов в 80+ документах</td>
+        <td class="val-opus">Opus 4.6</td>
+        <td>1M</td>
+        <td>MRCR лидер (78,3%)</td>
+      </tr>
+      <tr>
+        <td>Навигация по зависимостям кодовой базы</td>
+        <td class="val-sonnet">Sonnet 4.6</td>
+        <td>1M</td>
+        <td>BFS 73,8 vs 38,7</td>
+      </tr>
+      <tr>
+        <td>Агентская сессия >4 часов</td>
+        <td class="val-opus">Opus 4.6</td>
+        <td>1M + Compaction</td>
+        <td>Context Compaction эксклюзив</td>
+      </tr>
+      <tr>
+        <td>Разработка конкретного модуля</td>
+        <td class="val-sonnet">Sonnet 4.6</td>
+        <td>≤200K</td>
+        <td>Паритет качества, дешевле</td>
+      </tr>
+      <tr>
+        <td>Юридический due diligence</td>
+        <td class="val-opus">Opus 4.6</td>
+        <td>1M</td>
+        <td>BigLaw 90,2%, MRCR</td>
+      </tr>
+      <tr>
+        <td>Структурированный граф сущностей</td>
+        <td class="val-sonnet">Sonnet 4.6</td>
+        <td>1M</td>
+        <td>BFS превосходство</td>
+      </tr>
+      <tr>
+        <td>Batch обработка коротких запросов</td>
+        <td class="val-sonnet">Sonnet 4.6</td>
+        <td>≤50K</td>
+        <td>Экономия 40%</td>
+      </tr>
+      <tr>
+        <td>PhD-рассуждение над одним документом</td>
+        <td class="val-opus">Opus 4.6</td>
+        <td>≤200K</td>
+        <td>GPQA 89,9% vs 74,1%</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- Ограничения -->
+<div class="section">
+  <h2>Ограничения исследования</h2>
+  <ul style="list-style: disc; padding-left: 20px; font-size: 12px; color: #4b5563;">
+    <li style="margin-bottom:6px;"><strong>MRCR для Sonnet 4.6 @ 1M не опубликован</strong> — ключевой пробел. Anthropic публикует этот показатель для Opus как маркетинговое преимущество, замалчивая Sonnet.</li>
+    <li style="margin-bottom:6px;"><strong>Нет промежуточных точек MRCR</strong> (400K, 512K) для Opus — деградация между 256K и 1M не размечена.</li>
+    <li style="margin-bottom:6px;"><strong>BFS данные расходятся</strong>: источники дают 73,8 и 68,4 для Sonnet. Использовано 73,8 (первичный источник).</li>
+    <li style="margin-bottom:6px;"><strong>Нет данных по задержке</strong> (TTFT) в зависимости от длины контекста.</li>
+    <li><strong>Практические отчёты vs синтетика</strong>: реальная деградация начинается ~200K, но MRCR показывает 91,9% при 256K. Разрыв объясняется разной природой тестов.</li>
+  </ul>
+</div>
+
+</div><!-- /content -->
+
+<div class="footer">
+  <span>Claude 4.6: 200K vs 1M — Sonnet и Opus | Март 2026</span>
+  <span>18 источников · deep mode · bmad-ralph research</span>
+</div>
+
+</div><!-- /page -->
+</body>
+</html>
