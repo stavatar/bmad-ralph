@@ -125,6 +125,8 @@ type TaskEscalation struct {
 	BlockerReason           string           `json:"-"`
 	OriginalTaskBackup      string           `json:"-"`
 	CurrentTaskText         string           `json:"-"` // current task text for RewriteParams (set when task starts)
+	CurrentTaskLineNum      int              `json:"-"` // 1-based line number of task in sprint-tasks.md; used by ReplaceTaskByLine to avoid double-prefix bug. 0 after crash-recovery unmarshal → handleRewrite falls back to legacy ReplaceTask.
+	CurrentTaskEpicID       string           `json:"-"` // BMAD epic filename stem parsed from nearby `source:` annotation (e.g., "epic-9-import"). Empty when not BMAD format or no source found. Used as hint in extractEpicID.
 	EscalationHistory       []EscalationStep `json:"escalation_history,omitempty"`
 }
 
@@ -579,10 +581,21 @@ func (r *Runner) handleSpinning(ctx context.Context, taskEsc *TaskEscalation) (e
 
 // handleRewrite rewrites a stuck task using Haiku (Step 2 of escalation ladder).
 // Gathers context (verify output, file tree, learnings), calls RewriteTask for new text,
-// then ReplaceTask to persist. On success sets WasRewritten=true, returns escalationRewrite.
+// then replaces the task line in sprint-tasks.md. On success sets WasRewritten=true,
+// returns escalationRewrite.
 // Caller is responsible for resetting consecutiveNoCommit, executeAttempts, reviewCycles
 // when escalationRewrite is returned (see Story 23.5).
-// On RewriteTask or ReplaceTask error, logs warning and escalates to handleEpicRegen.
+// On RewriteTask or replace error, logs warning and escalates to handleEpicRegen.
+//
+// Replace strategy (BUG-A fix). Priority order (first matching wins):
+//  1. r.ReplaceTaskByLineFn (mock) — tests exercising the new API.
+//  2. r.ReplaceTaskFn (mock) — legacy text-based tests; kept to avoid
+//     rewriting all existing test setups. Mocks ALWAYS take priority over
+//     production paths so injected behavior is deterministic.
+//  3. ReplaceTaskByLine — production primary when CurrentTaskLineNum > 0.
+//     Robust to TypeScript generics, special chars, file modifications.
+//  4. ReplaceTask — production fallback when CurrentTaskLineNum == 0
+//     (after crash-recovery unmarshal: LineNum has json:"-" tag).
 func (r *Runner) handleRewrite(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
 	log := r.logger()
 
@@ -612,11 +625,34 @@ func (r *Runner) handleRewrite(ctx context.Context, taskEsc *TaskEscalation) (es
 		return r.handleEpicRegen(ctx, taskEsc)
 	}
 
-	replaceFn := ReplaceTask
-	if r.ReplaceTaskFn != nil {
-		replaceFn = r.ReplaceTaskFn
+	// Replace strategy (in priority order):
+	//   1. ReplaceTaskByLineFn mock (tests explicitly exercising the new API).
+	//   2. ReplaceTaskFn mock (legacy text-based tests; also covers crash-recovery
+	//      fallback when callers injected only the old mock).
+	//   3. ReplaceTaskByLine (production primary) — when CurrentTaskLineNum > 0.
+	//   4. ReplaceTask (production fallback) — when CurrentTaskLineNum == 0
+	//      (after unmarshal from escalation-state.json: LineNum has json:"-" tag).
+	var replaceErr error
+	switch {
+	case r.ReplaceTaskByLineFn != nil:
+		// Log line=0 is legitimate (mock may be called regardless of LineNum);
+		// omit the field when unset to avoid misleading "line=0" in logs.
+		if taskEsc.CurrentTaskLineNum > 0 {
+			log.Info("[escalation] replace by line (mock)", "line", fmt.Sprintf("%d", taskEsc.CurrentTaskLineNum))
+		} else {
+			log.Info("[escalation] replace by line (mock)")
+		}
+		replaceErr = r.ReplaceTaskByLineFn(r.TasksFile, taskEsc.CurrentTaskLineNum, newTaskText)
+	case r.ReplaceTaskFn != nil:
+		log.Info("[escalation] replace by text (mock)")
+		replaceErr = r.ReplaceTaskFn(r.TasksFile, taskEsc.CurrentTaskText, newTaskText)
+	case taskEsc.CurrentTaskLineNum > 0:
+		log.Info("[escalation] replace by line", "line", fmt.Sprintf("%d", taskEsc.CurrentTaskLineNum))
+		replaceErr = ReplaceTaskByLine(r.TasksFile, taskEsc.CurrentTaskLineNum, newTaskText)
+	default:
+		log.Info("[escalation] replace by text (fallback)", "reason", "CurrentTaskLineNum=0")
+		replaceErr = ReplaceTask(r.TasksFile, taskEsc.CurrentTaskText, newTaskText)
 	}
-	replaceErr := replaceFn(r.TasksFile, taskEsc.CurrentTaskText, newTaskText)
 	if replaceErr != nil {
 		log.Warn("[escalation] replace task failed", "error", replaceErr.Error())
 		return r.handleEpicRegen(ctx, taskEsc)
@@ -629,11 +665,70 @@ func (r *Runner) handleRewrite(ctx context.Context, taskEsc *TaskEscalation) (es
 // epicHeaderRE matches epic section headers: "## Epic: <epicID>"
 var epicHeaderRE = regexp.MustCompile(`^## Epic:\s*(.+)$`)
 
+// isBMADContent reports whether sprint-tasks.md content uses the BMAD
+// source-annotation layout (no "## Epic:" headers anywhere in the file).
+// This detects the format by CONTENT, not by epicID name, so a legacy file
+// with headers like "## Epic: epic-9-foo" is correctly classified as legacy
+// (isBMADContent returns false) even though its epicID matches "epic-N-..."
+// naming.
+func isBMADContent(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		if epicHeaderRE.MatchString(strings.TrimRight(line, "\r")) {
+			return false
+		}
+	}
+	return true
+}
+
+// sourceEpicMatches reports whether a `source:` annotation line points to the
+// given BMAD epicID (exact stem match, so "epic-1" does NOT match "epic-10").
+// Uses sourceRE from scan.go.
+func sourceEpicMatches(line, epicID string) bool {
+	m := sourceRE.FindStringSubmatch(line)
+	if m == nil {
+		return false
+	}
+	path := strings.SplitN(m[1], "#", 2)[0]
+	path = strings.TrimSuffix(path, ".md")
+	stem := epicStemRE.FindString(path)
+	return stem == epicID
+}
+
+// taskOwnsBMADEpic scans up to sourceLookaheadLines below taskIdx to determine
+// whether the task at taskIdx belongs to epicID (via nearby `source:` annotation).
+// Mirrors extractEpicIDFromSource but with a specific epicID target.
+func taskOwnsBMADEpic(lines []string, taskIdx int, epicID string) bool {
+	end := taskIdx + 1 + sourceLookaheadLines
+	if end > len(lines) {
+		end = len(lines)
+	}
+	for i := taskIdx + 1; i < end; i++ {
+		if config.TaskOpenRegex.MatchString(lines[i]) || config.TaskDoneRegex.MatchString(lines[i]) {
+			return false
+		}
+		if sourceEpicMatches(lines[i], epicID) {
+			return true
+		}
+	}
+	return false
+}
+
 // extractEpicID finds which epic section contains the given task text.
-// Returns the epicID from the matching "## Epic: <epicID>" header.
-// If no epic headers exist, returns "default" (single-epic file).
-// Returns error if task text is not found in any section.
-func extractEpicID(content, taskText string) (string, error) {
+//
+// If hintEpicID is non-empty (provided by caller from TaskEntry.EpicID set by
+// ScanTasks for BMAD format), returns it immediately without parsing content.
+// This short-circuit avoids fragile text-matching (the task text in sprint-tasks.md
+// may have been modified by the executor between scan and escalation).
+//
+// Otherwise falls back to legacy path (Story 22.x):
+//   - Searches "## Epic: <epicID>" headers.
+//   - Returns "default" when no headers exist and task text is present.
+//   - Returns error when task text is not found in any section.
+func extractEpicID(content, taskText, hintEpicID string) (string, error) {
+	if hintEpicID != "" {
+		return hintEpicID, nil
+	}
+
 	lines := strings.Split(content, "\n")
 
 	// Check if any epic headers exist.
@@ -667,10 +762,33 @@ func extractEpicID(content, taskText string) (string, error) {
 	return "", fmt.Errorf("runner: epic regen: cannot determine epic ID for task")
 }
 
-// extractEpicSection extracts the epic description (header) and completed tasks
+// extractEpicSection extracts the epic description and completed tasks
 // for the given epicID from sprint-tasks.md content.
-// Returns epicDesc (the header text after "## Epic:") and completedTasks (joined "[x]" lines).
+//
+// Two formats are supported:
+//   - Legacy: "## Epic: <epicID>" headers delimit epic sections (Story 22.x).
+//     epicDesc = header text; completedTasks = "[x]" lines between the matching
+//     header and the next header.
+//   - BMAD: no headers; tasks are tagged by nearby "source: epic-N-...md#..."
+//     annotations (detected via isBMADEpicID prefix "epic-"). epicDesc = epicID
+//     itself; completedTasks = "[x]" lines whose own source annotation matches
+//     epicID exactly (stem-level — "epic-1" does NOT match "epic-10").
+//
+// Returns error when no tasks are associated with epicID (legacy: no matching
+// header; BMAD: neither open nor done tasks point to this epic).
+//
+// Format detection uses content inspection (isBMADContent) — presence/absence
+// of "## Epic:" headers — not epicID name. This keeps legacy files with
+// epic-N-* naming in headers on the legacy path.
 func extractEpicSection(content, epicID string) (epicDesc, completedTasks string, err error) {
+	if isBMADContent(content) {
+		return extractEpicSectionBMAD(content, epicID)
+	}
+	return extractEpicSectionLegacy(content, epicID)
+}
+
+// extractEpicSectionLegacy handles the "## Epic: <name>" format (Story 22.x).
+func extractEpicSectionLegacy(content, epicID string) (epicDesc, completedTasks string, err error) {
 	lines := strings.Split(content, "\n")
 	inEpic := false
 	var completed []string
@@ -699,9 +817,64 @@ func extractEpicSection(content, epicID string) (epicDesc, completedTasks string
 	return epicDesc, strings.Join(completed, "\n"), nil
 }
 
-// replaceEpicOpenTasks replaces open tasks in the epic section with new tasks.
-// Keeps completed tasks ([x]) and the header, replaces all open tasks ([ ]) with newTasks.
+// extractEpicSectionBMAD handles the BMAD source-annotation format.
+// Collects completed ([x]) tasks whose nearby `source:` annotation matches epicID.
+// Returns error when no tasks of the epic are present (neither open nor done).
+func extractEpicSectionBMAD(content, epicID string) (epicDesc, completedTasks string, err error) {
+	lines := strings.Split(content, "\n")
+	var completed []string
+	found := false
+
+	for i, line := range lines {
+		trimmed := strings.TrimRight(line, "\r")
+		isOpen := config.TaskOpenRegex.MatchString(trimmed)
+		isDone := config.TaskDoneRegex.MatchString(trimmed)
+		if !isOpen && !isDone {
+			continue
+		}
+		if !taskOwnsBMADEpic(lines, i, epicID) {
+			continue
+		}
+		found = true
+		if isDone {
+			completed = append(completed, trimmed)
+		}
+	}
+
+	if !found {
+		return "", "", fmt.Errorf("runner: epic regen: epic %q not found in tasks file", epicID)
+	}
+
+	return epicID, strings.Join(completed, "\n"), nil
+}
+
+// replaceEpicOpenTasks replaces open tasks belonging to epicID with newTasks.
+//
+// Two formats are supported:
+//   - Legacy: within "## Epic: <epicID>" section, keeps completed ([x]) tasks
+//     and the header, replaces all open ([ ]) tasks with newTasks.
+//   - BMAD: identifies open tasks via nearby `source: epic-N-...` annotations
+//     (exact stem match). Each BMAD task "block" = the task line plus all
+//     subsequent lines until the next task line or EOF (description + source).
+//     The entire block is removed; newTasks inserted at the position of the
+//     first removed block. Completed ([x]) tasks and tasks of other epics are
+//     untouched.
+//
+// Empty newTasks means "just delete open tasks of this epic" (callers should
+// normally reject empty regen output upstream).
+//
+// Format detection uses content inspection (isBMADContent) — consistent with
+// extractEpicSection — so legacy files with "## Epic: epic-N-*" headers stay
+// on the legacy path.
 func replaceEpicOpenTasks(content, epicID, newTasks string) string {
+	if isBMADContent(content) {
+		return replaceEpicOpenTasksBMAD(content, epicID, newTasks)
+	}
+	return replaceEpicOpenTasksLegacy(content, epicID, newTasks)
+}
+
+// replaceEpicOpenTasksLegacy handles "## Epic: <name>" format.
+func replaceEpicOpenTasksLegacy(content, epicID, newTasks string) string {
 	lines := strings.Split(content, "\n")
 	var result []string
 	inEpic := false
@@ -744,6 +917,53 @@ func replaceEpicOpenTasks(content, epicID, newTasks string) string {
 	return strings.Join(result, "\n")
 }
 
+// replaceEpicOpenTasksBMAD removes open-task blocks belonging to epicID and
+// inserts newTasks at the position of the first removed block.
+// A "block" is the open task line plus all following lines until the next
+// task line (open or done) or EOF — this preserves description and source.
+func replaceEpicOpenTasksBMAD(content, epicID, newTasks string) string {
+	lines := strings.Split(content, "\n")
+	remove := make([]bool, len(lines))
+	insertionIdx := -1
+
+	for i := 0; i < len(lines); i++ {
+		if !config.TaskOpenRegex.MatchString(lines[i]) {
+			continue
+		}
+		if !taskOwnsBMADEpic(lines, i, epicID) {
+			continue
+		}
+		// Mark this block: from i to (but not including) the next task line or EOF.
+		if insertionIdx == -1 {
+			insertionIdx = i
+		}
+		remove[i] = true
+		for j := i + 1; j < len(lines); j++ {
+			if config.TaskOpenRegex.MatchString(lines[j]) || config.TaskDoneRegex.MatchString(lines[j]) {
+				break
+			}
+			remove[j] = true
+		}
+	}
+
+	if insertionIdx == -1 {
+		// No open tasks of this epic — return content unchanged.
+		return content
+	}
+
+	var result []string
+	for i, line := range lines {
+		if i == insertionIdx && newTasks != "" {
+			result = append(result, newTasks)
+		}
+		if remove[i] {
+			continue
+		}
+		result = append(result, line)
+	}
+	return strings.Join(result, "\n")
+}
+
 // handleEpicRegen regenerates remaining tasks for the epic containing the failing task (Step 3).
 // Reads sprint-tasks.md, extracts epic section, calls RegenEpic, overwrites open tasks.
 // Max 1 regen per epic per run — returns escalationHalt if already regen'd.
@@ -759,7 +979,7 @@ func (r *Runner) handleEpicRegen(ctx context.Context, taskEsc *TaskEscalation) (
 	content := string(data)
 
 	// Extract epicID for the current task.
-	epicID, idErr := extractEpicID(content, taskEsc.CurrentTaskText)
+	epicID, idErr := extractEpicID(content, taskEsc.CurrentTaskText, taskEsc.CurrentTaskEpicID)
 	if idErr != nil {
 		log.Warn("[escalation] cannot determine epic for regen", "error", idErr.Error())
 		return escalationHalt, nil

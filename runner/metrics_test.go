@@ -29,28 +29,28 @@ func TestMetricsCollector_FullLifecycle(t *testing.T) {
 
 	mc.StartTask("task-1")
 	mc.RecordSession(&session.SessionMetrics{
-		InputTokens:          1000,
-		OutputTokens:         500,
-		CacheReadTokens:      200,
-		CacheCreationTokens:  150,
-		NumTurns:             3,
+		InputTokens:         1000,
+		OutputTokens:        500,
+		CacheReadTokens:     200,
+		CacheCreationTokens: 150,
+		NumTurns:            3,
 	}, "", "execute", 5000, 0, 0.0)
 	mc.RecordSession(&session.SessionMetrics{
-		InputTokens:          800,
-		OutputTokens:         400,
-		CacheReadTokens:      100,
-		CacheCreationTokens:  50,
-		NumTurns:             2,
+		InputTokens:         800,
+		OutputTokens:        400,
+		CacheReadTokens:     100,
+		CacheCreationTokens: 50,
+		NumTurns:            2,
 	}, "", "review", 3000, 0, 0.0)
 	mc.FinishTask("completed", "abc123")
 
 	mc.StartTask("task-2")
 	mc.RecordSession(&session.SessionMetrics{
-		InputTokens:          600,
-		OutputTokens:         300,
-		CacheReadTokens:      50,
-		CacheCreationTokens:  30,
-		NumTurns:             1,
+		InputTokens:         600,
+		OutputTokens:        300,
+		CacheReadTokens:     50,
+		CacheCreationTokens: 30,
+		NumTurns:            1,
 	}, "", "execute", 2000, 0, 0.0)
 	mc.FinishTask("completed", "def456")
 
@@ -826,9 +826,9 @@ func TestMetricsCollector_RecordReview_MultipleReviewCycles(t *testing.T) {
 
 func TestCategorizeError_Patterns(t *testing.T) {
 	tests := []struct {
-		name     string
-		err      error
-		wantCat  string
+		name    string
+		err     error
+		wantCat string
 	}{
 		// Proxy patterns (checked first — takes priority over transient)
 		{name: "407 Proxy", err: errors.New("407 Proxy Authentication Required"), wantCat: "proxy"},

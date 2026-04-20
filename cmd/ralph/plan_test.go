@@ -1013,6 +1013,70 @@ func TestRunInterleaved_WaveFailure_NoInteractive(t *testing.T) {
 	}
 }
 
+// TestRunInterleaved_PartialRun_EpicNotInCompleted verifies that ErrIncompleteRun from RunnerFn:
+//  1. does NOT mark the epic as "done" in waveResults (so waveFullyDone returns false on resume)
+//  2. does NOT add the epic to completedEpics
+//  3. logs the partial status in progress output
+//  4. RunnerFn is called exactly once (partial run ends the wave; no retry in same run)
+//
+// The wave retry happens on the *next* run of ralph when state is restored:
+// waveFullyDone("partial") == false → wave is re-executed.
+func TestRunInterleaved_PartialRun_EpicNotInCompleted(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:              dir,
+		PlanKnowledgeBridgeEnabled: false,
+	}
+
+	callCount := 0
+	runnerFn := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		return config.ErrIncompleteRun
+	}
+
+	// singleEpicPlanContent has epic id "svc".
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"svc": "# Service tasks",
+	}}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		RunID:          "test-partial",
+		RunnerFn:       runnerFn,
+		Phase1Fn:       mockPhase1(singleEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+	})
+
+	// Overall run should succeed (ErrIncompleteRun is NOT a fatal error for the orchestrator).
+	if err != nil {
+		t.Errorf("expected nil error for partial run, got %v", err)
+	}
+	// RunnerFn must be called exactly once.
+	if callCount != 1 {
+		t.Errorf("RunnerFn call count = %d, want 1", callCount)
+	}
+	// Progress output must signal partial status.
+	if !strings.Contains(buf.String(), "частично") {
+		t.Errorf("output should mention partial run, got %q", buf.String())
+	}
+	// State file must record "partial" for the epic, NOT "done".
+	// (waveFullyDone("partial") == false → wave retried on next run)
+	statePath := interleavedStatePath(dir, "")
+	savedState, loadErr := plan.LoadState(statePath)
+	if loadErr != nil {
+		t.Fatalf("state file not written or unreadable: %v", loadErr)
+	}
+	if savedState.WaveResults["svc"] != "partial" {
+		t.Errorf("waveResults[svc] = %q, want 'partial'", savedState.WaveResults["svc"])
+	}
+}
+
 // TestRunInterleaved_Abort_ExitCode verifies abort maps to exit code 3 (AC-6.6.5).
 func TestRunInterleaved_Abort_ExitCode(t *testing.T) {
 	dir := t.TempDir()
@@ -1404,22 +1468,22 @@ func TestRunInterleaved_WaveFailure_Interactive_Skip(t *testing.T) {
 
 // --- Story 4.7: --interleaved + --no-interactive + exit codes ---
 
-// TestPlanFlags_Interleaved verifies --interleaved flag registration (AC-6.7.1).
-func TestPlanFlags_Interleaved(t *testing.T) {
-	f := planCmd.Flags().Lookup("interleaved")
+// TestRunFlags_NoPlan verifies --no-plan flag registration on runCmd.
+func TestRunFlags_NoPlan(t *testing.T) {
+	f := runCmd.Flags().Lookup("no-plan")
 	if f == nil {
-		t.Fatal("--interleaved flag not registered")
+		t.Fatal("--no-plan flag not registered on runCmd")
 	}
 	if f.DefValue != "false" {
-		t.Errorf("--interleaved default = %q, want %q", f.DefValue, "false")
+		t.Errorf("--no-plan default = %q, want %q", f.DefValue, "false")
 	}
 }
 
-// TestPlanFlags_NoInteractive verifies --no-interactive flag registration (AC-6.7.2).
-func TestPlanFlags_NoInteractive(t *testing.T) {
-	f := planCmd.Flags().Lookup("no-interactive")
+// TestRunFlags_NoInteractive verifies --no-interactive flag registration on runCmd.
+func TestRunFlags_NoInteractive(t *testing.T) {
+	f := runCmd.Flags().Lookup("no-interactive")
 	if f == nil {
-		t.Fatal("--no-interactive flag not registered")
+		t.Fatal("--no-interactive flag not registered on runCmd")
 	}
 	if f.DefValue != "false" {
 		t.Errorf("--no-interactive default = %q, want %q", f.DefValue, "false")
@@ -1457,73 +1521,36 @@ func TestExitCode_PlanAbort(t *testing.T) {
 	}
 }
 
-// TestRunPlanWithInputs_InterleavedAndMerge verifies mutual exclusivity error (AC-6.7.1).
-func TestRunPlanWithInputs_InterleavedAndMerge(t *testing.T) {
-	cmd := &cobra.Command{}
-	cmd.Flags().Bool("interleaved", false, "")
-	cmd.Flags().Bool("merge", false, "")
-	cmd.Flags().Bool("no-review", false, "")
-	cmd.Flags().Bool("force", false, "")
-	cmd.Flags().String("output", "", "")
-	cmd.Flags().String("project", "", "")
-	cmd.Flags().Bool("no-interactive", false, "")
-	cmd.Flags().String("stack", "", "")
-
-	// Set both flags.
-	if err := cmd.Flags().Set("interleaved", "true"); err != nil {
-		t.Fatalf("set interleaved: %v", err)
-	}
-	if err := cmd.Flags().Set("merge", "true"); err != nil {
-		t.Fatalf("set merge: %v", err)
-	}
-
-	cfg := &config.Config{ProjectRoot: t.TempDir()}
-	err := runPlanWithInputs(cmd, cfg, nil)
-	if err == nil {
-		t.Fatal("expected error for --interleaved + --merge")
-	}
-	if !strings.Contains(err.Error(), "mutually exclusive") {
-		t.Errorf("error should mention 'mutually exclusive', got %q", err.Error())
-	}
-}
-
-// TestRunPlanWithInputs_InterleavedDispatch verifies interleaved mode is dispatched (AC-6.7.1).
-func TestRunPlanWithInputs_InterleavedDispatch(t *testing.T) {
+// TestRunRun_DefaultInterleaved verifies runRun goes through interleaved path (no --no-plan).
+// Uses an empty temp dir so discoverInputs finds no files → fast failure with "no input files found".
+func TestRunRun_DefaultInterleaved(t *testing.T) {
 	dir := t.TempDir()
-	cfg := &config.Config{
-		ProjectRoot:              dir,
-		PlanMaxRetries:           0,
-		PlanKnowledgeBridgeEnabled: false,
-		PlanContextBudget:        4000,
-	}
+	t.Chdir(dir) // config.Load uses CWD; empty dir → defaults, no BMad files
 
 	cmd := &cobra.Command{}
-	cmd.Flags().Bool("interleaved", false, "")
-	cmd.Flags().Bool("merge", false, "")
+	cmd.Flags().Bool("no-plan", false, "")
+	cmd.Flags().Bool("epics", false, "")
 	cmd.Flags().Bool("no-review", false, "")
-	cmd.Flags().Bool("force", false, "")
-	cmd.Flags().String("output", "", "")
-	cmd.Flags().String("project", "", "")
+	cmd.Flags().String("stack", "", "")
 	cmd.Flags().Bool("no-interactive", false, "")
-	cmd.Flags().String("stack", "go", "")
+	cmd.Flags().Int("max-waves", 0, "")
+	cmd.Flags().String("output", "", "")
 	cmd.Flags().String("metrics-output", "", "")
-
-	if err := cmd.Flags().Set("interleaved", "true"); err != nil {
-		t.Fatalf("set interleaved: %v", err)
-	}
-
-	// Set a context to avoid nil Context panic.
+	cmd.Flags().Int("max-turns", 0, "")
+	cmd.Flags().Bool("gates", false, "")
+	cmd.Flags().Int("every", 0, "")
+	cmd.Flags().String("model", "", "")
+	cmd.Flags().Bool("always-extract", false, "")
+	cmd.Flags().Bool("serena-sync", false, "")
 	cmd.SetContext(context.Background())
 
-	// Phase 1 will call plan.Run which needs Claude — it will fail.
-	// The important thing is that it reached runInterleaved (not batch mode).
-	err := runPlanWithInputs(cmd, cfg, nil)
+	// Default: interleaved path → no BMad files in empty dir → "no input files found".
+	err := runRun(cmd, nil)
 	if err == nil {
-		t.Fatal("expected error from Phase 1 (no Claude)")
+		t.Fatal("expected error: no input files found")
 	}
-	// Error should come from interleaved mode path, not batch mode.
-	if !strings.Contains(err.Error(), "interleaved") {
-		t.Errorf("error should come from interleaved path, got %q", err.Error())
+	if !strings.Contains(err.Error(), "no input files found") {
+		t.Errorf("expected 'no input files found', got %q", err.Error())
 	}
 }
 
@@ -2273,7 +2300,7 @@ func TestCascadeIntegration_LogFormat(t *testing.T) {
 	}}
 
 	var buf bytes.Buffer
-	_ = runInterleaved(context.Background(), cfg, interleavedOpts{
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
 		OutputDir:      "",
 		Stack:          "go",
 		NoReview:       true,
@@ -2286,6 +2313,13 @@ func TestCascadeIntegration_LogFormat(t *testing.T) {
 		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
 		ProgressWriter: &buf,
 	})
+	if err == nil {
+		t.Fatal("expected error for skipped waves")
+	}
+	var exitErr *config.ExitCodeError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected ExitCodeError, got %T: %v", err, err)
+	}
 
 	output := buf.String()
 	// AC-3: "[cascade] skip %s because %s skipped"
@@ -2341,7 +2375,7 @@ func TestCascadeIntegration_IndependentNotAffected(t *testing.T) {
 	}}
 
 	var buf bytes.Buffer
-	_ = runInterleaved(context.Background(), cfg, interleavedOpts{
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
 		OutputDir:      "",
 		Stack:          "go",
 		NoReview:       true,
@@ -2354,6 +2388,13 @@ func TestCascadeIntegration_IndependentNotAffected(t *testing.T) {
 		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
 		ProgressWriter: &buf,
 	})
+	if err == nil {
+		t.Fatal("expected error for skipped waves")
+	}
+	var exitErr *config.ExitCodeError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected ExitCodeError, got %T: %v", err, err)
+	}
 
 	// Load state: beta should be "skipped-cascade" (depends on alpha),
 	// gamma should be "skipped" (independent, but was in same wave that failed).
@@ -2393,7 +2434,7 @@ func TestCascadeIntegration_StatusInState(t *testing.T) {
 	}}
 
 	var buf bytes.Buffer
-	_ = runInterleaved(context.Background(), cfg, interleavedOpts{
+	runErr := runInterleaved(context.Background(), cfg, interleavedOpts{
 		OutputDir:      "",
 		Stack:          "go",
 		NoReview:       true,
@@ -2406,6 +2447,13 @@ func TestCascadeIntegration_StatusInState(t *testing.T) {
 		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
 		ProgressWriter: &buf,
 	})
+	if runErr == nil {
+		t.Fatal("expected error for skipped waves")
+	}
+	var exitErr *config.ExitCodeError
+	if !errors.As(runErr, &exitErr) {
+		t.Fatalf("expected ExitCodeError, got %T: %v", runErr, runErr)
+	}
 
 	// Read raw state file to verify exact "skipped-cascade" string.
 	statePath := interleavedStatePath(dir, "")
@@ -2450,7 +2498,7 @@ func TestCascadeIntegration_AllWaveSkipped(t *testing.T) {
 	}}
 
 	var buf bytes.Buffer
-	_ = runInterleaved(context.Background(), cfg, interleavedOpts{
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
 		OutputDir:      "",
 		Stack:          "go",
 		NoReview:       true,
@@ -2463,6 +2511,13 @@ func TestCascadeIntegration_AllWaveSkipped(t *testing.T) {
 		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
 		ProgressWriter: &buf,
 	})
+	if err == nil {
+		t.Fatal("expected error for skipped waves")
+	}
+	var exitErr *config.ExitCodeError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("expected ExitCodeError, got %T: %v", err, err)
+	}
 
 	// Only wave 1 should call genWave (core). Waves 2 and 3 are fully cascade-skipped.
 	if len(genWave.calls) != 1 {
@@ -2508,5 +2563,525 @@ func TestCascadeIntegration_ResumeRetries(t *testing.T) {
 	}
 	if !waveFullyDone([]string{"auth", "utils"}, results3) {
 		t.Error("waveFullyDone should return true when all epics are 'done'")
+	}
+}
+
+// replannedEpicPlanContent is a simpler 2-epic plan used after tail replan.
+// Wave 1: [new-core], Wave 2: [new-api] depends on new-core.
+const replannedEpicPlanContent = `---
+epics:
+  - id: "new-core"
+    title: "New core approach"
+    depends_on: []
+    shared_files: []
+  - id: "new-api"
+    title: "New API approach"
+    depends_on: ["new-core"]
+    shared_files: []
+---
+
+## new-core: New core approach
+
+Redesigned core module with a simpler architecture.
+
+## new-api: New API approach
+
+Simplified API layer on top of new core.
+`
+
+// TestTailReplan_WaveFailureTriggers verifies cascade skip → tail replan triggered → new waves.
+func TestTailReplan_WaveFailureTriggers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+		TailReplanMax:              1,
+	}
+
+	// Runner fails on wave 1 (core), succeeds on replanned waves.
+	callCount := 0
+	runner := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		if callCount == 1 {
+			return fmt.Errorf("core build failed")
+		}
+		return nil
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":     "# Core tasks\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":     "# Auth tasks\n- [ ] task1\n  source: prd.md#FR2",
+		"utils":    "# Utils tasks\n- [ ] task1\n  source: prd.md#FR3",
+		"api":      "# API tasks\n- [ ] task1\n  source: prd.md#FR4",
+		"new-core": "# New Core tasks\n- [ ] task1\n  source: prd.md#FR1",
+		"new-api":  "# New API tasks\n- [ ] task1\n  source: prd.md#FR2",
+	}}
+
+	tailReplanCalled := false
+	mockTailReplan := func(_ context.Context, _ *config.Config, _ []byte, _ map[string]string, failedEpics []string, reasons map[string]string) ([]byte, error) {
+		tailReplanCalled = true
+		// Verify failed epics passed.
+		if len(failedEpics) != 1 || failedEpics[0] != "core" {
+			t.Errorf("failedEpics = %v, want [core]", failedEpics)
+		}
+		if reasons["core"] == "" {
+			t.Error("failureReasons should contain core error")
+		}
+		return []byte(replannedEpicPlanContent), nil
+	}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "tail-replan-test",
+		RunnerFn:       runner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+		TailReplanFn:   mockTailReplan,
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !tailReplanCalled {
+		t.Fatal("tail replan should have been called")
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "перепланирование") {
+		t.Errorf("output should contain tail replan message, got:\n%s", output)
+	}
+	if !strings.Contains(output, "Все") {
+		t.Errorf("output should contain completion message, got:\n%s", output)
+	}
+}
+
+// TestTailReplan_RebuildWaves verifies after replan: new waves, epicNumber rebuilt, stale files removed.
+func TestTailReplan_RebuildWaves(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+		TailReplanMax:              1,
+	}
+
+	// Create stale epic files.
+	staleFile := filepath.Join(dir, "epic-1-core.md")
+	if err := os.WriteFile(staleFile, []byte("stale"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	callCount := 0
+	runner := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		if callCount == 1 {
+			return fmt.Errorf("core build failed")
+		}
+		return nil
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":     "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":     "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils":    "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":      "# API\n- [ ] task1\n  source: prd.md#FR4",
+		"new-core": "# New Core\n- [ ] task1\n  source: prd.md#FR1",
+		"new-api":  "# New API\n- [ ] task1\n  source: prd.md#FR2",
+	}}
+
+	mockTailReplan := func(_ context.Context, _ *config.Config, _ []byte, _ map[string]string, _ []string, _ map[string]string) ([]byte, error) {
+		return []byte(replannedEpicPlanContent), nil
+	}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "rebuild-test",
+		RunnerFn:       runner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+		TailReplanFn:   mockTailReplan,
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Stale file should be removed.
+	if _, statErr := os.Stat(staleFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Error("stale epic-1-core.md should be removed after replan")
+	}
+
+	// New epic plan file should exist.
+	epicPlanPath := filepath.Join(dir, "epic-plan.md")
+	data, readErr := os.ReadFile(epicPlanPath)
+	if readErr != nil {
+		t.Fatalf("epic-plan.md should exist after replan: %v", readErr)
+	}
+	if !strings.Contains(string(data), "new-core") {
+		t.Errorf("epic-plan.md should contain new-core, got:\n%s", string(data))
+	}
+
+	// After replan, genWave should be called for new waves.
+	// Wave 1 original (core) + wave 1 replanned (new-core) + wave 2 replanned (new-api) = 3 calls.
+	if len(genWave.calls) != 3 {
+		t.Errorf("GenerateWave called %d times, want 3", len(genWave.calls))
+	}
+}
+
+// TestTailReplan_PreventSecondReplan verifies tailReplanDone prevents second replan.
+func TestTailReplan_PreventSecondReplan(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+		TailReplanMax:              1,
+	}
+
+	// Runner always fails → cascade skip after each wave.
+	runner := func(_ context.Context, _ *config.Config, _ string) error {
+		return fmt.Errorf("always fails")
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":     "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":     "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils":    "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":      "# API\n- [ ] task1\n  source: prd.md#FR4",
+		"new-core": "# New Core\n- [ ] task1\n  source: prd.md#FR1",
+		"new-api":  "# New API\n- [ ] task1\n  source: prd.md#FR2",
+	}}
+
+	replanCount := 0
+	mockTailReplan := func(_ context.Context, _ *config.Config, _ []byte, _ map[string]string, _ []string, _ map[string]string) ([]byte, error) {
+		replanCount++
+		return []byte(replannedEpicPlanContent), nil
+	}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "prevent-second-test",
+		RunnerFn:       runner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+		TailReplanFn:   mockTailReplan,
+	})
+
+	// Partial success expected (replanned waves also fail).
+	if err == nil {
+		t.Fatal("expected error for skipped waves")
+	}
+
+	// Tail replan should only be called once (tailReplanDone prevents second).
+	if replanCount != 1 {
+		t.Errorf("tail replan called %d times, want 1", replanCount)
+	}
+}
+
+// TestTailReplan_ReplanFails verifies replan failure → break, fall through to partial exit.
+func TestTailReplan_ReplanFails(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+		TailReplanMax:              1,
+	}
+
+	callCount := 0
+	runner := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		if callCount == 1 {
+			return fmt.Errorf("core build failed")
+		}
+		return nil
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":  "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":  "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils": "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":   "# API\n- [ ] task1\n  source: prd.md#FR4",
+	}}
+
+	mockTailReplan := func(_ context.Context, _ *config.Config, _ []byte, _ map[string]string, _ []string, _ map[string]string) ([]byte, error) {
+		return nil, fmt.Errorf("replan API error")
+	}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "replan-fails-test",
+		RunnerFn:       runner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+		TailReplanFn:   mockTailReplan,
+	})
+
+	// Should get partial exit error.
+	if err == nil {
+		t.Fatal("expected error for skipped waves")
+	}
+
+	output := buf.String()
+	if !strings.Contains(output, "replan API error") {
+		t.Errorf("output should contain replan error, got:\n%s", output)
+	}
+}
+
+// TestTailReplan_OuterInnerLoopRestart verifies after replan, inner wave loop restarts from wave 1.
+func TestTailReplan_OuterInnerLoopRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+		TailReplanMax:              1,
+	}
+
+	callCount := 0
+	runner := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		if callCount == 1 {
+			return fmt.Errorf("core build failed")
+		}
+		return nil
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":     "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":     "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils":    "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":      "# API\n- [ ] task1\n  source: prd.md#FR4",
+		"new-core": "# New Core\n- [ ] task1\n  source: prd.md#FR1",
+		"new-api":  "# New API\n- [ ] task1\n  source: prd.md#FR2",
+	}}
+
+	mockTailReplan := func(_ context.Context, _ *config.Config, _ []byte, _ map[string]string, _ []string, _ map[string]string) ([]byte, error) {
+		return []byte(replannedEpicPlanContent), nil
+	}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "restart-test",
+		RunnerFn:       runner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+		TailReplanFn:   mockTailReplan,
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// After replan, wave 1 (new-core) should start from waveNum=1.
+	// Check genWave calls: call 1 = original [core], call 2 = replanned [new-core], call 3 = replanned [new-api].
+	if len(genWave.calls) < 2 {
+		t.Fatalf("expected at least 2 genWave calls, got %d", len(genWave.calls))
+	}
+	// Second call (first after replan) should be wave 1 with new-core.
+	if genWave.calls[1].WaveNumber != 1 {
+		t.Errorf("first replanned wave number = %d, want 1", genWave.calls[1].WaveNumber)
+	}
+	if len(genWave.calls[1].WaveEpics) != 1 || genWave.calls[1].WaveEpics[0] != "new-core" {
+		t.Errorf("first replanned wave epics = %v, want [new-core]", genWave.calls[1].WaveEpics)
+	}
+}
+
+// TestTailReplan_PromptContainsContext verifies replan prompt includes failure context.
+func TestTailReplan_PromptContainsContext(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+		TailReplanMax:              1,
+	}
+
+	callCount := 0
+	runner := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		if callCount == 1 {
+			return fmt.Errorf("compilation error in core module")
+		}
+		return nil
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":     "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":     "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils":    "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":      "# API\n- [ ] task1\n  source: prd.md#FR4",
+		"new-core": "# New Core\n- [ ] task1\n  source: prd.md#FR1",
+		"new-api":  "# New API\n- [ ] task1\n  source: prd.md#FR2",
+	}}
+
+	var capturedFailedEpics []string
+	var capturedReasons map[string]string
+	var capturedEpicPlan []byte
+	var capturedCompletedCount int
+	mockTailReplan := func(_ context.Context, _ *config.Config, epicPlanData []byte, completed map[string]string, failedEpics []string, reasons map[string]string) ([]byte, error) {
+		capturedFailedEpics = failedEpics
+		capturedReasons = reasons
+		capturedEpicPlan = epicPlanData
+		capturedCompletedCount = len(completed)
+		return []byte(replannedEpicPlanContent), nil
+	}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "context-test",
+		RunnerFn:       runner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+		TailReplanFn:   mockTailReplan,
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Verify failed epics.
+	if len(capturedFailedEpics) != 1 || capturedFailedEpics[0] != "core" {
+		t.Errorf("failedEpics = %v, want [core]", capturedFailedEpics)
+	}
+
+	// Verify failure reasons contain error message.
+	if !strings.Contains(capturedReasons["core"], "compilation error") {
+		t.Errorf("failureReasons[core] = %q, want to contain 'compilation error'", capturedReasons["core"])
+	}
+
+	// Verify epic plan data passed.
+	if !strings.Contains(string(capturedEpicPlan), "core") {
+		t.Error("epicPlanData should contain original plan with 'core'")
+	}
+
+	// Verify completed epics is empty at time of replan call (core failed, nothing completed).
+	if capturedCompletedCount != 0 {
+		t.Errorf("completedEpics count at replan time = %d, want 0", capturedCompletedCount)
+	}
+}
+
+// TestTailReplan_ParseEpicPlanOnOutput verifies replan output is parsed by ParseEpicPlan.
+func TestTailReplan_ParseEpicPlanOnOutput(t *testing.T) {
+	// Verify the replannedEpicPlanContent fixture is valid.
+	ep, dag, err := plan.ParseEpicPlan([]byte(replannedEpicPlanContent))
+	if err != nil {
+		t.Fatalf("replannedEpicPlanContent should be parseable: %v", err)
+	}
+	if len(ep.Epics) != 2 {
+		t.Errorf("replanned plan should have 2 epics, got %d", len(ep.Epics))
+	}
+	if len(dag.Nodes) != 2 {
+		t.Errorf("replanned DAG should have 2 nodes, got %d", len(dag.Nodes))
+	}
+}
+
+// TestTailReplan_StaleCachedFilesRemoved verifies old epic files deleted after replan.
+func TestTailReplan_StaleCachedFilesRemoved(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ProjectRoot:                dir,
+		PlanKnowledgeBridgeEnabled: false,
+		TailReplanMax:              1,
+	}
+
+	// Create multiple stale files.
+	staleFiles := []string{
+		filepath.Join(dir, "epic-1-core.md"),
+		filepath.Join(dir, "epic-2-auth.md"),
+		filepath.Join(dir, "epic-3-utils.md"),
+		filepath.Join(dir, "epic-4-api.md"),
+	}
+	for _, sf := range staleFiles {
+		if err := os.WriteFile(sf, []byte("stale content"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	callCount := 0
+	runner := func(_ context.Context, _ *config.Config, _ string) error {
+		callCount++
+		if callCount == 1 {
+			return fmt.Errorf("core failed")
+		}
+		return nil
+	}
+
+	genWave := &trackingGenerateWave{results: map[string]string{
+		"core":     "# Core\n- [ ] task1\n  source: prd.md#FR1",
+		"auth":     "# Auth\n- [ ] task1\n  source: prd.md#FR2",
+		"utils":    "# Utils\n- [ ] task1\n  source: prd.md#FR3",
+		"api":      "# API\n- [ ] task1\n  source: prd.md#FR4",
+		"new-core": "# New Core\n- [ ] task1\n  source: prd.md#FR1",
+		"new-api":  "# New API\n- [ ] task1\n  source: prd.md#FR2",
+	}}
+
+	mockTailReplan := func(_ context.Context, _ *config.Config, _ []byte, _ map[string]string, _ []string, _ map[string]string) ([]byte, error) {
+		return []byte(replannedEpicPlanContent), nil
+	}
+
+	var buf bytes.Buffer
+	err := runInterleaved(context.Background(), cfg, interleavedOpts{
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "stale-files-test",
+		RunnerFn:       runner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
+		TailReplanFn:   mockTailReplan,
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// All stale files should be removed after replan.
+	for _, sf := range staleFiles {
+		if _, statErr := os.Stat(sf); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("stale file %s should be removed after replan", filepath.Base(sf))
+		}
 	}
 }

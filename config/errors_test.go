@@ -17,11 +17,14 @@ func TestErrNoTasks_Is_WrappedUnwraps(t *testing.T) {
 	}{
 		{"ErrNoTasks unwraps", fmt.Errorf("config: scan: %w", ErrNoTasks), ErrNoTasks, true},
 		{"ErrMaxRetries unwraps", fmt.Errorf("runner: loop: %w", ErrMaxRetries), ErrMaxRetries, true},
+		{"ErrIncompleteRun unwraps", fmt.Errorf("runner: execute: %w", ErrIncompleteRun), ErrIncompleteRun, true},
 		{"ErrNoTasks wrapping pattern", fmt.Errorf("config: load: %w", ErrNoTasks), ErrNoTasks, true},
 		{"ErrNoTasks is not ErrMaxRetries", ErrNoTasks, ErrMaxRetries, false},
+		{"ErrIncompleteRun is not ErrMaxRetries", ErrIncompleteRun, ErrMaxRetries, false},
 		{"wrapped sentinel not other sentinel", fmt.Errorf("wrap: %w", ErrNoTasks), ErrMaxRetries, false},
 		{"ErrNoTasks double-wrapped", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ErrNoTasks)), ErrNoTasks, true},
 		{"ErrMaxRetries double-wrapped", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ErrMaxRetries)), ErrMaxRetries, true},
+		{"ErrIncompleteRun double-wrapped", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ErrIncompleteRun)), ErrIncompleteRun, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

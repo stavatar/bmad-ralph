@@ -752,6 +752,8 @@ func ResumeExtraction(ctx context.Context, cfg *config.Config, kw KnowledgeWrite
 	// BUG-11: merge resume session metrics into the current task
 	resumeCompactions := CountCompactions(resumeCounterPath)
 	resumeFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
+	logContextFill(logger, sr.Metrics, resumeFillPct, "resume")
+	LogContextWarnings(logger, resumeFillPct, resumeCompactions, cfg.MaxTurns, cfg.ContextWarnPct, cfg.ContextCriticalPct)
 	if mc != nil {
 		mc.RecordSession(sr.Metrics, cfg.ModelExecute, "resume", elapsed.Milliseconds(), resumeCompactions, resumeFillPct)
 	}
@@ -923,7 +925,8 @@ type Runner struct {
 	Metrics               *MetricsCollector                                                                                 // accumulates session metrics; nil = no collection
 	Similarity            *SimilarityDetector                                                                               // detects repeating diff patterns; nil = disabled (Story 7.8)
 	RewriteTaskFn         func(ctx context.Context, cfg *config.Config, params RewriteParams) (string, error)               // injectable for testing; nil = RewriteTask
-	ReplaceTaskFn         func(tasksFile, oldText, newText string) error                                                    // injectable for testing; nil = ReplaceTask
+	ReplaceTaskFn         func(tasksFile, oldText, newText string) error                                                    // injectable for testing; nil = ReplaceTask (DEPRECATED fallback for crash-recovery)
+	ReplaceTaskByLineFn   func(tasksFile string, lineNum int, newText string) error                                        // injectable for testing; nil = ReplaceTaskByLine (primary path)
 	RegenEpicFn           func(ctx context.Context, cfg *config.Config, params RegenEpicParams) (string, error)             // injectable for testing; nil = RegenEpic
 	RunDiagnosticFn       func(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) // injectable for testing; nil = RunDiagnostic
 	GenerateEnvFixFn      func(ctx context.Context, cfg *config.Config, issue EnvIssue, failedTask string) (string, error)  // injectable for testing; nil = GenerateEnvFixTask
@@ -1119,6 +1122,10 @@ func (r *Runner) execute(ctx context.Context) error {
 	// prevProgressSnapshot: tracks dirty files for progress detection (Story 22.3).
 	// nil on first iteration — any dirty files will be treated as progress.
 	var prevProgressSnapshot []string
+	// anyReviewExhausted: true when at least one task hit maxReviewFailedRetries.
+	// Returned as ErrIncompleteRun so the wave orchestrator marks the epic as
+	// "partial" rather than silently accepting it as "done".
+	anyReviewExhausted := false
 	taskStart := time.Now()
 	for i := 0; i < r.Cfg.MaxIterations; i++ {
 		content, err := os.ReadFile(r.TasksFile)
@@ -1136,9 +1143,16 @@ func (r *Runner) execute(ctx context.Context) error {
 
 		taskText := result.OpenTasks[0].Text
 		taskStart = time.Now()
-		budgetWarned := false                                // Story 7.7: budget warning logged once per task
-		hydraDetected := false                               // DESIGN-4: hydra escalation flag, reset per task (AC2)
-		taskEsc := TaskEscalation{CurrentTaskText: taskText} // Per-task escalation state (Story 22.7)
+		budgetWarned := false  // Story 7.7: budget warning logged once per task
+		hydraDetected := false // DESIGN-4: hydra escalation flag, reset per task (AC2)
+		// Per-task escalation state (Story 22.7). CurrentTaskLineNum captured here for
+		// ReplaceTaskByLine (BUG-A fix) — task.LineNum is 1-based from ScanTasks.
+		// CurrentTaskEpicID captured for BMAD-format extractEpicID hint (BUG-B fix).
+		taskEsc := TaskEscalation{
+			CurrentTaskText:    taskText,
+			CurrentTaskLineNum: result.OpenTasks[0].LineNum,
+			CurrentTaskEpicID:  result.OpenTasks[0].EpicID,
+		}
 
 		// AC-6: recover persisted escalation state after crash.
 		escStateMap, escLoadErr := LoadEscalationState(r.Cfg.ProjectRoot)
@@ -1230,6 +1244,9 @@ func (r *Runner) execute(ctx context.Context) error {
 
 			// Story 9.3: compute progressive params for this cycle (FR72-FR76).
 			progParams := ProgressiveParams(reviewCycles+1, r.Cfg.MaxReviewIterations)
+			if r.Cfg.ReviewMinSeverity != "" {
+				progParams = ApplyMinSeverityFloor(progParams, reviewCycles+1, ParseSeverity(r.Cfg.ReviewMinSeverity))
+			}
 
 			if !skipExecutePhase {
 				// Read findings file: absent = empty (normal first-execute case)
@@ -1402,6 +1419,8 @@ func (r *Runner) execute(ctx context.Context) error {
 									sessionNumTurns = sr.Metrics.NumTurns
 								}
 								execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
+								logContextFill(log, sr.Metrics, execFillPct, "execute")
+								LogContextWarnings(log, execFillPct, execCompactions, r.Cfg.MaxTurns, r.Cfg.ContextWarnPct, r.Cfg.ContextCriticalPct)
 								if r.Metrics != nil {
 									resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
 									if resolved != sr.Model {
@@ -1497,6 +1516,8 @@ func (r *Runner) execute(ctx context.Context) error {
 						}
 
 						execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
+						logContextFill(log, sr.Metrics, execFillPct, "execute")
+						LogContextWarnings(log, execFillPct, execCompactions, r.Cfg.MaxTurns, r.Cfg.ContextWarnPct, r.Cfg.ContextCriticalPct)
 						if r.Metrics != nil {
 							resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
 							if resolved != sr.Model {
@@ -1651,7 +1672,7 @@ func (r *Runner) execute(ctx context.Context) error {
 							diffStats, diffErr := r.Git.DiffStats(ctx, cycleStartSHA, headAfter)
 							if diffErr != nil {
 								log.Warn("diff stats failed", "error", diffErr.Error())
-							} else {
+							} else if diffStats != nil {
 								log.Info("commit stats",
 									"files", fmt.Sprintf("%d", diffStats.FilesChanged),
 									"insertions", fmt.Sprintf("%d", diffStats.Insertions),
@@ -1914,6 +1935,8 @@ func (r *Runner) execute(ctx context.Context) error {
 
 			// AC5: record review session cost (tokens + model from RealReview)
 			reviewFillPct := EstimateMaxContextFill(rr.SessionMetrics, DefaultContextWindow)
+			logContextFill(log, rr.SessionMetrics, reviewFillPct, "review")
+			LogContextWarnings(log, reviewFillPct, reviewCompactions, r.Cfg.MaxTurns, r.Cfg.ContextWarnPct, r.Cfg.ContextCriticalPct)
 			if r.Metrics != nil && rr.SessionMetrics != nil {
 				resolved := r.Metrics.RecordSession(rr.SessionMetrics, rr.Model, "review", reviewElapsed.Milliseconds(), reviewCompactions, reviewFillPct)
 				if resolved != rr.Model {
@@ -2010,6 +2033,7 @@ func (r *Runner) execute(ctx context.Context) error {
 						r.Metrics.FinishTask("error", lastKnownSHA)
 					}
 					reviewExhausted = true
+					anyReviewExhausted = true
 					break
 				}
 				skipExecutePhase = true
@@ -2063,6 +2087,9 @@ func (r *Runner) execute(ctx context.Context) error {
 					effectiveCycle = r.Cfg.MaxReviewIterations
 				}
 				params := ProgressiveParams(effectiveCycle, r.Cfg.MaxReviewIterations)
+				if r.Cfg.ReviewMinSeverity != "" {
+					params = ApplyMinSeverityFloor(params, effectiveCycle, ParseSeverity(r.Cfg.ReviewMinSeverity))
+				}
 				beforeCount := len(rr.Findings)
 				filtered := FilterBySeverity(rr.Findings, params.MinSeverity)
 				truncated := TruncateFindings(filtered, params.MaxFindings)
@@ -2251,7 +2278,7 @@ func (r *Runner) execute(ctx context.Context) error {
 			}
 		}
 
-		// BUG-2: review exhaust already called FinishTask("error"), skip to next task
+		// BUG-2: review exhaust already called FinishTask("error"), skip to next task.
 		if reviewExhausted {
 			continue
 		}
@@ -2377,6 +2404,12 @@ func (r *Runner) execute(ctx context.Context) error {
 		}
 	}
 
+	// Signal partial completion when at least one task exhausted all review retries.
+	// Returning nil would cause the wave orchestrator to mark the epic as fully done
+	// — incorrect when some tasks were skipped due to max review failures.
+	if anyReviewExhausted {
+		return config.ErrIncompleteRun
+	}
 	return nil
 }
 

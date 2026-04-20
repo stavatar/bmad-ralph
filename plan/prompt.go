@@ -31,6 +31,9 @@ var patchEpicPlanPrompt string
 //go:embed prompts/patch-tasks.md
 var patchTasksPrompt string
 
+//go:embed prompts/replan.md
+var replanPrompt string
+
 // PlanPrompt returns the embedded plan prompt template for testing.
 func PlanPrompt() string { return planPrompt }
 
@@ -51,6 +54,9 @@ func PatchEpicPlanPrompt() string { return patchEpicPlanPrompt }
 
 // PatchTasksPrompt returns the embedded patch tasks prompt template for testing.
 func PatchTasksPrompt() string { return patchTasksPrompt }
+
+// ReplanPrompt returns the embedded tail replan prompt template.
+func ReplanPrompt() string { return replanPrompt }
 
 // unreplacedPlaceholderRe matches __UPPER_CASE__ placeholder patterns left after assembly.
 var unreplacedPlaceholderRe = regexp.MustCompile(`__[A-Z_0-9]+__`)

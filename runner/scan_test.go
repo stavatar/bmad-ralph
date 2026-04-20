@@ -567,6 +567,449 @@ func TestReplaceTask_WriteError(t *testing.T) {
 	t.Skip("write error requires OS-level tricks not portable across WSL/NTFS — read error covers wrapping pattern")
 }
 
+// bmadSprintTasksFixture is a realistic BMAD sprint-tasks.md layout shared by
+// tests in scan_test.go and escalation_test.go (same internal `runner` package).
+// Has no "## Epic:" headers — only `source: epic-N-name.md#section` annotations
+// and --- separators. Two epics (analytics, import), mixed open/done.
+const bmadSprintTasksFixture = `- [x] Create analytics service
+  source: epic-7-analytics.md#service
+
+- [x] Create analytics routes
+  source: epic-7-analytics.md#routes
+
+---
+
+- [x] Create import SSE
+  source: epic-9-import.md#sse
+
+- [ ] Extend import service with ImportService class
+  source: epic-9-import.md#import-service
+
+- [ ] Wire import routes
+  source: epic-9-import.md#import-routes
+`
+
+// --- BUG-B (Story N.2): EpicID parsing in ScanTasks ---
+
+// TestScanTasks_EpicIDFromSource covers parsing of BMAD `source:` annotations
+// into TaskEntry.EpicID for open tasks across the sourceLookaheadLines window.
+func TestScanTasks_EpicIDFromSource(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    string
+		wantEpicID string
+	}{
+		{
+			name:       "source on next line with fragment",
+			content:    "- [ ] Task one\n  source: epic-9-import.md#import-service\n",
+			wantEpicID: "epic-9-import",
+		},
+		{
+			name:       "source without fragment",
+			content:    "- [ ] Task\n  source: epic-10-dashboard.md\n",
+			wantEpicID: "epic-10-dashboard",
+		},
+		{
+			name:       "source after blank line",
+			content:    "- [ ] Task\n\n  source: epic-2-auth.md#login\n",
+			wantEpicID: "epic-2-auth",
+		},
+		{
+			// 4 description lines + source = source is 5th line below task (last inside window).
+			name:       "source on fifth line below — last allowed",
+			content:    "- [ ] Task\nd1\nd2\nd3\nd4\n  source: epic-3-foo.md\n",
+			wantEpicID: "epic-3-foo",
+		},
+		{
+			// 5 description lines + source = source is 6th line below task (outside window).
+			name:       "source on sixth line — outside window",
+			content:    "- [ ] Task\nd1\nd2\nd3\nd4\nd5\n  source: epic-3-foo.md\n",
+			wantEpicID: "",
+		},
+		{
+			name:       "no source annotation",
+			content:    "- [ ] Task\njust a description\n",
+			wantEpicID: "",
+		},
+		{
+			name:       "source with underscore in name",
+			content:    "- [ ] Task\n  source: epic-10-foo_bar.md\n",
+			wantEpicID: "epic-10-foo_bar",
+		},
+		{
+			name:       "source case-insensitive keyword",
+			content:    "- [ ] Task\n  Source: epic-4-analytics.md\n",
+			wantEpicID: "epic-4-analytics",
+		},
+		{
+			name:       "malformed source (no epic prefix)",
+			content:    "- [ ] Task\n  source: other-file.md\n",
+			wantEpicID: "",
+		},
+		{
+			// Flat plan format (Opus 4.7+ planner) — `epic-plan.md#section`
+			name:       "flat plan reference with section fragment",
+			content:    "- [ ] Task\n  source: epic-plan.md#foundation\n",
+			wantEpicID: "epic-plan",
+		},
+		{
+			name:       "flat plan reference without fragment",
+			content:    "- [ ] Task\n  source: epic-plan.md\n",
+			wantEpicID: "epic-plan",
+		},
+		{
+			name:       "non-numeric epic name (e.g. epic-foo)",
+			content:    "- [ ] Task\n  source: epic-foo-bar.md\n",
+			wantEpicID: "epic-foo-bar",
+		},
+		{
+			name:       "bare epic- prefix without tail rejected",
+			content:    "- [ ] Task\n  source: epic-.md\n",
+			wantEpicID: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := ScanTasks(tc.content)
+			if err != nil {
+				t.Fatalf("ScanTasks: %v", err)
+			}
+			if len(result.OpenTasks) != 1 {
+				t.Fatalf("OpenTasks count = %d, want 1", len(result.OpenTasks))
+			}
+			if got := result.OpenTasks[0].EpicID; got != tc.wantEpicID {
+				t.Errorf("EpicID = %q, want %q", got, tc.wantEpicID)
+			}
+		})
+	}
+}
+
+// TestScanTasks_EpicIDStopsAtNextTask verifies that a source belonging to the next
+// task is NOT associated with the previous task.
+func TestScanTasks_EpicIDStopsAtNextTask(t *testing.T) {
+	// First task has no source (next task appears first). Second task owns the source.
+	content := "- [ ] First task\n- [ ] Second task\n  source: epic-5-foo.md\n"
+	result, err := ScanTasks(content)
+	if err != nil {
+		t.Fatalf("ScanTasks: %v", err)
+	}
+	if len(result.OpenTasks) != 2 {
+		t.Fatalf("OpenTasks count = %d, want 2", len(result.OpenTasks))
+	}
+	if got := result.OpenTasks[0].EpicID; got != "" {
+		t.Errorf("first task EpicID = %q, want empty (source belongs to next task)", got)
+	}
+	if got := result.OpenTasks[1].EpicID; got != "epic-5-foo" {
+		t.Errorf("second task EpicID = %q, want %q", got, "epic-5-foo")
+	}
+}
+
+// TestScanTasks_EpicIDStopsAtDoneTask verifies behavior when a done task appears
+// before the source line.
+func TestScanTasks_EpicIDStopsAtDoneTask(t *testing.T) {
+	content := "- [ ] Open task\n- [x] Done task\n  source: epic-1-foo.md\n"
+	result, err := ScanTasks(content)
+	if err != nil {
+		t.Fatalf("ScanTasks: %v", err)
+	}
+	if len(result.OpenTasks) != 1 {
+		t.Fatalf("OpenTasks count = %d, want 1", len(result.OpenTasks))
+	}
+	if got := result.OpenTasks[0].EpicID; got != "" {
+		t.Errorf("open task EpicID = %q, want empty (source belongs to done task)", got)
+	}
+	if len(result.DoneTasks) != 1 {
+		t.Fatalf("DoneTasks count = %d, want 1", len(result.DoneTasks))
+	}
+	if got := result.DoneTasks[0].EpicID; got != "epic-1-foo" {
+		t.Errorf("done task EpicID = %q, want %q", got, "epic-1-foo")
+	}
+}
+
+// TestScanTasks_EpicIDBMADFixture reproduces a realistic BMAD sprint-tasks.md
+// layout (see bmadSprintTasksFixture in test_helpers_test.go) — multiple epics,
+// mixed open/done tasks, --- separators.
+func TestScanTasks_EpicIDBMADFixture(t *testing.T) {
+	result, err := ScanTasks(bmadSprintTasksFixture)
+	if err != nil {
+		t.Fatalf("ScanTasks: %v", err)
+	}
+	if len(result.OpenTasks) != 2 {
+		t.Fatalf("OpenTasks count = %d, want 2", len(result.OpenTasks))
+	}
+	if len(result.DoneTasks) != 3 {
+		t.Fatalf("DoneTasks count = %d, want 3", len(result.DoneTasks))
+	}
+	for i, want := range []string{"epic-9-import", "epic-9-import"} {
+		if got := result.OpenTasks[i].EpicID; got != want {
+			t.Errorf("OpenTasks[%d].EpicID = %q, want %q", i, got, want)
+		}
+	}
+	for i, want := range []string{"epic-7-analytics", "epic-7-analytics", "epic-9-import"} {
+		if got := result.DoneTasks[i].EpicID; got != want {
+			t.Errorf("DoneTasks[%d].EpicID = %q, want %q", i, got, want)
+		}
+	}
+}
+
+// --- BUG-A (Story N.1): ReplaceTaskByLine tests ---
+
+// TestReplaceTaskByLine_Success covers replacement for various task shapes including
+// the regression case (TypeScript generics in AC text) and indentation preservation.
+func TestReplaceTaskByLine_Success(t *testing.T) {
+	tests := []struct {
+		name            string
+		content         string
+		lineNum         int
+		newText         string
+		wantLine        string // expected line at lineNum after replace
+		wantPreserved   []string
+		wantAbsent      []string
+	}{
+		{
+			name:          "plain task no indent",
+			content:       "# Tasks\n\n- [ ] Task one\n- [ ] Task two\n",
+			lineNum:       3,
+			newText:       "Rewritten one",
+			wantLine:      "- [ ] [REWRITTEN] Rewritten one",
+			wantPreserved: []string{"# Tasks", "- [ ] Task two"},
+		},
+		{
+			name:          "indented 2-space",
+			content:       "# Tasks\n\n  - [ ] Indented task\n",
+			lineNum:       3,
+			newText:       "Rewritten",
+			wantLine:      "  - [ ] [REWRITTEN] Rewritten",
+			wantPreserved: []string{"# Tasks"},
+		},
+		{
+			name:          "indented 4-space",
+			content:       "    - [ ] Deep task\n",
+			lineNum:       1,
+			newText:       "New",
+			wantLine:      "    - [ ] [REWRITTEN] New",
+		},
+		{
+			name:          "indented tab",
+			content:       "\t- [ ] Tab task\n",
+			lineNum:       1,
+			newText:       "New",
+			wantLine:      "\t- [ ] [REWRITTEN] New",
+		},
+		{
+			name:          "typescript generics in newText — BUG-A regression case",
+			content:       "- [ ] Original task\n",
+			lineNum:       1,
+			newText:       "Implement `createAndRunImport(buffer: Buffer, mentorId: string): Promise<{ imported: number, errors: Array<{ line: number }> }>`",
+			wantLine:      "- [ ] [REWRITTEN] Implement `createAndRunImport(buffer: Buffer, mentorId: string): Promise<{ imported: number, errors: Array<{ line: number }> }>`",
+		},
+		{
+			name:          "cyrillic newText",
+			content:       "- [ ] Старая задача\n",
+			lineNum:       1,
+			newText:       "Новая задача с кириллицей",
+			wantLine:      "- [ ] [REWRITTEN] Новая задача с кириллицей",
+		},
+		{
+			name:          "middle line among multiple tasks",
+			content:       "- [ ] A\n- [ ] B\n- [x] Done\n- [ ] C\n",
+			lineNum:       2,
+			newText:       "New B",
+			wantLine:      "- [ ] [REWRITTEN] New B",
+			wantPreserved: []string{"- [ ] A", "- [x] Done", "- [ ] C"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tasksFile := filepath.Join(tmpDir, "tasks.md")
+			if err := os.WriteFile(tasksFile, []byte(tc.content), 0644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			if err := ReplaceTaskByLine(tasksFile, tc.lineNum, tc.newText); err != nil {
+				t.Fatalf("ReplaceTaskByLine: unexpected error: %v", err)
+			}
+
+			got, readErr := os.ReadFile(tasksFile)
+			if readErr != nil {
+				t.Fatalf("ReadFile: %v", readErr)
+			}
+			gotStr := string(got)
+			gotLines := strings.Split(gotStr, "\n")
+			if tc.lineNum-1 >= len(gotLines) {
+				t.Fatalf("file has %d lines, expected line %d", len(gotLines), tc.lineNum)
+			}
+			if gotLines[tc.lineNum-1] != tc.wantLine {
+				t.Errorf("line %d = %q, want %q", tc.lineNum, gotLines[tc.lineNum-1], tc.wantLine)
+			}
+			for _, want := range tc.wantPreserved {
+				if !strings.Contains(gotStr, want) {
+					t.Errorf("missing preserved %q in:\n%s", want, gotStr)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(gotStr, absent) {
+					t.Errorf("unexpected %q in:\n%s", absent, gotStr)
+				}
+			}
+		})
+	}
+}
+
+// TestReplaceTaskByLine_LineOutOfRange verifies error wrapping for lineNum outside [1, len].
+func TestReplaceTaskByLine_LineOutOfRange(t *testing.T) {
+	tests := []struct {
+		name    string
+		lineNum int
+	}{
+		{"zero", 0},
+		{"negative", -1},
+		{"past end", 100},
+	}
+
+	content := "- [ ] Task one\n- [ ] Task two\n"
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tasksFile := filepath.Join(tmpDir, "tasks.md")
+			if err := os.WriteFile(tasksFile, []byte(content), 0644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			err := ReplaceTaskByLine(tasksFile, tc.lineNum, "new")
+			if err == nil {
+				t.Fatal("ReplaceTaskByLine: want error, got nil")
+			}
+			if !strings.Contains(err.Error(), "out of range") {
+				t.Errorf("error %q missing 'out of range'", err.Error())
+			}
+			if !strings.Contains(err.Error(), "runner: replace task by line:") {
+				t.Errorf("error %q missing 'runner: replace task by line:' prefix", err.Error())
+			}
+		})
+	}
+}
+
+// TestReplaceTaskByLine_NotOpenTask verifies error when target line is not - [ ].
+func TestReplaceTaskByLine_NotOpenTask(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		lineNum int
+	}{
+		{"done task", "- [x] Completed\n", 1},
+		{"empty line", "\n- [ ] Task\n", 1},
+		{"header", "## Epic: 1\n- [ ] Task\n", 1},
+		{"plain text", "Some description\n- [ ] Task\n", 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tasksFile := filepath.Join(tmpDir, "tasks.md")
+			if err := os.WriteFile(tasksFile, []byte(tc.content), 0644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			err := ReplaceTaskByLine(tasksFile, tc.lineNum, "new")
+			if err == nil {
+				t.Fatal("ReplaceTaskByLine: want error, got nil")
+			}
+			if !strings.Contains(err.Error(), "not an open task") {
+				t.Errorf("error %q missing 'not an open task'", err.Error())
+			}
+		})
+	}
+}
+
+// TestReplaceTaskByLine_SentinelErrors verifies that errors.Is detects the
+// exported sentinels for out-of-range and not-open-task failures.
+func TestReplaceTaskByLine_SentinelErrors(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [x] Done\n- [ ] Open\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	err := ReplaceTaskByLine(tasksFile, 99, "new")
+	if !errors.Is(err, ErrReplaceLineOutOfRange) {
+		t.Errorf("lineNum=99: errors.Is(ErrReplaceLineOutOfRange) = false, got err=%v", err)
+	}
+
+	err = ReplaceTaskByLine(tasksFile, 1, "new") // line 1 is "- [x] Done"
+	if !errors.Is(err, ErrReplaceNotOpenTask) {
+		t.Errorf("done line: errors.Is(ErrReplaceNotOpenTask) = false, got err=%v", err)
+	}
+}
+
+// TestReplaceTaskByLine_ReadError verifies error wrapping on missing file.
+func TestReplaceTaskByLine_ReadError(t *testing.T) {
+	err := ReplaceTaskByLine(filepath.Join(t.TempDir(), "nonexistent.md"), 1, "new")
+	if err == nil {
+		t.Fatal("ReplaceTaskByLine: want error for nonexistent file, got nil")
+	}
+	if !strings.Contains(err.Error(), "runner: replace task by line: read:") {
+		t.Errorf("error %q missing 'runner: replace task by line: read:' prefix", err.Error())
+	}
+}
+
+// TestReplaceTaskByLine_PreservesOtherLines verifies other lines are byte-for-byte identical.
+func TestReplaceTaskByLine_PreservesOtherLines(t *testing.T) {
+	content := "# Header\n\n- [ ] First\n- [ ] Second\n- [x] Third\n\n---\n- [ ] Fourth\n"
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	if err := ReplaceTaskByLine(tasksFile, 4, "New second"); err != nil {
+		t.Fatalf("ReplaceTaskByLine: %v", err)
+	}
+
+	got, _ := os.ReadFile(tasksFile)
+	gotLines := strings.Split(string(got), "\n")
+	want := []string{"# Header", "", "- [ ] First", "- [ ] [REWRITTEN] New second", "- [x] Third", "", "---", "- [ ] Fourth", ""}
+	if len(gotLines) != len(want) {
+		t.Fatalf("line count = %d, want %d; got:\n%s", len(gotLines), len(want), string(got))
+	}
+	for i, w := range want {
+		if gotLines[i] != w {
+			t.Errorf("line %d = %q, want %q", i+1, gotLines[i], w)
+		}
+	}
+}
+
+// TestReplaceTaskByLine_NewTextMultiline verifies multi-line newText is normalized to one line.
+func TestReplaceTaskByLine_NewTextMultiline(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] Original\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	newText := "  Line one\n\nLine two\n\n  Line three  "
+	if err := ReplaceTaskByLine(tasksFile, 1, newText); err != nil {
+		t.Fatalf("ReplaceTaskByLine: %v", err)
+	}
+
+	got, _ := os.ReadFile(tasksFile)
+	gotStr := string(got)
+	// Must contain no extra newlines inside the task line.
+	// Expected: "- [ ] [REWRITTEN] Line one  Line two   Line three\n"
+	if strings.Count(gotStr, "\n") != 1 {
+		t.Errorf("want exactly 1 newline (single task line + trailing), got %d; content:\n%q", strings.Count(gotStr, "\n"), gotStr)
+	}
+	if !strings.Contains(gotStr, "- [ ] [REWRITTEN] Line one") {
+		t.Errorf("missing [REWRITTEN] prefix + first line, got:\n%s", gotStr)
+	}
+	if !strings.Contains(gotStr, "Line three") {
+		t.Errorf("missing last content line, got:\n%s", gotStr)
+	}
+}
+
 // --- Story 26.6: InsertTaskBefore tests ---
 
 // TestInsertTaskBefore_FirstTask verifies inserting before the first task (AC-1, AC-6).

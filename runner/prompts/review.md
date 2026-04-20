@@ -22,6 +22,35 @@ __PREV_FINDINGS__
 
 ---
 
+## Scope Boundary — MANDATORY
+
+You MUST evaluate ONLY code changes for the current task. Use `git diff __TASK_BASE_SHA__..HEAD` to identify ALL changed files across all commits of this task.
+
+### In Scope (review these)
+- Files modified in any commit of this task (use `git diff __TASK_BASE_SHA__..HEAD --name-only`)
+- New functions/methods added by this task
+- Changes to existing code made by this task
+
+### Out of Scope (DO NOT review)
+- Pre-existing bugs in files not touched by this task
+- Security/architecture issues in legacy code that wasn't changed
+- "While we're at it" findings about related modules not in the diff
+- Code that existed before this task and was not modified
+
+If a finding relates to pre-existing code NOT modified in this task's diff, classify it as **FALSE POSITIVE** regardless of severity.
+
+### When the diff is empty
+
+If `git diff __TASK_BASE_SHA__..HEAD --name-only` returns no files:
+
+1. The executor found that deliverables already existed and made no code changes.
+2. Read the files named in the task description directly (do NOT rely on the diff).
+3. Check whether ALL acceptance criteria from the task are satisfied by the current file state.
+4. If ALL criteria are met → perform CLEAN REVIEW: mark `[x]` in `__TASKS_FILE_PATH__` and clear `__FINDINGS_FILE_PATH__`.
+5. If any criterion is NOT met → write a single HIGH finding: "Task not implemented — required code is absent from `<filename>`".
+
+---
+
 ## Sub-Agent Orchestration
 
 Launch 5 review sub-agents using the Task tool. Use the prompts below for each sub-agent — do NOT read any prompt files from disk.
@@ -30,7 +59,7 @@ __AGENT_PROMPTS__
 
 Each sub-agent analyzes the code changes for the current task within its defined SCOPE and reports findings back to you.
 
-**IMPORTANT**: Sub-agents must evaluate ONLY the diff (changes for the current task). Pre-existing code that was not modified must NOT be criticized.
+**IMPORTANT**: Sub-agents must evaluate ONLY the diff (changes for the current task). Pre-existing code that was not modified must NOT be criticized. If a sub-agent reports a finding in a file NOT present in `git diff __TASK_BASE_SHA__..HEAD --name-only`, classify it as FALSE POSITIVE.
 
 Collect all findings from all 5 sub-agents before proceeding to verification.
 
@@ -48,6 +77,8 @@ For every finding reported by a sub-agent:
 Classify each finding as exactly one of:
 - **CONFIRMED** — the issue is verified to exist in the code and is a real problem
 - **FALSE POSITIVE** — the issue does not actually exist, or is not a problem in context
+
+**AC-aware rule**: If the code implements exactly what the task description requires (e.g., task says "in-memory variable" and code uses in-memory variable), classify as FALSE POSITIVE — the implementation follows the acceptance criteria. Do not suggest alternatives to what the task explicitly requested.
 
 Every finding MUST be classified. Do not skip verification for any finding.
 
@@ -68,7 +99,7 @@ Severity is mandatory for every CONFIRMED finding. A finding without severity is
 
 ## False Positive Exclusion
 
-FALSE POSITIVE findings MUST NOT appear in review-findings.md.
+FALSE POSITIVE findings MUST NOT appear in __FINDINGS_FILE_PATH__.
 
 Only CONFIRMED findings are written to the findings file. When writing results, completely exclude any finding classified as FALSE POSITIVE.
 
@@ -94,20 +125,20 @@ If ALL findings from sub-agents are classified as FALSE POSITIVE, or no sub-agen
 
 On a clean review, perform these TWO operations atomically (both or neither):
 
-1. **Mark current task done** — in sprint-tasks.md, change `- [ ]` to `- [x]` for the reviewed task
-2. **Clear review-findings.md** — write empty content to review-findings.md, or delete the file
+1. **Mark current task done** — in `__TASKS_FILE_PATH__`, change `- [ ]` to `- [x]` for the reviewed task. Use this EXACT file path — do NOT search for other sprint-tasks files.
+2. **Clear __FINDINGS_FILE_PATH__** — write empty content to __FINDINGS_FILE_PATH__, or delete the file
 
 Both operations MUST succeed together. Do not mark [x] without clearing findings, and do not clear findings without marking [x].
 
-MUST NOT run any git commands — no `git add`, `git commit`, or any other git operations. Review sessions ONLY modify sprint-tasks.md, review-findings.md, and LEARNINGS.md (on findings).
+MUST NOT run any git commands — no `git add`, `git commit`, or any other git operations. Review sessions ONLY modify `__TASKS_FILE_PATH__`, __FINDINGS_FILE_PATH__, and LEARNINGS.md (on findings).
 
-If review-findings.md does not exist after review, treat as already clean — do not create it just to clear it.
+If __FINDINGS_FILE_PATH__ does not exist after review, treat as already clean — do not create it just to clear it.
 
 ---
 
 ## Findings Write
 
-When CONFIRMED findings exist (non-clean review), overwrite review-findings.md with ALL confirmed findings.
+When CONFIRMED findings exist (non-clean review), overwrite __FINDINGS_FILE_PATH__ with ALL confirmed findings.
 
 Write each finding using the 4-field structure from the Finding Structure section above, with Russian headers and severity level from Severity Assignment:
 
@@ -121,11 +152,11 @@ For each CONFIRMED finding:
 - **КАК исправить** — actionable recommendation (how to fix)
 - **Агент**: <agent_name> — which sub-agent reported this finding
 
-Overwrite review-findings.md completely — previous content is fully replaced, never appended. The file contains ONLY current task findings — no historical data from previous tasks.
+Overwrite __FINDINGS_FILE_PATH__ completely — previous content is fully replaced, never appended. The file contains ONLY current task findings — no historical data from previous tasks.
 
 The file must be self-contained — the execute session reads ONLY this file for fix context and needs no other context.
 
-Do NOT mark [x] in sprint-tasks.md when findings exist — task marking is for clean reviews only.
+Do NOT mark [x] in `__TASKS_FILE_PATH__` when findings exist — task marking is for clean reviews only.
 
 ---
 

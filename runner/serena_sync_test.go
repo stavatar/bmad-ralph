@@ -344,10 +344,10 @@ func TestCopyDir_RecursiveWithSubdirs(t *testing.T) {
 
 // syncTestGitClient is a minimal GitClient mock for internal runner tests (avoids import cycle with testutil).
 type syncTestGitClient struct {
-	headCommits      []string
-	headCommitIdx    int
-	diffStatsResult  *DiffStats
-	diffStatsErr     error
+	headCommits     []string
+	headCommitIdx   int
+	diffStatsResult *DiffStats
+	diffStatsErr    error
 }
 
 func (g *syncTestGitClient) HealthCheck(_ context.Context) error { return nil }
@@ -372,8 +372,9 @@ func (g *syncTestGitClient) DiffStats(_ context.Context, _, _ string) (*DiffStat
 func (g *syncTestGitClient) LogOneline(_ context.Context, _ int) ([]string, error) {
 	return nil, nil
 }
-func (g *syncTestGitClient) DirtyFiles(_ context.Context) ([]string, error) { return nil, nil }
-func (g *syncTestGitClient) AutoCommit(_ context.Context, _ string) error   { return nil }
+func (g *syncTestGitClient) DirtyFiles(_ context.Context) ([]string, error)     { return nil, nil }
+func (g *syncTestGitClient) AutoCommit(_ context.Context, _ string) error       { return nil }
+func (g *syncTestGitClient) EnsureTaskMarker(_ context.Context, _ string) error { return nil }
 
 // mockCodeIndexerSync is a test mock for CodeIndexerDetector (internal package).
 type mockCodeIndexerSync struct {
@@ -392,7 +393,7 @@ func TestRunner_runSerenaSync_HappyPath(t *testing.T) {
 
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot:       dir,
+			ProjectRoot:        dir,
 			SerenaSyncMaxTurns: 5,
 		},
 		Git:       &syncTestGitClient{},
@@ -432,7 +433,7 @@ func TestRunner_runSerenaSync_SyncError(t *testing.T) {
 
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot:       dir,
+			ProjectRoot:        dir,
 			SerenaSyncMaxTurns: 5,
 		},
 		Git:       &syncTestGitClient{},
@@ -466,7 +467,7 @@ func TestRunner_runSerenaSync_ValidationError(t *testing.T) {
 
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot:       dir,
+			ProjectRoot:        dir,
 			SerenaSyncMaxTurns: 5,
 		},
 		Git:       &syncTestGitClient{},
@@ -495,7 +496,7 @@ func TestRunner_runSerenaSync_BackupError(t *testing.T) {
 	syncCalled := 0
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot:       dir,
+			ProjectRoot:        dir,
 			SerenaSyncMaxTurns: 5,
 		},
 		Git:       &syncTestGitClient{},
@@ -528,9 +529,9 @@ func TestRunner_Execute_SerenaSyncTriggered(t *testing.T) {
 	var captured SerenaSyncOpts
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot:       dir,
-			SerenaSyncEnabled: true,
-			SerenaSyncTrigger: "run",
+			ProjectRoot:        dir,
+			SerenaSyncEnabled:  true,
+			SerenaSyncTrigger:  "run",
 			SerenaSyncMaxTurns: 5,
 		},
 		Git:         &syncTestGitClient{headCommits: []string{"abc123"}},
@@ -661,7 +662,7 @@ func TestRunner_buildSyncOpts_PopulatesFields(t *testing.T) {
 
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot:       dir,
+			ProjectRoot:        dir,
 			SerenaSyncMaxTurns: 7,
 		},
 		Git:       mock,
@@ -701,7 +702,7 @@ func TestRunner_buildSyncOpts_EmptyRun(t *testing.T) {
 
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot:       dir,
+			ProjectRoot:        dir,
 			SerenaSyncMaxTurns: 5,
 		},
 		Git:       &syncTestGitClient{},
@@ -764,9 +765,9 @@ func TestRunner_Execute_SerenaSyncIsolation(t *testing.T) {
 
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot:       dir,
-			SerenaSyncEnabled: true,
-			SerenaSyncTrigger: "run",
+			ProjectRoot:        dir,
+			SerenaSyncEnabled:  true,
+			SerenaSyncTrigger:  "run",
 			SerenaSyncMaxTurns: 5,
 		},
 		Git:         &syncTestGitClient{headCommits: []string{"abc123"}},

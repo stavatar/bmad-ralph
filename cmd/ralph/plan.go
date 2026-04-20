@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"text/template"
 	"time"
 
 	"github.com/fatih/color"
@@ -23,6 +25,7 @@ import (
 	"github.com/bmad-ralph/bmad-ralph/knowledge"
 	"github.com/bmad-ralph/bmad-ralph/plan"
 	"github.com/bmad-ralph/bmad-ralph/runner"
+	"github.com/bmad-ralph/bmad-ralph/session"
 )
 
 func init() {
@@ -34,9 +37,6 @@ func init() {
 	planCmd.Flags().String("stack", "", "Technology stack for prompt examples (go, typescript, python, java, rust)")
 	planCmd.Flags().String("project", "", "Target project root directory (output files are written here)")
 	planCmd.Flags().String("metrics-output", "", "JSONL metrics output path (overrides config)")
-	planCmd.Flags().Bool("interleaved", false, "Enable interleaved plan-execute mode")
-	planCmd.Flags().Bool("no-interactive", false, "Disable all interactive prompts (auto-skip on wave failure)")
-	planCmd.Flags().Int("max-waves", 0, "Stop after N waves per run (0 = all); run again to continue next waves")
 }
 
 // bmadDefaultFiles are the well-known BMad documentation files to autodiscover.
@@ -145,45 +145,9 @@ func runPlanWithInputs(cmd *cobra.Command, cfg *config.Config, inputs []plan.Pla
 	outputPath := resolveOutputPath(cmd, cfg)
 	noReview := resolveNoReview(cmd)
 
-	// Resolve interleaved mode (flag > config cascade).
-	interleaved := cfg.PlanInterleaved
-	if cmd.Flags().Changed("interleaved") {
-		interleaved, _ = cmd.Flags().GetBool("interleaved")
-	}
-
-	// Resolve no-interactive mode (flag > config cascade).
-	noInteractive := cfg.PlanNoInteractive
-	if cmd.Flags().Changed("no-interactive") {
-		noInteractive, _ = cmd.Flags().GetBool("no-interactive")
-	}
-
 	merge := cfg.PlanMerge
 	if cmd.Flags().Changed("merge") {
 		merge, _ = cmd.Flags().GetBool("merge")
-	}
-
-	// Mutual exclusivity: --interleaved + --merge is not allowed (AC-6.7.1).
-	if interleaved && merge {
-		return fmt.Errorf("ralph: plan: --interleaved and --merge are mutually exclusive")
-	}
-
-	// Interleaved mode dispatch (AC-6.7.1).
-	if interleaved {
-		stack := resolveStack(cmd, cfg)
-		maxWaves := cfg.PlanMaxWaves
-		if cmd.Flags().Changed("max-waves") {
-			maxWaves, _ = cmd.Flags().GetInt("max-waves")
-		}
-		return runInterleaved(cmd.Context(), cfg, interleavedOpts{
-			Inputs:        inputs,
-			OutputDir:     filepath.Dir(outputPath),
-			Stack:         stack,
-			NoReview:      noReview,
-			NoInteractive: noInteractive,
-			MaxRetries:    cfg.PlanMaxRetries,
-			MaxWaves:      maxWaves,
-			RunnerFn:      makeRunnerFunc(),
-		})
 	}
 
 	// Read existing content for merge mode (only cmd/ralph reads files, plan/ never does).
@@ -410,11 +374,144 @@ type CodeContextFn func(cfg *config.Config, budget int) (string, error)
 // Default: plan.GenerateWave.
 type GenerateWaveFn func(ctx context.Context, cfg *config.Config, opts plan.WaveOpts) (map[string]string, []plan.PhaseResult, error)
 
+// TailReplanFn regenerates the epic plan after cascade skips.
+// Returns new epic-plan bytes or error. Default: runTailReplan.
+type TailReplanFn func(ctx context.Context, cfg *config.Config, epicPlanData []byte, completedEpics map[string]string, failedEpics []string, failureReasons map[string]string) ([]byte, error)
+
+// replanTemplateData holds Stage 1 data for the replan prompt template.
+type replanTemplateData struct {
+	HasLearnings bool
+	HasCodeState bool
+}
+
+// runTailReplan regenerates the epic plan after cascade-skipped epics.
+// Calls session.Execute with cfg.RegenModel and the replan prompt.
+// Returns new epic-plan bytes validated by plan.ParseEpicPlan.
+func runTailReplan(ctx context.Context, cfg *config.Config, epicPlanData []byte, completedEpics map[string]string, failedEpics []string, failureReasons map[string]string) ([]byte, error) {
+	// Gather learnings.
+	learnings := buildKnowledgeSummary(cfg)
+
+	// Gather code state.
+	codeState, _ := extractCodeContext(cfg, codeContextBudget)
+
+	// Build completed epics text.
+	var completedBuf strings.Builder
+	if len(completedEpics) == 0 {
+		completedBuf.WriteString("(none)")
+	} else {
+		sortedIDs := make([]string, 0, len(completedEpics))
+		for id := range completedEpics {
+			sortedIDs = append(sortedIDs, id)
+		}
+		sort.Strings(sortedIDs)
+		for _, id := range sortedIDs {
+			fmt.Fprintf(&completedBuf, "- %s\n", id)
+		}
+	}
+
+	// Build failed epics text.
+	var failedBuf strings.Builder
+	if len(failedEpics) == 0 {
+		failedBuf.WriteString("(none)")
+	} else {
+		for _, id := range failedEpics {
+			fmt.Fprintf(&failedBuf, "- %s\n", id)
+		}
+	}
+
+	// Build failure reasons text.
+	var reasonsBuf strings.Builder
+	if len(failureReasons) == 0 {
+		reasonsBuf.WriteString("(no details available)")
+	} else {
+		sortedIDs := make([]string, 0, len(failureReasons))
+		for id := range failureReasons {
+			sortedIDs = append(sortedIDs, id)
+		}
+		sort.Strings(sortedIDs)
+		for _, id := range sortedIDs {
+			fmt.Fprintf(&reasonsBuf, "- **%s**: %s\n", id, failureReasons[id])
+		}
+	}
+
+	// Build template data (Stage 1 conditionals).
+	td := replanTemplateData{
+		HasLearnings: learnings != "",
+		HasCodeState: codeState != "",
+	}
+
+	// Stage 1+2 via config.AssemblePrompt-like pattern.
+	// We use text/template directly since replanTemplateData is not config.TemplateData.
+	tmpl, tmplErr := template.New("replan").Option("missingkey=error").Parse(plan.ReplanPrompt())
+	if tmplErr != nil {
+		return nil, fmt.Errorf("ralph: interleaved: tail replan: parse template: %w", tmplErr)
+	}
+
+	var buf bytes.Buffer
+	if execErr := tmpl.Execute(&buf, td); execErr != nil {
+		return nil, fmt.Errorf("ralph: interleaved: tail replan: execute template: %w", execErr)
+	}
+
+	// Stage 2: string replacements.
+	prompt := buf.String()
+	replacements := map[string]string{
+		"__EPIC_PLAN__":       string(epicPlanData),
+		"__COMPLETED_EPICS__": completedBuf.String(),
+		"__FAILED_EPICS__":    failedBuf.String(),
+		"__FAILURE_REASONS__": reasonsBuf.String(),
+	}
+	if learnings != "" {
+		replacements["__LEARNINGS__"] = learnings
+	}
+	if codeState != "" {
+		replacements["__CODE_STATE__"] = codeState
+	}
+
+	keys := make([]string, 0, len(replacements))
+	for k := range replacements {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		prompt = strings.ReplaceAll(prompt, k, replacements[k])
+	}
+
+	// Call session.Execute with RegenModel.
+	opts := session.Options{
+		Command:                    cfg.ClaudeCommand,
+		Dir:                        cfg.ProjectRoot,
+		Prompt:                     prompt,
+		MaxTurns:                   5,
+		Model:                      cfg.RegenModel,
+		OutputJSON:                 true,
+		DangerouslySkipPermissions: true,
+	}
+
+	raw, execErr := session.Execute(ctx, opts)
+	if execErr != nil {
+		return nil, fmt.Errorf("ralph: interleaved: tail replan: %w", execErr)
+	}
+
+	result, parseErr := session.ParseResult(raw, 0)
+	if parseErr != nil {
+		return nil, fmt.Errorf("ralph: interleaved: tail replan: parse result: %w", parseErr)
+	}
+
+	newData := []byte(strings.TrimSpace(result.Output))
+
+	// Validate: must be parseable by ParseEpicPlan.
+	if _, _, valErr := plan.ParseEpicPlan(newData); valErr != nil {
+		return nil, fmt.Errorf("ralph: interleaved: tail replan: invalid output: %w", valErr)
+	}
+
+	return newData, nil
+}
+
 // makeRunnerFunc returns a production RunnerFunc that writes merged task content
 // to sprint-tasks.md and executes the runner loop.
 func makeRunnerFunc() RunnerFunc {
 	return func(ctx context.Context, cfg *config.Config, tasksContent string) error {
-		tasksPath := filepath.Join(cfg.ProjectRoot, "sprint-tasks.md")
+		tasksPath := filepath.Join(cfg.ProjectRoot, cfg.PlanOutputPath)
 		// Preserve [x] status from existing file on restart.
 		existing, readErr := os.ReadFile(tasksPath)
 		if readErr == nil && len(existing) > 0 {
@@ -457,6 +554,7 @@ type interleavedOpts struct {
 	ProgressWriter  io.Writer
 	StdinReader     io.Reader      // nil → os.Stdin
 	SleepFn         func(time.Duration) // nil → time.Sleep; injectable for testable backoff (Story 25.3)
+	TailReplanFn    TailReplanFn        // nil → runTailReplan; injectable for testing (Story 25.4)
 }
 
 // codeContextBudget is the character limit for extractCodeContext output.
@@ -605,7 +703,7 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 		}
 	}
 
-	waveResults := make(map[string]string) // epicID → "done"|"skipped"
+	waveResults := make(map[string]string) // epicID → "done"|"skipped"|"skipped-cascade"
 	// Restore wave results from recovery state to avoid losing completed wave info.
 	if resumeWave > 0 && existingState != nil && existingState.WaveResults != nil {
 		for k, v := range existingState.WaveResults {
@@ -614,6 +712,15 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 	}
 	skippedWaves := 0
 	wavesExecuted := 0 // waves executed in this run (for MaxWaves limit)
+	failureReasons := make(map[string]string) // epicID → error message (for tail replan context)
+
+	tailReplanFn := opts.TailReplanFn
+	if tailReplanFn == nil {
+		tailReplanFn = runTailReplan
+	}
+	tailReplanDone := false
+
+	for tailAttempt := 0; tailAttempt < cfg.TailReplanMax+1; tailAttempt++ {
 
 	for waveIdx, waveEpics := range waves {
 		waveNum := waveIdx + 1
@@ -757,12 +864,23 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 			merged := mergeWaveContent(results)
 		runnerRetry:
 			if runErr := opts.RunnerFn(ctx, cfg, merged); runErr != nil {
+				// Partial run: some tasks exhausted review retries but the runner
+				// still exited cleanly. Mark epics as "partial" so they are retried
+				// on the next run rather than silently accepted as done.
+				if errors.Is(runErr, config.ErrIncompleteRun) {
+					fmt.Fprintf(pw, "[wave %d] частично выполнен: некоторые задачи не прошли ревью, будут повторены\n", waveNum)
+					for _, epicID := range activeEpics {
+						waveResults[epicID] = "partial"
+					}
+					goto waveEnd
+				}
 				// Wave failure handling (AC-6.6.1, AC-6.6.2).
 				if opts.NoInteractive {
 					// Auto-skip in non-interactive mode (AC-6.6.2).
 					fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
 					for _, epicID := range activeEpics {
 						waveResults[epicID] = "skipped"
+						failureReasons[epicID] = runErr.Error()
 					}
 					skippedWaves++
 					goto waveEnd
@@ -776,6 +894,7 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 					fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
 					for _, epicID := range activeEpics {
 						waveResults[epicID] = "skipped"
+						failureReasons[epicID] = runErr.Error()
 					}
 					skippedWaves++
 					goto waveEnd
@@ -844,7 +963,107 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 				wavesExecuted, len(waves))
 			return nil // state file preserved (not deleted) — next run resumes
 		}
+	} // end inner wave loop
+
+	// Story 25.4: check for cascade-skipped epics → tail replan trigger.
+	hasCascadeSkip := false
+	var failedEpicIDs []string
+	for epicID, status := range waveResults {
+		if status == "skipped-cascade" {
+			hasCascadeSkip = true
+		}
+		if status == "skipped" {
+			failedEpicIDs = append(failedEpicIDs, epicID)
+		}
 	}
+	sort.Strings(failedEpicIDs)
+
+	if !hasCascadeSkip || tailReplanDone || tailAttempt >= cfg.TailReplanMax {
+		break // normal completion or tail replan exhausted
+	}
+
+	// Step 4: Tail replan — regenerate remaining epic plan.
+	fmt.Fprintf(pw, "\n[tail-replan] Обнаружены каскадно-пропущенные эпики, перепланирование (попытка %d/%d)...\n",
+		tailAttempt+1, cfg.TailReplanMax)
+
+	newEpicPlanData, replanErr := tailReplanFn(ctx, cfg, epicPlanData, completedEpics, failedEpicIDs, failureReasons)
+	if replanErr != nil {
+		fmt.Fprintf(pw, "[tail-replan] ошибка: %v\n", replanErr)
+		break // fall through to existing partial/success exit logic
+	}
+
+	tailReplanDone = true
+
+	// Rebuild from new plan.
+	epicPlanData = newEpicPlanData
+	var parseErr error
+	epicPlan, dag, parseErr = plan.ParseEpicPlan(newEpicPlanData)
+	if parseErr != nil {
+		fmt.Fprintf(pw, "[tail-replan] ошибка разбора нового плана: %v\n", parseErr)
+		break
+	}
+	var topoErr error
+	waves, topoErr = plan.TopoSort(dag)
+	if topoErr != nil {
+		fmt.Fprintf(pw, "[tail-replan] ошибка сортировки: %v\n", topoErr)
+		break
+	}
+	epicBodies = plan.ExtractEpicBodies(string(newEpicPlanData))
+
+	// Rebuild epicNumber from new waves.
+	epicNumber = make(map[string]int, len(epicPlan.Epics))
+	num := 1
+	for _, wave := range waves {
+		for _, epicID := range wave {
+			epicNumber[epicID] = num
+			num++
+		}
+	}
+
+	// Remove stale cached epic files.
+	stalePattern := filepath.Join(cfg.ProjectRoot, opts.OutputDir, "epic-*.md")
+	staleFiles, _ := filepath.Glob(stalePattern)
+	for _, sf := range staleFiles {
+		os.Remove(sf) // best-effort
+	}
+
+	// Reset waveResults: keep "done" entries, remove skipped/cascade.
+	for epicID, status := range waveResults {
+		if status != "done" {
+			delete(waveResults, epicID)
+		}
+	}
+	// Reset failure reasons for fresh tracking.
+	failureReasons = make(map[string]string)
+	skippedWaves = 0
+	wavesExecuted = 0
+	resumeWave = 0 // new plan starts from wave 1 — don't skip waves from previous plan
+
+	// Write new epic-plan.md to disk.
+	epicPlanPath := filepath.Join(cfg.ProjectRoot, "epic-plan.md")
+	if writeErr := os.WriteFile(epicPlanPath, newEpicPlanData, 0644); writeErr != nil {
+		fmt.Fprintf(pw, "[tail-replan] ошибка записи: %v\n", writeErr)
+		break
+	}
+
+	// Save state with new plan hash and wave 0.
+	state := &plan.EpicState{
+		Version:       1,
+		Wave:          0,
+		Completed:     keysFromMap(completedEpics),
+		Status:        "in-progress",
+		WaveResults:   copyMap(waveResults),
+		RunID:         runID,
+		EpicPlanHash:  epicPlanHash(epicPlanData),
+		CompletedHash: completedEpicsHash(completedEpics),
+	}
+	if saveErr := plan.SaveState(statePath, state); saveErr != nil {
+		fmt.Fprintf(pw, "[tail-replan] warning: save state: %v\n", saveErr)
+	}
+
+	fmt.Fprintf(pw, "[tail-replan] Новый план: %d эпиков, %d волн\n", len(epicPlan.Epics), len(waves))
+
+	} // end outer tail replan loop
 
 	if skippedWaves > 0 {
 		// Partial success: some waves skipped (AC-6.6.2).
@@ -857,6 +1076,21 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 		}
 	}
 
+	// Partial completion: some tasks exhausted review retries (ErrIncompleteRun path).
+	// State file is already saved with "partial" status — preserve it so the next
+	// run re-executes only the incomplete waves.
+	hasPartial := false
+	for _, status := range waveResults {
+		if status == "partial" {
+			hasPartial = true
+			break
+		}
+	}
+	if hasPartial {
+		fmt.Fprintf(pw, "\n[interleaved] Часть эпиков выполнена частично. Запустите снова для повторения.\n")
+		return nil
+	}
+
 	// Full success: all waves done — delete state file (AC-6.6.4).
 	os.Remove(statePath)
 
@@ -865,9 +1099,9 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 }
 
 // waveFullyDone reports whether all epics in a wave completed successfully ("done").
-// Returns false if any epic has a "skipped" result, an unexpected result, or is missing.
-// Used by resume logic to distinguish crash-recovery (wave fully done → skip)
-// from max-waves pause with skipped epics (wave not done → retry).
+// Returns false if any epic has a non-"done" result ("skipped", "skipped-cascade",
+// "partial", unexpected, or missing). Used by resume logic to distinguish crash-recovery
+// (wave fully done → skip) from partial/skipped waves (wave not done → retry).
 func waveFullyDone(epicIDs []string, results map[string]string) bool {
 	for _, id := range epicIDs {
 		if results[id] != "done" {

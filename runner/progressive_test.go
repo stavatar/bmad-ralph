@@ -214,9 +214,9 @@ func TestFilterBySeverity_AllThresholds(t *testing.T) {
 	}
 
 	tests := []struct {
-		name         string
-		minSeverity  SeverityLevel
-		wantCount    int
+		name           string
+		minSeverity    SeverityLevel
+		wantCount      int
 		wantSeverities []string
 	}{
 		{"LOW threshold passes all", SeverityLow, 4, []string{"LOW", "MEDIUM", "HIGH", "CRITICAL"}},
@@ -532,6 +532,95 @@ func TestChunkFindings_Scenarios(t *testing.T) {
 				t.Errorf("ChunkFindings() first chunk len = %d, want %d", len(got[0]), tt.wantFirst)
 			}
 		})
+	}
+}
+
+// --- ApplyMinSeverityFloor tests ---
+
+func TestApplyMinSeverityFloor_LinearEscalation(t *testing.T) {
+	base := ProgressiveReviewParams{
+		MinSeverity:     SeverityLow,
+		MaxFindings:     5,
+		IncrementalDiff: false,
+		HighEffort:      false,
+	}
+	tests := []struct {
+		name            string
+		cycle           int
+		baseLevel       SeverityLevel
+		wantSeverity    SeverityLevel
+		wantMaxFindings int
+	}{
+		{"MEDIUM base cycle 1", 1, SeverityMedium, SeverityMedium, 3},
+		{"MEDIUM base cycle 2", 2, SeverityMedium, SeverityHigh, 1},
+		{"MEDIUM base cycle 3 caps at CRITICAL", 3, SeverityMedium, SeverityCritical, 1},
+		{"LOW base cycle 1", 1, SeverityLow, SeverityLow, 5},
+		{"LOW base cycle 2", 2, SeverityLow, SeverityMedium, 3},
+		{"LOW base cycle 3", 3, SeverityLow, SeverityHigh, 1},
+		{"HIGH base cycle 1", 1, SeverityHigh, SeverityHigh, 1},
+		{"HIGH base cycle 2 caps at CRITICAL", 2, SeverityHigh, SeverityCritical, 1},
+		{"CRITICAL base cycle 1", 1, SeverityCritical, SeverityCritical, 1},
+		{"CRITICAL base cycle 99 stays CRITICAL", 99, SeverityCritical, SeverityCritical, 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ApplyMinSeverityFloor(base, tt.cycle, tt.baseLevel)
+			if got.MinSeverity != tt.wantSeverity {
+				t.Errorf("MinSeverity = %v, want %v", got.MinSeverity, tt.wantSeverity)
+			}
+			if got.MaxFindings != tt.wantMaxFindings {
+				t.Errorf("MaxFindings = %d, want %d", got.MaxFindings, tt.wantMaxFindings)
+			}
+		})
+	}
+}
+
+func TestApplyMinSeverityFloor_PreservesIncrementalAndHighEffort(t *testing.T) {
+	params := ProgressiveReviewParams{
+		MinSeverity:     SeverityLow,
+		MaxFindings:     5,
+		IncrementalDiff: true,
+		HighEffort:      true,
+	}
+	got := ApplyMinSeverityFloor(params, 1, SeverityMedium)
+	if !got.IncrementalDiff {
+		t.Errorf("IncrementalDiff = false, want true (must be preserved)")
+	}
+	if !got.HighEffort {
+		t.Errorf("HighEffort = false, want true (must be preserved)")
+	}
+}
+
+func TestApplyMinSeverityFloor_CycleClampedToOne(t *testing.T) {
+	params := ProgressiveReviewParams{MinSeverity: SeverityLow, MaxFindings: 5}
+	got := ApplyMinSeverityFloor(params, 0, SeverityMedium)
+	if got.MinSeverity != SeverityMedium {
+		t.Errorf("cycle 0 should be clamped to 1: MinSeverity = %v, want MEDIUM", got.MinSeverity)
+	}
+	got = ApplyMinSeverityFloor(params, -5, SeverityMedium)
+	if got.MinSeverity != SeverityMedium {
+		t.Errorf("negative cycle should be clamped to 1: MinSeverity = %v, want MEDIUM", got.MinSeverity)
+	}
+}
+
+func TestApplyMinSeverityFloor_TwoCyclesMediumScenario(t *testing.T) {
+	// Desired effect: review_min_severity=MEDIUM + max_review_iterations=2
+	// → cycle 1: MEDIUM(3), cycle 2: HIGH(1)
+	base := SeverityMedium
+	c1 := ApplyMinSeverityFloor(ProgressiveReviewParams{}, 1, base)
+	if c1.MinSeverity != SeverityMedium {
+		t.Errorf("cycle 1 MinSeverity = %v, want MEDIUM", c1.MinSeverity)
+	}
+	if c1.MaxFindings != 3 {
+		t.Errorf("cycle 1 MaxFindings = %d, want 3", c1.MaxFindings)
+	}
+	c2 := ApplyMinSeverityFloor(ProgressiveReviewParams{}, 2, base)
+	if c2.MinSeverity != SeverityHigh {
+		t.Errorf("cycle 2 MinSeverity = %v, want HIGH", c2.MinSeverity)
+	}
+	if c2.MaxFindings != 1 {
+		t.Errorf("cycle 2 MaxFindings = %d, want 1", c2.MaxFindings)
 	}
 }
 

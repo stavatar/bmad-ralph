@@ -120,6 +120,9 @@ func DetectEnvIssues(jsonlPath string) ([]EnvIssue, error) {
 			}
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("runner: detect env: read: %w", err)
+	}
 
 	// Match error texts against patterns, dedup by category.
 	seen := make(map[string]*EnvIssue)

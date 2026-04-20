@@ -54,15 +54,34 @@ func PreFlightCheck(ctx context.Context, git GitClient, taskText, projectRoot st
 	}
 
 	found := false
+	var matchedSHA string
 	for _, line := range lines {
 		if strings.Contains(line, marker) {
 			found = true
+			// Extract abbreviated SHA (first word of the log line).
+			if parts := strings.SplitN(line, " ", 2); len(parts) > 0 {
+				matchedSHA = parts[0]
+			}
 			break
 		}
 	}
 
 	if !found {
 		return false, fmt.Sprintf("no matching commit for %s", marker)
+	}
+
+	// Reject empty commits (--allow-empty marker commits with no file changes).
+	// Pre-flight should only skip execute when real work was committed; an empty
+	// commit bypasses execute but leaves review with nothing to verify — causing
+	// an infinite "review session produced no output" loop.
+	if matchedSHA != "" {
+		// DiffStats errors (e.g., initial commit without parent, or git failure) are
+		// treated as "non-empty" — fail-open: only an explicit FilesChanged==0 triggers
+		// re-execute. This prevents false positives on the very first commit in a repo.
+		stats, statErr := git.DiffStats(ctx, matchedSHA+"~1", matchedSHA)
+		if statErr == nil && stats != nil && stats.FilesChanged == 0 {
+			return false, fmt.Sprintf("commit %s has no file changes (empty commit), re-running execute", matchedSHA)
+		}
 	}
 
 	// Commit found — check for pending review findings

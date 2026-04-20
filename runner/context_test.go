@@ -224,8 +224,8 @@ func TestEstimateMaxContextFill_Formula(t *testing.T) {
 }
 
 func TestDefaultContextWindow_Value(t *testing.T) {
-	if DefaultContextWindow != 200000 {
-		t.Errorf("DefaultContextWindow = %d, want 200000", DefaultContextWindow)
+	if DefaultContextWindow != 1000000 {
+		t.Errorf("DefaultContextWindow = %d, want 1000000", DefaultContextWindow)
 	}
 }
 
@@ -234,7 +234,7 @@ func TestEnsureCompactHook_Script(t *testing.T) {
 		name            string
 		existingContent string // empty = no file
 		wantContent     string
-		wantModified    bool   // true = file should be written/overwritten
+		wantModified    bool // true = file should be written/overwritten
 	}{
 		{
 			name:         "fresh creates script",
@@ -504,16 +504,16 @@ func TestEnsureCompactHook_Backup(t *testing.T) {
 
 func TestLogContextWarnings_Cases(t *testing.T) {
 	tests := []struct {
-		name        string
-		fillPct     float64
-		compactions int
-		maxTurns    int
-		warnPct     int
-		criticalPct int
-		wantWarn    []string // substrings expected in log at WARN level
-		wantError   []string // substrings expected in log at ERROR level
-		wantSilent     bool // true = no log output expected
-		wantErrorCount int  // minimum count of ERROR lines expected
+		name           string
+		fillPct        float64
+		compactions    int
+		maxTurns       int
+		warnPct        int
+		criticalPct    int
+		wantWarn       []string // substrings expected in log at WARN level
+		wantError      []string // substrings expected in log at ERROR level
+		wantSilent     bool     // true = no log output expected
+		wantErrorCount int      // minimum count of ERROR lines expected
 	}{
 		{
 			name:        "silent below warn",
@@ -552,12 +552,12 @@ func TestLogContextWarnings_Cases(t *testing.T) {
 			wantError:   []string{"2 compaction(s) detected", "context was compressed", "current: 15"},
 		},
 		{
-			name:        "both fill and compaction",
-			fillPct:     70.0,
-			compactions: 1,
-			maxTurns:    15,
-			warnPct:     55,
-			criticalPct: 65,
+			name:           "both fill and compaction",
+			fillPct:        70.0,
+			compactions:    1,
+			maxTurns:       15,
+			warnPct:        55,
+			criticalPct:    65,
 			wantError:      []string{"context fill 70.0%", "1 compaction(s) detected"},
 			wantErrorCount: 2,
 		},
@@ -623,4 +623,95 @@ func TestLogContextWarnings_Cases(t *testing.T) {
 func TestLogContextWarnings_NilLogger(t *testing.T) {
 	// Should not panic with nil logger.
 	LogContextWarnings(nil, 70.0, 2, 15, 55, 65)
+}
+
+// --- logContextFill tests ---
+
+func TestLogContextFill_SourceModel(t *testing.T) {
+	dir := t.TempDir()
+	log, err := OpenRunLogger(dir, "logs", "")
+	if err != nil {
+		t.Fatalf("OpenRunLogger: %v", err)
+	}
+	defer log.Close() //nolint:errcheck
+
+	metrics := &session.SessionMetrics{ContextWindow: 1000000, NumTurns: 5,
+		CacheReadTokens: 50000, CacheCreationTokens: 10000, InputTokens: 1000}
+	fillPct := EstimateMaxContextFill(metrics, DefaultContextWindow)
+	logContextFill(log, metrics, fillPct, "execute")
+
+	logPath := filepath.Join(dir, "logs", "ralph-"+time.Now().Format("2006-01-02")+".log")
+	data, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("ReadFile: %v", readErr)
+	}
+	content := string(data)
+	if !strings.Contains(content, "context fill") {
+		t.Errorf("missing 'context fill' in log: %s", content)
+	}
+	if !strings.Contains(content, "1000000") {
+		t.Errorf("missing context_window=1000000 in log: %s", content)
+	}
+	if !strings.Contains(content, "source=model") {
+		t.Errorf("missing source=model in log: %s", content)
+	}
+	if !strings.Contains(content, "session=execute") {
+		t.Errorf("missing session=execute in log: %s", content)
+	}
+}
+
+func TestLogContextFill_SourceDefault(t *testing.T) {
+	dir := t.TempDir()
+	log, err := OpenRunLogger(dir, "logs", "")
+	if err != nil {
+		t.Fatalf("OpenRunLogger: %v", err)
+	}
+	defer log.Close() //nolint:errcheck
+
+	// ContextWindow == 0 → fallback to DefaultContextWindow
+	metrics := &session.SessionMetrics{ContextWindow: 0, NumTurns: 3,
+		CacheReadTokens: 20000, InputTokens: 500}
+	logContextFill(log, metrics, 42.5, "review")
+
+	logPath := filepath.Join(dir, "logs", "ralph-"+time.Now().Format("2006-01-02")+".log")
+	data, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("ReadFile: %v", readErr)
+	}
+	content := string(data)
+	if !strings.Contains(content, "1000000") {
+		t.Errorf("missing context_window=1000000 (default) in log: %s", content)
+	}
+	if !strings.Contains(content, "source=default") {
+		t.Errorf("missing source=default in log: %s", content)
+	}
+	if !strings.Contains(content, "session=review") {
+		t.Errorf("missing session=review in log: %s", content)
+	}
+}
+
+func TestLogContextFill_NilMetrics(t *testing.T) {
+	dir := t.TempDir()
+	log, err := OpenRunLogger(dir, "logs", "")
+	if err != nil {
+		t.Fatalf("OpenRunLogger: %v", err)
+	}
+	defer log.Close() //nolint:errcheck
+
+	logContextFill(log, nil, 0.0, "execute")
+
+	logPath := filepath.Join(dir, "logs", "ralph-"+time.Now().Format("2006-01-02")+".log")
+	data, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("ReadFile: %v", readErr)
+	}
+	content := string(data)
+	if !strings.Contains(content, "source=default") {
+		t.Errorf("nil metrics should use source=default: %s", content)
+	}
+}
+
+func TestLogContextFill_NilLogger(t *testing.T) {
+	// Should not panic.
+	logContextFill(nil, &session.SessionMetrics{ContextWindow: 1000000}, 50.0, "execute")
 }

@@ -999,11 +999,13 @@ func (nopGitClient) HealthCheck(_ context.Context) error          { return nil }
 func (nopGitClient) HeadCommit(_ context.Context) (string, error) { return "abc123", nil }
 func (nopGitClient) RestoreClean(_ context.Context) error         { return nil }
 func (nopGitClient) DiffStats(_ context.Context, _, _ string) (*DiffStats, error) {
-	return &DiffStats{}, nil
+	return &DiffStats{}, nil // non-nil by design: nopGitClient callers don't set up DiffStatsResults
+	// (unlike testutil.MockGitClient which returns nil,nil when unconfigured for fail-open pre-flight)
 }
 func (nopGitClient) LogOneline(_ context.Context, _ int) ([]string, error) { return nil, nil }
-func (nopGitClient) DirtyFiles(_ context.Context) ([]string, error)       { return nil, nil }
-func (nopGitClient) AutoCommit(_ context.Context, _ string) error         { return nil }
+func (nopGitClient) DirtyFiles(_ context.Context) ([]string, error)        { return nil, nil }
+func (nopGitClient) AutoCommit(_ context.Context, _ string) error          { return nil }
+func (nopGitClient) EnsureTaskMarker(_ context.Context, _ string) error    { return nil }
 
 // --- RunOnce ScanTasks error ---
 

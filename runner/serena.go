@@ -312,7 +312,7 @@ func (r *Runner) buildSyncOpts(ctx context.Context, initialCommit string, taskTe
 
 	// DiffSummary: format git diff stats as text
 	if initialCommit != "" {
-		if ds, err := r.Git.DiffStats(ctx, initialCommit, "HEAD"); err == nil {
+		if ds, err := r.Git.DiffStats(ctx, initialCommit, "HEAD"); err == nil && ds != nil {
 			opts.DiffSummary = fmt.Sprintf("%d files changed, +%d/-%d", ds.FilesChanged, ds.Insertions, ds.Deletions)
 		}
 	}

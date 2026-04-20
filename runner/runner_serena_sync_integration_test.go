@@ -604,14 +604,14 @@ func TestRunner_Execute_SerenaSyncIntegration_MutualExclusion(t *testing.T) {
 			} else {
 				// Batch: initialCommit + (headBefore + headAfter + FinishTask) × 2
 				commits = []string{
-					"aaa",                       // initialCommit
-					"aaa", "bbb", "bbb",         // task 1
-					"bbb", "ccc", "ccc",         // task 2
+					"aaa",               // initialCommit
+					"aaa", "bbb", "bbb", // task 1
+					"bbb", "ccc", "ccc", // task 2
 				}
 			}
 
 			mock := &testutil.MockGitClient{
-				HeadCommits:     commits,
+				HeadCommits:      commits,
 				DiffStatsResults: []*runner.DiffStats{{FilesChanged: 2, Insertions: 5, Deletions: 1}},
 			}
 

@@ -18,11 +18,14 @@ import (
 )
 
 var runCmd = &cobra.Command{
-	Use:   "run",
-	Short: "Execute tasks from sprint-tasks.md",
-	Long: `Run the execute → review loop on sprint-tasks.md.
-Each task is executed in a fresh Claude Code session, reviewed,
-and retried if findings are found.`,
+	Use:   "run [file...]",
+	Short: "Plan + execute sprint tasks (interleaved mode)",
+	Long: `Run generates a sprint plan from input documents, then executes each
+wave of tasks via the execute → review loop.
+
+Without arguments, autodiscovers BMad files in docs/ directory.
+Use --no-plan to skip planning and execute sprint-tasks.md directly.`,
+	Args: cobra.ArbitraryArgs,
 	RunE: runRun,
 }
 
@@ -34,6 +37,11 @@ func init() {
 	runCmd.Flags().Bool("always-extract", false, "Extract knowledge after every execute")
 	runCmd.Flags().Bool("serena-sync", false, "Enable Serena memory sync after run")
 	runCmd.Flags().Bool("epics", false, "Execute epics in wave order from epic_plan.md")
+	runCmd.Flags().Bool("no-plan", false, "Skip planning phase, execute sprint-tasks.md directly")
+	runCmd.Flags().String("stack", "", "Technology stack for planning (go, typescript, python, java, rust)")
+	runCmd.Flags().Bool("no-review", false, "Skip AI review of generated plan")
+	runCmd.Flags().Bool("no-interactive", false, "Disable interactive prompts during planning")
+	runCmd.Flags().Int("max-waves", 0, "Stop after N planning waves (0 = all)")
 }
 func runRun(cmd *cobra.Command, args []string) error {
 	flags := buildCLIFlags(cmd)
@@ -47,13 +55,53 @@ func runRun(cmd *cobra.Command, args []string) error {
 		return runEpics(cmd, cfg)
 	}
 
-	cfg.RunID = generateRunID()
-	metrics, runErr := runner.Run(cmd.Context(), cfg)
-	if metrics != nil {
-		writeRunReport(cfg, metrics)
-		fmt.Fprintln(cmd.OutOrStdout(), formatSummary(metrics, cfg))
+	// --no-plan: legacy pure-execution mode (no planning step).
+	if noPlan, _ := cmd.Flags().GetBool("no-plan"); noPlan {
+		cfg.RunID = generateRunID()
+		metrics, runErr := runner.Run(cmd.Context(), cfg)
+		if metrics != nil {
+			writeRunReport(cfg, metrics)
+			fmt.Fprintln(cmd.OutOrStdout(), formatSummary(metrics, cfg))
+		}
+		return runErr
 	}
-	return runErr
+
+	// Default: interleaved plan+execute mode.
+	inputs, singleDoc, err := discoverInputs(cfg, args)
+	if err != nil {
+		return err
+	}
+	if len(inputs) == 0 {
+		return fmt.Errorf("ralph: run: no input files found")
+	}
+	for i := range inputs {
+		inputs[i].Role = plan.ResolveRole(inputs[i].File, inputs[i].Role, singleDoc)
+	}
+
+	outputPath := resolveOutputPath(cmd, cfg)
+	stack := resolveStack(cmd, cfg)
+	noReview := resolveNoReview(cmd)
+
+	noInteractive := cfg.PlanNoInteractive
+	if cmd.Flags().Changed("no-interactive") {
+		noInteractive, _ = cmd.Flags().GetBool("no-interactive")
+	}
+
+	maxWaves := cfg.PlanMaxWaves
+	if cmd.Flags().Changed("max-waves") {
+		maxWaves, _ = cmd.Flags().GetInt("max-waves")
+	}
+
+	return runInterleaved(cmd.Context(), cfg, interleavedOpts{
+		Inputs:        inputs,
+		OutputDir:     filepath.Dir(outputPath),
+		Stack:         stack,
+		NoReview:      noReview,
+		NoInteractive: noInteractive,
+		MaxRetries:    cfg.PlanMaxRetries,
+		MaxWaves:      maxWaves,
+		RunnerFn:      makeRunnerFunc(),
+	})
 }
 
 // writeRunReport writes the JSON run report to logDir. Errors are non-fatal (AC6).
@@ -248,6 +296,12 @@ func runEpics(cmd *cobra.Command, cfg *config.Config) error {
 
 			// Generate new RunID per epic (AC-10).
 			cfg.RunID = generateRunID()
+
+			// Track which epic is executing for crash recovery.
+			state.CurrentEpic = epicID
+			if saveErr := plan.SaveState(statePath, state); saveErr != nil {
+				return fmt.Errorf("ralph: run epics: save state: %w", saveErr)
+			}
 
 			// Execute the epic via runner.Run (AC-6).
 			metrics, runErr := runner.Run(ctx, cfg)

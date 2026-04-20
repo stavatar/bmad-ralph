@@ -58,10 +58,10 @@ func ParseSeverity(s string) SeverityLevel {
 // ProgressiveReviewParams holds review parameters for a specific cycle
 // in the progressive review scheme.
 type ProgressiveReviewParams struct {
-	MinSeverity    SeverityLevel
-	MaxFindings    int
+	MinSeverity     SeverityLevel
+	MaxFindings     int
 	IncrementalDiff bool
-	HighEffort     bool
+	HighEffort      bool
 }
 
 // ProgressiveParams returns review parameters for the given cycle number
@@ -76,10 +76,10 @@ type ProgressiveReviewParams struct {
 func ProgressiveParams(cycle, maxCycles int) ProgressiveReviewParams {
 	if maxCycles <= 1 {
 		return ProgressiveReviewParams{
-			MinSeverity:    SeverityCritical,
-			MaxFindings:    1,
+			MinSeverity:     SeverityCritical,
+			MaxFindings:     1,
 			IncrementalDiff: true,
-			HighEffort:     true,
+			HighEffort:      true,
 		}
 	}
 
@@ -96,33 +96,64 @@ func ProgressiveParams(cycle, maxCycles int) ProgressiveReviewParams {
 	switch {
 	case position < 0.33:
 		return ProgressiveReviewParams{
-			MinSeverity:    SeverityLow,
-			MaxFindings:    5,
+			MinSeverity:     SeverityLow,
+			MaxFindings:     5,
 			IncrementalDiff: false,
-			HighEffort:     false,
+			HighEffort:      false,
 		}
 	case position <= 0.50: // 0.50 inclusive to ensure cycle 2 of 3 maps to MEDIUM per AC
 		return ProgressiveReviewParams{
-			MinSeverity:    SeverityMedium,
-			MaxFindings:    3,
+			MinSeverity:     SeverityMedium,
+			MaxFindings:     3,
 			IncrementalDiff: true,
-			HighEffort:     true,
+			HighEffort:      true,
 		}
 	case position < 0.67:
 		return ProgressiveReviewParams{
-			MinSeverity:    SeverityHigh,
-			MaxFindings:    1,
+			MinSeverity:     SeverityHigh,
+			MaxFindings:     1,
 			IncrementalDiff: true,
-			HighEffort:     true,
+			HighEffort:      true,
 		}
 	default:
 		return ProgressiveReviewParams{
-			MinSeverity:    SeverityCritical,
-			MaxFindings:    1,
+			MinSeverity:     SeverityCritical,
+			MaxFindings:     1,
 			IncrementalDiff: true,
-			HighEffort:     true,
+			HighEffort:      true,
 		}
 	}
+}
+
+// ApplyMinSeverityFloor overrides the MinSeverity and MaxFindings in params
+// so that severity escalates linearly starting from base: cycle 1 = base,
+// cycle 2 = base+1, ..., capped at SeverityCritical. IncrementalDiff and
+// HighEffort are preserved from the original params.
+//
+// MaxFindings is adjusted to match the new severity:
+//   - SeverityLow     → 5
+//   - SeverityMedium  → 3
+//   - SeverityHigh/Critical → 1
+//
+// When base is empty string (config field not set), params is returned unchanged.
+func ApplyMinSeverityFloor(params ProgressiveReviewParams, cycle int, base SeverityLevel) ProgressiveReviewParams {
+	if cycle < 1 {
+		cycle = 1
+	}
+	sev := SeverityLevel(int(base) + (cycle - 1))
+	if sev > SeverityCritical {
+		sev = SeverityCritical
+	}
+	params.MinSeverity = sev
+	switch sev {
+	case SeverityLow:
+		params.MaxFindings = 5
+	case SeverityMedium:
+		params.MaxFindings = 3
+	default: // SeverityHigh or SeverityCritical
+		params.MaxFindings = 1
+	}
+	return params
 }
 
 // FilterBySeverity returns findings with severity >= minSeverity.
@@ -190,16 +221,26 @@ func ChunkFindings(findings []ReviewFinding, chunkSize int) [][]ReviewFinding {
 	return chunks
 }
 
-// writeFilteredFindings rewrites review-findings.md with only the given findings.
+// writeFilteredFindings rewrites review-findings.md with the given findings.
 // Each finding is written as "### [SEVERITY] Description" matching the format
 // parsed by findingSeverityRe in DetermineReviewOutcome.
-// Note: File and Line fields are intentionally omitted — this file is a summary
-// for the execute session which reads the full review-findings.md written by the
-// review session. The filtered file replaces it with severity-prioritized subset.
+// File, Line, and Agent fields are included when available to give executor
+// actionable context for fixing findings.
 func writeFilteredFindings(path string, findings []ReviewFinding) error {
 	var b strings.Builder
 	for _, f := range findings {
 		fmt.Fprintf(&b, "### [%s] %s\n\n", f.Severity, f.Description)
+		if f.File != "" {
+			if f.Line > 0 {
+				fmt.Fprintf(&b, "- **Location**: %s:%d\n", f.File, f.Line)
+			} else {
+				fmt.Fprintf(&b, "- **Location**: %s\n", f.File)
+			}
+		}
+		if f.Agent != "" {
+			fmt.Fprintf(&b, "- **Agent**: %s\n", f.Agent)
+		}
+		b.WriteString("\n")
 	}
 	return os.WriteFile(path, []byte(b.String()), 0644)
 }

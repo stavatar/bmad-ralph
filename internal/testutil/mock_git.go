@@ -113,6 +113,11 @@ func (m *MockGitClient) AutoCommit(_ context.Context, _ string) error {
 	return nil
 }
 
+// EnsureTaskMarker is a no-op for mock — marker amend not needed in tests.
+func (m *MockGitClient) EnsureTaskMarker(_ context.Context, _ string) error {
+	return nil
+}
+
 // DiffStats returns the next result from DiffStatsResults/DiffStatsErrors sequence.
 // If index exceeds slice length, returns the last element (same pattern as HeadCommit).
 func (m *MockGitClient) DiffStats(_ context.Context, _, _ string) (*runner.DiffStats, error) {
@@ -122,7 +127,7 @@ func (m *MockGitClient) DiffStats(_ context.Context, _, _ string) (*runner.DiffS
 		return nil, m.DiffStatsErrors[idx]
 	}
 	if len(m.DiffStatsResults) == 0 {
-		return &runner.DiffStats{}, nil
+		return nil, nil // unconfigured: fail-open (PreFlightCheck skips empty-commit check)
 	}
 	if idx < len(m.DiffStatsResults) {
 		return m.DiffStatsResults[idx], nil

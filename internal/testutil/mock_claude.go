@@ -18,6 +18,7 @@ type ScenarioStep struct {
 	ExitCode      int               `json:"exit_code"`                // Process exit code
 	SessionID     string            `json:"session_id"`               // Mock session ID for JSON response
 	OutputFile    string            `json:"output_file,omitempty"`    // File with custom output text (optional, relative to scenario dir)
+	OutputText    string            `json:"output_text,omitempty"`    // Inline custom output text (takes priority over OutputFile)
 	CreatesCommit bool              `json:"creates_commit,omitempty"` // Signal for future MockGitClient (stored, not acted on)
 	IsError       bool              `json:"is_error,omitempty"`       // When true, JSON output uses subtype:"error" and is_error:true (matches real CLI)
 	WriteFiles    map[string]string `json:"write_files,omitempty"`    // relPath → content: files to write in MOCK_CLAUDE_PROJECT_ROOT
@@ -157,9 +158,11 @@ func RunMockClaude() bool {
 		os.Exit(1)
 	}
 
-	// Resolve output text
+	// Resolve output text (priority: OutputText > OutputFile > default)
 	outputText := fmt.Sprintf("Mock output for step %d", stepNum)
-	if step.OutputFile != "" {
+	if step.OutputText != "" {
+		outputText = step.OutputText
+	} else if step.OutputFile != "" {
 		scenarioDir := filepath.Dir(scenarioPath)
 		outputPath := filepath.Join(scenarioDir, step.OutputFile)
 		content, err := os.ReadFile(outputPath)

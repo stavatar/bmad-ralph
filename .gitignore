@@ -41,3 +41,13 @@ Thumbs.db
 !.claude/rules/
 !.claude/commands/
 !.claude/hooks/
+
+# Ralph dogfooding artifacts (generated when running ralph on bmad-ralph itself)
+/epic-plan.md
+/LEARNINGS.md
+/review-findings.md
+/research_claude46_test.txt
+/docs/sprint-tasks.md
+/docs/.ralph-*.json
+/cmd/ralph/plan-metrics.jsonl
+*.bak

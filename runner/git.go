@@ -22,6 +22,7 @@ type GitClient interface {
 	LogOneline(ctx context.Context, n int) ([]string, error)
 	DirtyFiles(ctx context.Context) ([]string, error)
 	AutoCommit(ctx context.Context, taskHash string) error
+	EnsureTaskMarker(ctx context.Context, taskHash string) error
 }
 
 // Sentinel errors for git health check failures.
@@ -205,6 +206,32 @@ func (e *ExecGitClient) AutoCommit(ctx context.Context, taskHash string) error {
 	commitCmd.Dir = e.Dir
 	if _, err := commitCmd.Output(); err != nil {
 		return fmt.Errorf("runner: git auto-commit: commit: %w", err)
+	}
+	return nil
+}
+
+// EnsureTaskMarker amends the last commit message to include [task:<hash>] if missing.
+// No-op if the marker is already present. Best-effort: callers should log but not abort on error.
+func (e *ExecGitClient) EnsureTaskMarker(ctx context.Context, taskHash string) error {
+	marker := fmt.Sprintf("[task:%s]", taskHash)
+
+	// Get current commit message.
+	cmd := exec.CommandContext(ctx, "git", "log", "-1", "--format=%s")
+	cmd.Dir = e.Dir
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("runner: ensure task marker: read message: %w", err)
+	}
+	subject := strings.TrimSpace(string(out))
+	if strings.Contains(subject, marker) {
+		return nil // marker already present
+	}
+
+	newSubject := subject + " " + marker
+	amendCmd := exec.CommandContext(ctx, "git", "commit", "--amend", "-m", newSubject)
+	amendCmd.Dir = e.Dir
+	if _, err := amendCmd.Output(); err != nil {
+		return fmt.Errorf("runner: ensure task marker: amend: %w", err)
 	}
 	return nil
 }

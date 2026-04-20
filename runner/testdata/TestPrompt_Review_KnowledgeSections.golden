@@ -24,6 +24,16 @@ You MUST evaluate ONLY code changes for the current task. Use `git diff abc123..
 
 If a finding relates to pre-existing code NOT modified in this task's diff, classify it as **FALSE POSITIVE** regardless of severity.
 
+### When the diff is empty
+
+If `git diff abc123..HEAD --name-only` returns no files:
+
+1. The executor found that deliverables already existed and made no code changes.
+2. Read the files named in the task description directly (do NOT rely on the diff).
+3. Check whether ALL acceptance criteria from the task are satisfied by the current file state.
+4. If ALL criteria are met → perform CLEAN REVIEW: mark `[x]` in `sprint-tasks.md` and clear `review-findings.md`.
+5. If any criterion is NOT met → write a single HIGH finding: "Task not implemented — required code is absent from `<filename>`".
+
 ---
 
 ## Sub-Agent Orchestration

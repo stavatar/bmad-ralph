@@ -19,7 +19,8 @@ const compactHookCommand = ".ralph/hooks/count-compact.sh"
 
 // DefaultContextWindow is the fallback context window size (tokens) when
 // the actual value is not available from Claude Code's modelUsage.
-const DefaultContextWindow = 200000
+// Set to 1M to match claude-opus-4-6[1m] / claude-sonnet-4-6[1m] context window.
+const DefaultContextWindow = 1000000
 
 // CreateCompactCounter creates a temporary file used by Claude Code's
 // PreCompact hook to count context compactions. Returns the file path
@@ -135,6 +136,29 @@ func LogContextWarnings(log *RunLogger, fillPct float64, compactions int, maxTur
 	if compactions > 0 {
 		log.Error(fmt.Sprintf("%d compaction(s) detected — context was compressed, quality degraded. Reduce max_turns (current: %d)", compactions, maxTurns))
 	}
+}
+
+// logContextFill logs context window size and estimated fill percentage after each session.
+// sessionType identifies the session kind: "execute", "review", or "resume".
+// Shows source="model" when Claude Code reported the window directly, source="default" when
+// DefaultContextWindow fallback is used (e.g., when modelUsage is absent in CLI output).
+// No-op when log is nil.
+func logContextFill(log *RunLogger, metrics *session.SessionMetrics, fillPct float64, sessionType string) {
+	if log == nil {
+		return
+	}
+	cw := DefaultContextWindow
+	src := "default"
+	if metrics != nil && metrics.ContextWindow > 0 {
+		cw = metrics.ContextWindow
+		src = "model"
+	}
+	log.Info("context fill",
+		"session", sessionType,
+		"fill_pct", fmt.Sprintf("%.1f%%", fillPct),
+		"context_window", fmt.Sprintf("%d", cw),
+		"source", src,
+	)
 }
 
 // ensureHookScript creates or updates .ralph/hooks/count-compact.sh.

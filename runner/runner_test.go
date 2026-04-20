@@ -653,6 +653,54 @@ func TestRunner_Execute_MaxReviewCyclesExhausted(t *testing.T) {
 	}
 }
 
+// TestRunner_Execute_ReviewExhaustedSignalsIncomplete verifies that when a task's review
+// session produces no output (Failed=true) maxReviewFailedRetries times in a row,
+// Execute returns ErrIncompleteRun so the wave orchestrator marks the epic as "partial"
+// rather than silently accepting it as done.
+func TestRunner_Execute_ReviewExhaustedSignalsIncomplete(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+
+	// One execute step: task runs, but review always fails to produce output.
+	scenario := testutil.Scenario{
+		Name: "review-failed-repeated",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "exec-001"},
+		},
+	}
+	testutil.SetupMockClaude(t, scenario)
+
+	// HeadCommit: cycleStartSHA != headAfter → commit detected (execute appears to commit).
+	mock := &testutil.MockGitClient{
+		HeadCommits: []string{"sha-before", "sha-after"},
+	}
+
+	cfg := testConfig(tmpDir, 1) // MaxIterations=1: one pass through task loop
+
+	reviewCount := 0
+	r := &runner.Runner{
+		Cfg:             cfg,
+		Git:             mock,
+		TasksFile:       tasksPath,
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			return runner.ReviewResult{Failed: true}, nil // no output from review session
+		},
+	}
+
+	_, err := r.Execute(context.Background())
+	if !errors.Is(err, config.ErrIncompleteRun) {
+		t.Errorf("Execute: want ErrIncompleteRun, got %v", err)
+	}
+	// Review must be called exactly maxReviewFailedRetries (3) times before giving up.
+	if reviewCount != 3 {
+		t.Errorf("reviewCount = %d, want 3 (maxReviewFailedRetries)", reviewCount)
+	}
+}
+
 // TestRunner_Execute_ReviewCyclesPerTask verifies review_cycles counter is per-task (AC3).
 // If counter persisted across tasks, task B's first non-clean would hit max (2 >= 2) → error.
 // Test proves NO error: counter resets when task A completes with clean review.
@@ -9186,5 +9234,102 @@ func TestRunner_Execute_ConsecutiveNoCommitIsolation(t *testing.T) {
 		if len(data) > 0 {
 			t.Errorf("expected review-findings.md cleared after P3, but has content:\n%s", string(data))
 		}
+	}
+}
+
+// TestRunner_Execute_P3ResetOnNewCommit verifies that P3 hallucination detection does NOT
+// fire when the executor commits between review cycles and the reviewer returns different
+// findings (hash mismatch resets hallucCount). Story 27.4 AC-3.
+//
+// Flow: cycle 1 → review returns finding A, executor commits. Cycle 2 → review returns
+// finding B (different hash). hallucCount stays 0 because hash changed. Cycle 3 → clean.
+func TestRunner_Execute_P3ResetOnNewCommit(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 3 execute sessions: cycle 1 + cycle 2 + cycle 3.
+	scenario := testutil.Scenario{
+		Name: "p3-reset-on-commit",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "rst-001"},
+			{Type: "execute", ExitCode: 0, SessionID: "rst-002"},
+			{Type: "execute", ExitCode: 0, SessionID: "rst-003"},
+		},
+	}
+
+	taskLine := "- [ ] Task one"
+	marker := fmt.Sprintf("deadbeef [task:%s]", runner.TaskHash(taskLine))
+
+	// HeadCommit: 3 pairs — all show commits (headChanged=true every cycle).
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs(
+			[2]string{"e00", "e01"}, // cycle 1
+			[2]string{"e01", "e02"}, // cycle 2
+			[2]string{"e02", "e03"}, // cycle 3
+		),
+		LogOnelineResponses: [][]string{
+			{},       // ReconcileOnStartup/PreFlightCheck
+			{},       // PreFlightCheck direct
+			{marker}, // P3 taskHashCommitted checks — marker found
+		},
+	}
+
+	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
+	testutil.SetupMockClaude(t, scenario)
+	cfg := testConfig(tmpDir, 1)
+	cfg.FindingsChunkSize = 5
+
+	reviewCount := 0
+	r := &runner.Runner{
+		Cfg:       cfg,
+		Git:       mock,
+		TasksFile: tasksPath,
+		ReviewFn: func(_ context.Context, _ runner.RunConfig) (runner.ReviewResult, error) {
+			reviewCount++
+			switch reviewCount {
+			case 1:
+				// Finding A — first cycle.
+				return runner.ReviewResult{
+					Findings: []runner.ReviewFinding{
+						{Severity: "CRITICAL", Description: "Missing error handling", Agent: "quality"},
+					},
+				}, nil
+			case 2:
+				// Finding B — different from cycle 1 → hash mismatch → hallucCount resets.
+				// CRITICAL severity required to survive progressive filtering in cycle 2.
+				return runner.ReviewResult{
+					Findings: []runner.ReviewFinding{
+						{Severity: "CRITICAL", Description: "Unused variable leftover", Agent: "lint"},
+					},
+				}, nil
+			default:
+				// Cycle 3: clean — task accepted.
+				return runner.ReviewResult{Clean: true}, nil
+			}
+		},
+		ResumeExtractFn: noopResumeExtractFn,
+		SleepFn:         noopSleepFn,
+		Knowledge:       &runner.NoOpKnowledgeWriter{},
+	}
+
+	_, err := r.Execute(context.Background())
+	// AC-3: P3 does NOT trigger — normal flow continues to clean exit.
+	if err != nil {
+		t.Fatalf("Execute: want nil (P3 should not fire, normal clean exit), got: %v", err)
+	}
+
+	// AC-3: task remains open (mock ReviewFn doesn't call SkipTask — only RealReview does).
+	// The key assertion: no SkipTask via P3 path (would mark [x] prematurely).
+	content, readErr := os.ReadFile(tasksPath)
+	if readErr != nil {
+		t.Fatalf("read tasks file: %v", readErr)
+	}
+	// Task staying [ ] proves P3 did NOT fire (P3 calls SkipTask which marks [x]).
+	if strings.Contains(string(content), "- [x]") {
+		t.Errorf("task should NOT be marked [x] by P3 SkipTask — P3 must not fire, tasks file:\n%s", string(content))
+	}
+
+	// AC-3: 3 review cycles occurred (P3 did not short-circuit).
+	if reviewCount != 3 {
+		t.Errorf("ReviewFn called %d times, want 3 (no P3 short-circuit)", reviewCount)
 	}
 }

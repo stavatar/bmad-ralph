@@ -78,13 +78,15 @@ type mockLogOnelineGit struct {
 	dirtyFiles    []string
 	dirtyErr      error
 	autoCommitErr error
+	diffStats     *DiffStats
+	diffStatsErr  error
 }
 
 func (m *mockLogOnelineGit) HealthCheck(_ context.Context) error          { return nil }
 func (m *mockLogOnelineGit) HeadCommit(_ context.Context) (string, error) { return "", nil }
 func (m *mockLogOnelineGit) RestoreClean(_ context.Context) error         { return nil }
 func (m *mockLogOnelineGit) DiffStats(_ context.Context, _, _ string) (*DiffStats, error) {
-	return nil, nil
+	return m.diffStats, m.diffStatsErr
 }
 func (m *mockLogOnelineGit) LogOneline(_ context.Context, _ int) ([]string, error) {
 	return m.lines, m.err
@@ -110,6 +112,7 @@ func TestPreFlightCheck_Skip(t *testing.T) {
 			"abc1234 feat: add validation " + marker,
 			"def5678 fix: typo",
 		},
+		diffStats: &DiffStats{FilesChanged: 3}, // real commit with file changes
 	}
 
 	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
@@ -200,6 +203,7 @@ func TestPreFlightCheck_CommitFound_DirtyRalphOnly(t *testing.T) {
 	mock := &mockLogOnelineGit{
 		lines:      []string{"abc1234 feat: add validation " + marker},
 		dirtyFiles: []string{"LEARNINGS.md", ".ralph/distill-state.json", "LEARNINGS.md.bak"},
+		diffStats:  &DiffStats{FilesChanged: 2}, // real commit with file changes
 	}
 
 	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
@@ -218,7 +222,8 @@ func TestPreFlightCheck_CommitFound_UntrackedOnly(t *testing.T) {
 
 	mock := &mockLogOnelineGit{
 		lines:      []string{"abc1234 feat: add validation " + marker},
-		dirtyFiles: nil, // DirtyFiles filters out untracked, so returns nil
+		dirtyFiles: nil,                        // DirtyFiles filters out untracked, so returns nil
+		diffStats:  &DiffStats{FilesChanged: 1}, // real commit with file changes
 	}
 
 	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
@@ -249,6 +254,54 @@ func TestPreFlightCheck_CommitFound_DirtyFilesError(t *testing.T) {
 	}
 	if !strings.Contains(reason, "dirty check failed") {
 		t.Errorf("reason should contain 'dirty check failed', got %q", reason)
+	}
+}
+
+// TestPreFlightCheck_DiffStatsError_StillSkips verifies fail-open: when DiffStats fails
+// (e.g., initial commit with no parent), pre-flight proceeds normally and returns skip=true.
+// We cannot assume the commit is empty just because we cannot compute its diff.
+func TestPreFlightCheck_DiffStatsError_StillSkips(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	taskText := "- [ ] Add validation"
+	hash := TaskHash(taskText)
+	marker := "[task:" + hash + "]"
+
+	mock := &mockLogOnelineGit{
+		lines:        []string{"abc1234 feat: initial commit " + marker},
+		diffStatsErr: errors.New("unknown revision: abc1234~1"),
+	}
+
+	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
+	if !skip {
+		t.Errorf("expected skip=true on DiffStats error (fail-open), got false; reason=%q", reason)
+	}
+	if !strings.Contains(reason, "commit found, no findings") {
+		t.Errorf("reason should contain 'commit found, no findings', got %q", reason)
+	}
+}
+
+// TestPreFlightCheck_EmptyCommit_ProceedsToExecute verifies that a commit with zero
+// file changes (--allow-empty marker commit) does NOT trigger pre-flight skip.
+// Without this guard, review has an empty diff, never marks [x], and the loop repeats.
+func TestPreFlightCheck_EmptyCommit_ProceedsToExecute(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	taskText := "- [ ] Add validation"
+	hash := TaskHash(taskText)
+	marker := "[task:" + hash + "]"
+
+	mock := &mockLogOnelineGit{
+		lines:     []string{"abc1234 chore: mark done — deliverables pre-exist " + marker},
+		diffStats: &DiffStats{FilesChanged: 0},
+	}
+
+	skip, reason := PreFlightCheck(context.Background(), mock, taskText, tmpDir)
+	if skip {
+		t.Errorf("expected skip=false for empty commit (no file changes), got true")
+	}
+	if !strings.Contains(reason, "empty commit") {
+		t.Errorf("reason should contain 'empty commit', got %q", reason)
 	}
 }
 
@@ -505,8 +558,8 @@ func TestTaskHashCommitted_Beyond50NotFound(t *testing.T) {
 // stubLogGitWithLimit is like stubLogGit but captures the limit parameter.
 type stubLogGitWithLimit struct {
 	nopGitClient
-	lines        []string
-	err          error
+	lines         []string
+	err           error
 	capturedLimit int
 }
 

@@ -86,7 +86,7 @@ func TestParseBlocker(t *testing.T) {
 	}
 }
 
-// TestParseEnvSetup covers all parsing scenarios for the ENV_SETUP protocol (AC-1, AC-2, AC-5, AC-6, AC-7).
+// TestParseEnvSetup covers all parsing scenarios for the ENV_SETUP protocol (AC-1, AC-5, AC-6, AC-7).
 func TestParseEnvSetup(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -134,6 +134,24 @@ func TestParseEnvSetup(t *testing.T) {
 			"no pipe - description only",
 			"[ENV_SETUP: no fix command available]",
 			"no fix command available",
+			"",
+		},
+		{
+			"malformed unclosed bracket",
+			"[ENV_SETUP: missing tool | apt install tool",
+			"",
+			"",
+		},
+		{
+			"malformed no brackets",
+			"ENV_SETUP: missing tool | apt install tool",
+			"",
+			"",
+		},
+		{
+			"malformed empty content",
+			"[ENV_SETUP:]",
+			"",
 			"",
 		},
 	}
@@ -221,6 +239,21 @@ func TestParseEnvBlocked(t *testing.T) {
 		{
 			"empty description",
 			"[ENV_BLOCKED: ]",
+			"",
+		},
+		{
+			"malformed unclosed bracket",
+			"[ENV_BLOCKED: missing service",
+			"",
+		},
+		{
+			"malformed no brackets",
+			"ENV_BLOCKED: missing service",
+			"",
+		},
+		{
+			"malformed empty content",
+			"[ENV_BLOCKED:]",
 			"",
 		},
 	}
@@ -1606,7 +1639,7 @@ func TestExtractEpicID_Scenarios(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			id, err := extractEpicID(tc.content, tc.taskText)
+			id, err := extractEpicID(tc.content, tc.taskText, "")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatal("expected error, got nil")
@@ -1623,6 +1656,84 @@ func TestExtractEpicID_Scenarios(t *testing.T) {
 				t.Errorf("epicID = %q, want %q", id, tc.wantID)
 			}
 		})
+	}
+}
+
+// TestExtractEpicID_HintShortcut verifies that a non-empty hintEpicID short-circuits
+// and returns immediately without parsing content (BUG-B fix for BMAD format).
+func TestExtractEpicID_HintShortcut(t *testing.T) {
+	tests := []struct {
+		name     string
+		content  string
+		taskText string
+		hint     string
+	}{
+		{
+			name:     "hint returned when content is empty",
+			content:  "",
+			taskText: "anything",
+			hint:     "epic-9-import",
+		},
+		{
+			name:     "hint returned even when task absent from content",
+			content:  "- [ ] Some task\n",
+			taskText: "task that does not exist",
+			hint:     "epic-5-foo",
+		},
+		{
+			name:     "hint returned even when Epic: header disagrees",
+			content:  "## Epic: auth\n- [ ] Do thing\n",
+			taskText: "Do thing",
+			hint:     "epic-10-different",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := extractEpicID(tc.content, tc.taskText, tc.hint)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if id != tc.hint {
+				t.Errorf("epicID = %q, want hint %q", id, tc.hint)
+			}
+		})
+	}
+}
+
+// TestExtractEpicID_LegacyHeaderMode verifies fallback to ## Epic: parsing when hint is empty.
+func TestExtractEpicID_LegacyHeaderMode(t *testing.T) {
+	content := "## Epic: auth\n- [ ] Add login\n\n## Epic: payments\n- [ ] Stripe integration\n"
+	id, err := extractEpicID(content, "Stripe integration", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if id != "payments" {
+		t.Errorf("epicID = %q, want %q", id, "payments")
+	}
+}
+
+// TestExtractEpicID_LegacySingleEpic verifies "default" return when no headers and task found.
+func TestExtractEpicID_LegacySingleEpic(t *testing.T) {
+	content := "- [ ] Task one\n- [ ] Task two\n"
+	id, err := extractEpicID(content, "Task one", "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if id != "default" {
+		t.Errorf("epicID = %q, want %q", id, "default")
+	}
+}
+
+// TestExtractEpicID_NotFound verifies error when hint is empty and task is absent.
+func TestExtractEpicID_NotFound(t *testing.T) {
+	content := "- [ ] Task one\n"
+	_, err := extractEpicID(content, "nonexistent", "")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "cannot determine") {
+		t.Errorf("error = %q, want to contain 'cannot determine'", err.Error())
 	}
 }
 
@@ -1744,6 +1855,234 @@ func TestReplaceEpicOpenTasks_Scenarios(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestExtractEpicSection_BMADFormat verifies the BMAD branch returns only
+// completed tasks of the requested epic (not other epics).
+func TestExtractEpicSection_BMADFormat(t *testing.T) {
+	tests := []struct {
+		name          string
+		content       string
+		epicID        string
+		wantDesc      string
+		wantCompleted []string // expected substrings in completedTasks
+		wantAbsent    []string // must NOT be in completedTasks
+		wantErr       bool
+	}{
+		{
+			name:          "analytics epic (fully completed)",
+			content:       bmadSprintTasksFixture,
+			epicID:        "epic-7-analytics",
+			wantDesc:      "epic-7-analytics",
+			wantCompleted: []string{"Create analytics service", "Create analytics routes"},
+			wantAbsent:    []string{"Create import SSE"},
+		},
+		{
+			name:          "import epic (mix of done and open)",
+			content:       bmadSprintTasksFixture,
+			epicID:        "epic-9-import",
+			wantDesc:      "epic-9-import",
+			wantCompleted: []string{"Create import SSE"},
+			wantAbsent:    []string{"Extend import service", "Wire import routes"}, // open tasks not included
+		},
+		{
+			name:    "unknown epic returns error",
+			content: bmadSprintTasksFixture,
+			epicID:  "epic-99-nonexistent",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			desc, completed, err := extractEpicSection(tc.content, tc.epicID)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if !strings.Contains(err.Error(), "not found") {
+					t.Errorf("error = %q, want to contain 'not found'", err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if desc != tc.wantDesc {
+				t.Errorf("epicDesc = %q, want %q", desc, tc.wantDesc)
+			}
+			for _, want := range tc.wantCompleted {
+				if !strings.Contains(completed, want) {
+					t.Errorf("completedTasks missing %q\ngot:\n%s", want, completed)
+				}
+			}
+			for _, absent := range tc.wantAbsent {
+				if strings.Contains(completed, absent) {
+					t.Errorf("completedTasks should not contain %q\ngot:\n%s", absent, completed)
+				}
+			}
+		})
+	}
+}
+
+// TestExtractEpicSection_LegacyEpicNPrefix verifies that a LEGACY sprint-tasks.md
+// with "## Epic: epic-9-foo" headers stays on the legacy path and is not
+// misclassified as BMAD (H-1 regression).
+func TestExtractEpicSection_LegacyEpicNPrefix(t *testing.T) {
+	content := "## Epic: epic-9-foo\n- [x] Done A\n- [ ] Open B\n"
+	desc, completed, err := extractEpicSection(content, "epic-9-foo")
+	if err != nil {
+		t.Fatalf("unexpected error (legacy path should work): %v", err)
+	}
+	if desc != "epic-9-foo" {
+		t.Errorf("desc = %q, want %q", desc, "epic-9-foo")
+	}
+	if !strings.Contains(completed, "Done A") {
+		t.Errorf("completed missing 'Done A'\ngot: %s", completed)
+	}
+}
+
+// TestReplaceEpicOpenTasks_LegacyEpicNPrefix mirrors the regression for replace path.
+func TestReplaceEpicOpenTasks_LegacyEpicNPrefix(t *testing.T) {
+	content := "## Epic: epic-9-foo\n- [x] Done A\n- [ ] Open B\n"
+	result := replaceEpicOpenTasks(content, "epic-9-foo", "- [ ] Rewritten B")
+	if !strings.Contains(result, "- [x] Done A") {
+		t.Errorf("done task should be preserved\ngot:\n%s", result)
+	}
+	if !strings.Contains(result, "- [ ] Rewritten B") {
+		t.Errorf("new task should be inserted\ngot:\n%s", result)
+	}
+	if strings.Contains(result, "- [ ] Open B") {
+		t.Errorf("old open task should be removed\ngot:\n%s", result)
+	}
+}
+
+// TestExtractEpicSection_BMADEpic1VsEpic10 verifies exact stem matching — epic-1
+// must NOT be confused with epic-10 (HasPrefix would incorrectly match).
+func TestExtractEpicSection_BMADEpic1VsEpic10(t *testing.T) {
+	content := "" +
+		"- [x] Task A\n" +
+		"  source: epic-1-foo.md\n" +
+		"\n" +
+		"- [x] Task B\n" +
+		"  source: epic-10-bar.md\n"
+
+	desc, completed, err := extractEpicSection(content, "epic-1-foo")
+	if err != nil {
+		t.Fatalf("epic-1-foo: unexpected error: %v", err)
+	}
+	if desc != "epic-1-foo" {
+		t.Errorf("desc = %q, want %q", desc, "epic-1-foo")
+	}
+	if !strings.Contains(completed, "Task A") {
+		t.Errorf("epic-1-foo missing 'Task A'\ngot: %s", completed)
+	}
+	if strings.Contains(completed, "Task B") {
+		t.Errorf("epic-1-foo should not include 'Task B' (belongs to epic-10-bar)\ngot: %s", completed)
+	}
+
+	desc10, completed10, err10 := extractEpicSection(content, "epic-10-bar")
+	if err10 != nil {
+		t.Fatalf("epic-10-bar: unexpected error: %v", err10)
+	}
+	if desc10 != "epic-10-bar" {
+		t.Errorf("desc = %q, want %q", desc10, "epic-10-bar")
+	}
+	if !strings.Contains(completed10, "Task B") {
+		t.Errorf("epic-10-bar missing 'Task B'\ngot: %s", completed10)
+	}
+	if strings.Contains(completed10, "Task A") {
+		t.Errorf("epic-10-bar should not include 'Task A' (belongs to epic-1-foo)\ngot: %s", completed10)
+	}
+}
+
+// TestReplaceEpicOpenTasks_BMADFormat verifies BMAD-branch replaces open-task
+// blocks of the target epic, preserves completed and other-epic tasks.
+func TestReplaceEpicOpenTasks_BMADFormat(t *testing.T) {
+	newTasks := "- [ ] New import task\n  source: epic-9-import.md#new"
+
+	result := replaceEpicOpenTasks(bmadSprintTasksFixture, "epic-9-import", newTasks)
+
+	wantContains := []string{
+		"Create analytics service",       // other-epic done — preserved
+		"Create analytics routes",        // other-epic done — preserved
+		"Create import SSE",              // same-epic done — preserved
+		"New import task",                // inserted
+		"source: epic-9-import.md#new",   // insertion includes source
+		"source: epic-7-analytics.md",    // other-epic source preserved
+	}
+	wantAbsent := []string{
+		"Extend import service with ImportService class", // open task removed
+		"Wire import routes",                             // open task removed
+		"epic-9-import.md#import-service",                // removed task's source
+		"epic-9-import.md#import-routes",                 // removed task's source
+	}
+
+	for _, want := range wantContains {
+		if !strings.Contains(result, want) {
+			t.Errorf("result missing %q\ngot:\n%s", want, result)
+		}
+	}
+	for _, absent := range wantAbsent {
+		if strings.Contains(result, absent) {
+			t.Errorf("result should not contain %q\ngot:\n%s", absent, result)
+		}
+	}
+}
+
+// TestReplaceEpicOpenTasks_BMADPreservesOtherEpics verifies that replacing one
+// BMAD epic's open tasks leaves all other epics' tasks untouched.
+func TestReplaceEpicOpenTasks_BMADPreservesOtherEpics(t *testing.T) {
+	content := "" +
+		"- [ ] Analytics task\n" +
+		"  source: epic-7-analytics.md\n" +
+		"\n" +
+		"- [ ] Import task\n" +
+		"  source: epic-9-import.md\n"
+
+	result := replaceEpicOpenTasks(content, "epic-9-import", "- [ ] New import\n  source: epic-9-import.md#new")
+
+	if !strings.Contains(result, "Analytics task") {
+		t.Errorf("analytics task should be preserved\ngot:\n%s", result)
+	}
+	if !strings.Contains(result, "source: epic-7-analytics.md") {
+		t.Errorf("analytics source should be preserved\ngot:\n%s", result)
+	}
+	if strings.Contains(result, "- [ ] Import task") {
+		t.Errorf("old import task should be removed\ngot:\n%s", result)
+	}
+	if !strings.Contains(result, "New import") {
+		t.Errorf("new import task should be inserted\ngot:\n%s", result)
+	}
+}
+
+// TestReplaceEpicOpenTasks_BMADInsertionPosition verifies newTasks are inserted
+// at the position of the first removed open task, not appended at the end.
+func TestReplaceEpicOpenTasks_BMADInsertionPosition(t *testing.T) {
+	content := "" +
+		"- [ ] Open A\n" +
+		"  source: epic-1-foo.md\n" +
+		"\n" +
+		"- [x] Done B\n" +
+		"  source: epic-1-foo.md\n" +
+		"\n" +
+		"- [ ] Open C\n" +
+		"  source: epic-1-foo.md\n"
+
+	result := replaceEpicOpenTasks(content, "epic-1-foo", "NEW_TASKS_MARKER")
+
+	// NEW_TASKS_MARKER should appear before "Done B", not after "Open C".
+	newIdx := strings.Index(result, "NEW_TASKS_MARKER")
+	doneIdx := strings.Index(result, "Done B")
+	if newIdx == -1 {
+		t.Fatalf("NEW_TASKS_MARKER not inserted\ngot:\n%s", result)
+	}
+	if doneIdx == -1 {
+		t.Fatalf("Done B missing after replace\ngot:\n%s", result)
+	}
+	if newIdx >= doneIdx {
+		t.Errorf("NEW_TASKS_MARKER (idx %d) should appear BEFORE 'Done B' (idx %d) — insertion should be at position of first removed open task\ngot:\n%s", newIdx, doneIdx, result)
 	}
 }
 
@@ -1896,7 +2235,7 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 			// Check counter.
 			epicID := "default"
 			if strings.Contains(tc.tasksContent, "## Epic:") {
-				id, _ := extractEpicID(tc.tasksContent, tc.taskText)
+				id, _ := extractEpicID(tc.tasksContent, tc.taskText, "")
 				if id != "" {
 					epicID = id
 				}
@@ -1916,6 +2255,87 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestHandleEpicRegen_BMADFixture is an end-to-end test using a realistic BMAD
+// sprint-tasks.md layout (no "## Epic:" headers, only "source: epic-N-..."
+// annotations). Verifies full flow: extractEpicID via hint → extractEpicSection
+// BMAD branch → RegenEpic → replaceEpicOpenTasks BMAD branch → file rewritten.
+func TestHandleEpicRegen_BMADFixture(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte(bmadSprintTasksFixture), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+
+	var regenCallCount int
+	var capturedParams RegenEpicParams
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, params RegenEpicParams) (string, error) {
+			regenCallCount++
+			capturedParams = params
+			return "- [ ] Rewritten import task\n  source: epic-9-import.md#rewritten", nil
+		},
+	}
+
+	te := &TaskEscalation{
+		CurrentTaskText:   "- [ ] Extend import service with ImportService class",
+		CurrentTaskEpicID: "epic-9-import",
+	}
+	action, err := r.handleEpicRegen(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleEpicRegen: unexpected error: %v", err)
+	}
+	if action != escalationEpicRegen {
+		t.Errorf("action = %d, want escalationEpicRegen (%d)", action, escalationEpicRegen)
+	}
+	if regenCallCount != 1 {
+		t.Errorf("RegenEpicFn called %d times, want 1", regenCallCount)
+	}
+	if capturedParams.EpicDesc != "epic-9-import" {
+		t.Errorf("EpicDesc = %q, want %q", capturedParams.EpicDesc, "epic-9-import")
+	}
+	if !strings.Contains(capturedParams.CompletedTasks, "Create import SSE") {
+		t.Errorf("CompletedTasks should contain 'Create import SSE' (done task of epic-9-import)\ngot: %s", capturedParams.CompletedTasks)
+	}
+	if strings.Contains(capturedParams.CompletedTasks, "Create analytics") {
+		t.Errorf("CompletedTasks should not contain analytics tasks (different epic)\ngot: %s", capturedParams.CompletedTasks)
+	}
+
+	data, readErr := os.ReadFile(tasksFile)
+	if readErr != nil {
+		t.Fatalf("read tasks file: %v", readErr)
+	}
+	result := string(data)
+
+	wantContains := []string{
+		"Create analytics service",                       // other-epic done preserved
+		"Create import SSE",                              // same-epic done preserved
+		"Rewritten import task",                          // regen output inserted
+		"source: epic-9-import.md#rewritten",             // regen source inserted
+	}
+	wantAbsent := []string{
+		"Extend import service with ImportService class", // open task removed
+		"Wire import routes",                             // open task removed
+		"epic-9-import.md#import-service",                // removed task's source
+		"epic-9-import.md#import-routes",                 // removed task's source
+	}
+	for _, want := range wantContains {
+		if !strings.Contains(result, want) {
+			t.Errorf("file missing %q\ngot:\n%s", want, result)
+		}
+	}
+	for _, absent := range wantAbsent {
+		if strings.Contains(result, absent) {
+			t.Errorf("file should not contain %q\ngot:\n%s", absent, result)
+		}
+	}
+
+	if r.epicRegenCount["epic-9-import"] != 1 {
+		t.Errorf("epicRegenCount[epic-9-import] = %d, want 1", r.epicRegenCount["epic-9-import"])
 	}
 }
 
