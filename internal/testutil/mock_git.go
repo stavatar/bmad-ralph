@@ -12,17 +12,17 @@ var _ runner.GitClient = (*MockGitClient)(nil)
 // MockGitClient implements runner.GitClient with sequence-based responses
 // and call tracking for unit tests. Zero value returns healthy/empty/nil.
 type MockGitClient struct {
-	HealthCheckErrors    []error             // sequence of errors to return; returns nil beyond slice length
-	HeadCommits          []string            // sequence of SHAs to return
-	HeadCommitErrors     []error             // sequence of errors for HeadCommit (parallel to HeadCommits)
-	RestoreCleanError    error               // single error value for RestoreClean
-	DiffStatsResults     []*runner.DiffStats // sequence of DiffStats to return (indexed)
-	DiffStatsErrors      []error             // sequence of errors for DiffStats (indexed)
-	LogOnelineResponses  [][]string          // sequence of log line slices to return (indexed)
-	LogOnelineErrors     []error             // sequence of errors for LogOneline (indexed)
-	DirtyFilesResults    [][]string          // sequence of dirty file lists to return (indexed)
-	DirtyFilesErrors     []error             // sequence of errors for DirtyFiles (indexed)
-	AutoCommitErrors     []error             // sequence of errors for AutoCommit (indexed)
+	HealthCheckErrors   []error             // sequence of errors to return; returns nil beyond slice length
+	HeadCommits         []string            // sequence of SHAs to return
+	HeadCommitErrors    []error             // sequence of errors for HeadCommit (parallel to HeadCommits)
+	RestoreCleanError   error               // single error value for RestoreClean
+	DiffStatsResults    []*runner.DiffStats // sequence of DiffStats to return (indexed)
+	DiffStatsErrors     []error             // sequence of errors for DiffStats (indexed)
+	LogOnelineResponses [][]string          // sequence of log line slices to return (indexed)
+	LogOnelineErrors    []error             // sequence of errors for LogOneline (indexed)
+	DirtyFilesResults   [][]string          // sequence of dirty file lists to return (indexed)
+	DirtyFilesErrors    []error             // sequence of errors for DirtyFiles (indexed)
+	AutoCommitErrors    []error             // sequence of errors for AutoCommit (indexed)
 
 	HealthCheckCount  int // tracks HealthCheck calls
 	HeadCommitCount   int // tracks HeadCommit calls

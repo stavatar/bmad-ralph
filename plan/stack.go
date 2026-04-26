@@ -52,8 +52,8 @@ func LookupStackHints(stack string) *StackHints {
 
 func goHints() *StackHints {
 	return &StackHints{
-		Name:       "go",
-		ModuleTerm: "packages",
+		Name:            "go",
+		ModuleTerm:      "packages",
 		ContractExample: "`assumes func X(a T) (R, error) exists in pkg/file.go`",
 		ContractTemplate: `**Dependency contract template** (use when task B requires output from task A):
 ` + "```" + `
@@ -67,8 +67,8 @@ func goHints() *StackHints {
 
 func typescriptHints() *StackHints {
 	return &StackHints{
-		Name:       "typescript",
-		ModuleTerm: "modules",
+		Name:            "typescript",
+		ModuleTerm:      "modules",
 		ContractExample: "`assumes export function X(a: T): R is defined in src/module/file.ts`",
 		ContractTemplate: `**Dependency contract template** (use when task B requires output from task A):
 ` + "```" + `
@@ -82,8 +82,8 @@ func typescriptHints() *StackHints {
 
 func pythonHints() *StackHints {
 	return &StackHints{
-		Name:       "python",
-		ModuleTerm: "modules",
+		Name:            "python",
+		ModuleTerm:      "modules",
 		ContractExample: "`assumes def x(a: T) -> R exists in package/module.py`",
 		ContractTemplate: `**Dependency contract template** (use when task B requires output from task A):
 ` + "```" + `
@@ -97,8 +97,8 @@ func pythonHints() *StackHints {
 
 func javaHints() *StackHints {
 	return &StackHints{
-		Name:       "java",
-		ModuleTerm: "packages",
+		Name:            "java",
+		ModuleTerm:      "packages",
 		ContractExample: "`assumes public R methodName(T param) exists in com/example/Class.java`",
 		ContractTemplate: `**Dependency contract template** (use when task B requires output from task A):
 ` + "```" + `
@@ -112,8 +112,8 @@ func javaHints() *StackHints {
 
 func rustHints() *StackHints {
 	return &StackHints{
-		Name:       "rust",
-		ModuleTerm: "crates",
+		Name:            "rust",
+		ModuleTerm:      "crates",
 		ContractExample: "`assumes pub fn x(a: T) -> R exists in src/module.rs`",
 		ContractTemplate: `**Dependency contract template** (use when task B requires output from task A):
 ` + "```" + `

@@ -534,4 +534,3 @@ func TestRunInit_ConfigLoadError(t *testing.T) {
 		t.Errorf("runInit error = %q, want containing %q", err.Error(), "ralph: load config:")
 	}
 }
-

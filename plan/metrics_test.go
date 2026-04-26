@@ -32,13 +32,13 @@ func TestAggregatePhases_ThreePhases(t *testing.T) {
 			ValidationErrors: []ValidationError{{Field: "yaml", Message: "bad", Fatal: true}},
 		},
 		{
-			Phase:          "tasks-payments",
-			ElapsedSeconds: 15.0,
-			InputTokens:    1500,
-			OutputTokens:   600,
+			Phase:           "tasks-payments",
+			ElapsedSeconds:  15.0,
+			InputTokens:     1500,
+			OutputTokens:    600,
 			CacheReadTokens: 0,
-			CostUSD:        0.015,
-			ReviewSeverity: "OK",
+			CostUSD:         0.015,
+			ReviewSeverity:  "OK",
 		},
 	}
 
@@ -277,11 +277,11 @@ func TestPhaseResult_JSONSerializable(t *testing.T) {
 
 func TestRunMetrics_JSONSerializable(t *testing.T) {
 	rm := RunMetrics{
-		RunID:            "run-123",
-		StartAt:          time.Date(2026, 3, 13, 10, 0, 0, 0, time.UTC),
-		TotalElapsed:     45.5,
-		TotalCostUSD:     0.15,
-		TotalInputTokens: 10000,
+		RunID:             "run-123",
+		StartAt:           time.Date(2026, 3, 13, 10, 0, 0, 0, time.UTC),
+		TotalElapsed:      45.5,
+		TotalCostUSD:      0.15,
+		TotalInputTokens:  10000,
 		TotalOutputTokens: 5000,
 		CacheHitRate:      0.35,
 		Phases: []PhaseResult{

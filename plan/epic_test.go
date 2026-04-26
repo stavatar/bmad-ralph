@@ -63,11 +63,11 @@ func TestParseEpicPlan_Scenarios(t *testing.T) {
 			wantErrMsg: "plan: parse:",
 		},
 		{
-			name:       "empty YAML",
-			input:      []byte(""),
-			wantErr:    nil,
+			name:          "empty YAML",
+			input:         []byte(""),
+			wantErr:       nil,
 			wantEpicCount: 0,
-			wantNodes:  []string{},
+			wantNodes:     []string{},
 		},
 		{
 			name:       "malformed YAML",

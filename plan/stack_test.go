@@ -7,9 +7,9 @@ import (
 
 func TestLookupStackHints_KnownStacks(t *testing.T) {
 	tests := []struct {
-		stack        string
-		wantName     string
-		wantModule   string
+		stack      string
+		wantName   string
+		wantModule string
 	}{
 		{stack: "go", wantName: "go", wantModule: "packages"},
 		{stack: "typescript", wantName: "typescript", wantModule: "modules"},

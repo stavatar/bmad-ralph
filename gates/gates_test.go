@@ -251,33 +251,33 @@ func TestPrompt_RetryWithFeedback(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name              string
-		input             string
-		wantFeedback      string
+		name               string
+		input              string
+		wantFeedback       string
 		wantMinPromptCount int // main "> " + initial feedback "> " + per-line "> " prompts
 	}{
 		{
-			name:              "single line feedback",
-			input:             "r\nfix validation\n\n",
-			wantFeedback:      "fix validation",
+			name:               "single line feedback",
+			input:              "r\nfix validation\n\n",
+			wantFeedback:       "fix validation",
 			wantMinPromptCount: 3, // main + initial feedback + 1 per-line
 		},
 		{
-			name:              "multi line feedback joined with space",
-			input:             "r\nline1\nline2\n\n",
-			wantFeedback:      "line1 line2",
+			name:               "multi line feedback joined with space",
+			input:              "r\nline1\nline2\n\n",
+			wantFeedback:       "line1 line2",
 			wantMinPromptCount: 4, // main + initial feedback + 2 per-line
 		},
 		{
-			name:              "whitespace trimmed",
-			input:             "r\n  spaced  \n\n",
-			wantFeedback:      "spaced",
+			name:               "whitespace trimmed",
+			input:              "r\n  spaced  \n\n",
+			wantFeedback:       "spaced",
 			wantMinPromptCount: 3, // main + initial feedback + 1 per-line
 		},
 		{
-			name:              "three lines joined",
-			input:             "r\nadd tests\nfix lint\nupdate docs\n\n",
-			wantFeedback:      "add tests fix lint update docs",
+			name:               "three lines joined",
+			input:              "r\nadd tests\nfix lint\nupdate docs\n\n",
+			wantFeedback:       "add tests fix lint update docs",
 			wantMinPromptCount: 5, // main + initial feedback + 3 per-line
 		},
 	}

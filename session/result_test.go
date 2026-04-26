@@ -432,20 +432,20 @@ func TestSessionResult_ZeroValue(t *testing.T) {
 
 func TestParseResult_UsageMetrics(t *testing.T) {
 	tests := []struct {
-		name             string
-		json             string
-		wantMetrics      bool
-		wantInput        int
-		wantOutput       int
-		wantCacheRead    int
-		wantCacheCreate  int
-		wantNumTurns     int
-		wantCostUSD      float64
-		wantModel        string
+		name            string
+		json            string
+		wantMetrics     bool
+		wantInput       int
+		wantOutput      int
+		wantCacheRead   int
+		wantCacheCreate int
+		wantNumTurns    int
+		wantCostUSD     float64
+		wantModel       string
 	}{
 		{
-			name: "with usage data",
-			json: `{"type":"result","session_id":"s1","result":"ok","usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":200,"cache_creation_input_tokens":50},"model":"claude-sonnet-4-20250514","num_turns":3}`,
+			name:            "with usage data",
+			json:            `{"type":"result","session_id":"s1","result":"ok","usage":{"input_tokens":1000,"output_tokens":500,"cache_read_input_tokens":200,"cache_creation_input_tokens":50},"model":"claude-sonnet-4-20250514","num_turns":3}`,
 			wantMetrics:     true,
 			wantInput:       1000,
 			wantOutput:      500,
@@ -462,8 +462,8 @@ func TestParseResult_UsageMetrics(t *testing.T) {
 			wantModel:   "",
 		},
 		{
-			name: "usage with zero tokens",
-			json: `{"type":"result","session_id":"s3","result":"ok","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"model":"claude-sonnet-4-20250514","num_turns":0}`,
+			name:            "usage with zero tokens",
+			json:            `{"type":"result","session_id":"s3","result":"ok","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"model":"claude-sonnet-4-20250514","num_turns":0}`,
 			wantMetrics:     true,
 			wantInput:       0,
 			wantOutput:      0,
@@ -474,14 +474,14 @@ func TestParseResult_UsageMetrics(t *testing.T) {
 			wantModel:       "claude-sonnet-4-20250514",
 		},
 		{
-			name: "model without usage",
-			json: `{"type":"result","session_id":"s4","result":"ok","model":"claude-sonnet-4-20250514"}`,
+			name:        "model without usage",
+			json:        `{"type":"result","session_id":"s4","result":"ok","model":"claude-sonnet-4-20250514"}`,
 			wantMetrics: false,
 			wantModel:   "claude-sonnet-4-20250514",
 		},
 		{
-			name: "array format with usage",
-			json: `[{"type":"result","session_id":"s5","result":"ok","usage":{"input_tokens":2000,"output_tokens":800,"cache_read_input_tokens":100,"cache_creation_input_tokens":25},"model":"claude-opus-4-20250514","num_turns":5}]`,
+			name:            "array format with usage",
+			json:            `[{"type":"result","session_id":"s5","result":"ok","usage":{"input_tokens":2000,"output_tokens":800,"cache_read_input_tokens":100,"cache_creation_input_tokens":25},"model":"claude-opus-4-20250514","num_turns":5}]`,
 			wantMetrics:     true,
 			wantInput:       2000,
 			wantOutput:      800,

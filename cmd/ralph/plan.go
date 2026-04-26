@@ -539,22 +539,22 @@ const (
 
 // interleavedOpts configures the interleaved wave loop.
 type interleavedOpts struct {
-	Inputs          []plan.PlanInput
-	OutputDir       string
-	Stack           string
-	NoReview        bool
-	NoInteractive   bool
-	MaxRetries      int
-	MaxWaves        int            // 0 = all waves; N = stop after N waves per run
-	RunID           string
-	RunnerFn        RunnerFunc
-	Phase1Fn        Phase1Fn       // nil → plan.RunEpicPlanOnly
-	CodeContextFn   CodeContextFn  // nil → extractCodeContext
-	GenerateWaveFn  GenerateWaveFn // nil → plan.GenerateWave
-	ProgressWriter  io.Writer
-	StdinReader     io.Reader      // nil → os.Stdin
-	SleepFn         func(time.Duration) // nil → time.Sleep; injectable for testable backoff (Story 25.3)
-	TailReplanFn    TailReplanFn        // nil → runTailReplan; injectable for testing (Story 25.4)
+	Inputs         []plan.PlanInput
+	OutputDir      string
+	Stack          string
+	NoReview       bool
+	NoInteractive  bool
+	MaxRetries     int
+	MaxWaves       int // 0 = all waves; N = stop after N waves per run
+	RunID          string
+	RunnerFn       RunnerFunc
+	Phase1Fn       Phase1Fn       // nil → plan.RunEpicPlanOnly
+	CodeContextFn  CodeContextFn  // nil → extractCodeContext
+	GenerateWaveFn GenerateWaveFn // nil → plan.GenerateWave
+	ProgressWriter io.Writer
+	StdinReader    io.Reader           // nil → os.Stdin
+	SleepFn        func(time.Duration) // nil → time.Sleep; injectable for testable backoff (Story 25.3)
+	TailReplanFn   TailReplanFn        // nil → runTailReplan; injectable for testing (Story 25.4)
 }
 
 // codeContextBudget is the character limit for extractCodeContext output.
@@ -711,7 +711,7 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 		}
 	}
 	skippedWaves := 0
-	wavesExecuted := 0 // waves executed in this run (for MaxWaves limit)
+	wavesExecuted := 0                        // waves executed in this run (for MaxWaves limit)
 	failureReasons := make(map[string]string) // epicID → error message (for tail replan context)
 
 	tailReplanFn := opts.TailReplanFn
@@ -722,221 +722,334 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 
 	for tailAttempt := 0; tailAttempt < cfg.TailReplanMax+1; tailAttempt++ {
 
-	for waveIdx, waveEpics := range waves {
-		waveNum := waveIdx + 1
+		for waveIdx, waveEpics := range waves {
+			waveNum := waveIdx + 1
 
-		// Resume logic: skip only waves that fully completed ("done").
-		// Waves that were "skipped" (ErrMaxRetries) or never recorded are retried.
-		if waveNum <= resumeWave {
-			if existingState != nil && waveFullyDone(waveEpics, existingState.WaveResults) {
-				fmt.Fprintf(pw, "\n[wave-%d] === Пропуск (восстановление, завершена) ===\n", waveNum)
-				continue
+			// Resume logic: skip only waves that fully completed ("done").
+			// Waves that were "skipped" (ErrMaxRetries) or never recorded are retried.
+			if waveNum <= resumeWave {
+				if existingState != nil && waveFullyDone(waveEpics, existingState.WaveResults) {
+					fmt.Fprintf(pw, "\n[wave-%d] === Пропуск (восстановление, завершена) ===\n", waveNum)
+					continue
+				}
+				fmt.Fprintf(pw, "\n[wave-%d] === Повтор (была пропущена или прервана) ===\n", waveNum)
+				// Fall through to re-execute this wave.
 			}
-			fmt.Fprintf(pw, "\n[wave-%d] === Повтор (была пропущена или прервана) ===\n", waveNum)
-			// Fall through to re-execute this wave.
-		}
 
-		// Declare variables before goto target to avoid "jumps over declaration" error.
-		var activeEpics []string
-		var results map[string]string
-		var cacheHit bool
-		var currentPlanHash, currentCompletedHash string
-		var state *plan.EpicState
+			// Declare variables before goto target to avoid "jumps over declaration" error.
+			var activeEpics []string
+			var results map[string]string
+			var cacheHit bool
+			var currentPlanHash, currentCompletedHash string
+			var state *plan.EpicState
 
-		// Story 25.2 AC-4: filter out cascade-skipped epics before execution.
-		// Note: "skipped" epics are retried on resume (waveFullyDone returns false).
-		// Only "skipped-cascade" epics are excluded — they depend on a failed prerequisite.
-		for _, epicID := range waveEpics {
-			if waveResults[epicID] == "skipped-cascade" {
-				fmt.Fprintf(pw, "[wave-%d] skipping %s (cascade-skipped)\n", waveNum, epicID)
-			} else {
-				activeEpics = append(activeEpics, epicID)
+			// Story 25.2 AC-4: filter out cascade-skipped epics before execution.
+			// Note: "skipped" epics are retried on resume (waveFullyDone returns false).
+			// Only "skipped-cascade" epics are excluded — they depend on a failed prerequisite.
+			for _, epicID := range waveEpics {
+				if waveResults[epicID] == "skipped-cascade" {
+					fmt.Fprintf(pw, "[wave-%d] skipping %s (cascade-skipped)\n", waveNum, epicID)
+				} else {
+					activeEpics = append(activeEpics, epicID)
+				}
 			}
-		}
-		if len(activeEpics) == 0 {
-			fmt.Fprintf(pw, "\n[wave-%d] === Все эпики пропущены, переход к следующей волне ===\n", waveNum)
-			goto waveEnd
-		}
-
-		// Save state before wave (AC-6.6.4).
-		state = &plan.EpicState{
-			Version:       1,
-			Wave:          waveNum,
-			Completed:     keysFromMap(completedEpics),
-			Status:        "in-progress",
-			WaveResults:   copyMap(waveResults),
-			RunID:         runID,
-			EpicPlanHash:  epicPlanHash(epicPlanData),
-			CompletedHash: completedEpicsHash(completedEpics),
-		}
-		if saveErr := plan.SaveState(statePath, state); saveErr != nil {
-			fmt.Fprintf(pw, "[wave-%d] warning: save state: %v\n", waveNum, saveErr)
-		}
-
-		fmt.Fprintf(pw, "\n[wave-%d] === Генерация волны %d/%d (%d эпиков) ===\n",
-			waveNum, waveNum, len(waves), len(activeEpics))
-
-		// Cache check: reuse existing epic files if epic-plan and completed epics unchanged.
-		currentPlanHash = epicPlanHash(epicPlanData)
-		currentCompletedHash = completedEpicsHash(completedEpics)
-
-		cacheHit = false
-
-		if existingState != nil &&
-			existingState.EpicPlanHash == currentPlanHash &&
-			existingState.CompletedHash == currentCompletedHash {
-			cached, ok := loadCachedWaveTasks(cfg.ProjectRoot, opts.OutputDir, activeEpics, epicNumber)
-			if ok {
-				results = cached
-				cacheHit = true
-				fmt.Fprintf(pw, "[wave-%d] Кеш: задачи загружены из файлов (%d эпиков)\n",
-					waveNum, len(results))
+			if len(activeEpics) == 0 {
+				fmt.Fprintf(pw, "\n[wave-%d] === Все эпики пропущены, переход к следующей волне ===\n", waveNum)
+				goto waveEnd
 			}
-		}
 
-		if !cacheHit {
-			// Cache miss: clean stale files for THIS wave only before regeneration.
-			for _, epicID := range activeEpics {
+			// Save state before wave (AC-6.6.4).
+			state = &plan.EpicState{
+				Version:       1,
+				Wave:          waveNum,
+				Completed:     keysFromMap(completedEpics),
+				Status:        "in-progress",
+				WaveResults:   copyMap(waveResults),
+				RunID:         runID,
+				EpicPlanHash:  epicPlanHash(epicPlanData),
+				CompletedHash: completedEpicsHash(completedEpics),
+			}
+			if saveErr := plan.SaveState(statePath, state); saveErr != nil {
+				fmt.Fprintf(pw, "[wave-%d] warning: save state: %v\n", waveNum, saveErr)
+			}
+
+			fmt.Fprintf(pw, "\n[wave-%d] === Генерация волны %d/%d (%d эпиков) ===\n",
+				waveNum, waveNum, len(waves), len(activeEpics))
+
+			// Cache check: reuse existing epic files if epic-plan and completed epics unchanged.
+			currentPlanHash = epicPlanHash(epicPlanData)
+			currentCompletedHash = completedEpicsHash(completedEpics)
+
+			cacheHit = false
+
+			if existingState != nil &&
+				existingState.EpicPlanHash == currentPlanHash &&
+				existingState.CompletedHash == currentCompletedHash {
+				cached, ok := loadCachedWaveTasks(cfg.ProjectRoot, opts.OutputDir, activeEpics, epicNumber)
+				if ok {
+					results = cached
+					cacheHit = true
+					fmt.Fprintf(pw, "[wave-%d] Кеш: задачи загружены из файлов (%d эпиков)\n",
+						waveNum, len(results))
+				}
+			}
+
+			if !cacheHit {
+				// Cache miss: clean stale files for THIS wave only before regeneration.
+				for _, epicID := range activeEpics {
+					n := epicNumber[epicID]
+					staleFile := filepath.Join(cfg.ProjectRoot, opts.OutputDir,
+						fmt.Sprintf("epic-%d-%s.md", n, epicID))
+					os.Remove(staleFile) // best-effort
+				}
+
+				// Story 25.3: retry genWave with exponential backoff on transient errors.
+				var lastGenErr error
+				maxAttempts := opts.MaxRetries + 1 // MaxRetries = additional retries beyond initial attempt
+				if maxAttempts < 1 {
+					maxAttempts = 1
+				}
+				for attempt := 0; attempt < maxAttempts; attempt++ {
+					if attempt > 0 {
+						backoff := time.Duration(1<<uint(attempt-1)) * time.Second
+						fmt.Fprintf(pw, "[wave-%d] GenWave retry %d/%d, backoff %v\n", waveNum, attempt, opts.MaxRetries, backoff)
+						sleepFn(backoff)
+						if ctx.Err() != nil {
+							return fmt.Errorf("ralph: interleaved: wave %d: context cancelled during retry: %w", waveNum, ctx.Err())
+						}
+					}
+					var genErr error
+					results, _, genErr = genWave(ctx, cfg, plan.WaveOpts{
+						Inputs:             opts.Inputs,
+						EpicPlan:           epicPlan,
+						EpicBodies:         epicBodies,
+						WaveEpics:          activeEpics,
+						WaveNumber:         waveNum,
+						CompletedEpics:     completedEpics,
+						CodeContextSummary: codeContext,
+						KnowledgeSummary:   knowledgeSummary,
+						Stack:              opts.Stack,
+						OutputDir:          opts.OutputDir,
+						MaxRetries:         opts.MaxRetries,
+						NoReview:           opts.NoReview,
+						ProgressWriter:     pw,
+					})
+					if genErr == nil {
+						lastGenErr = nil
+						break
+					}
+					lastGenErr = genErr
+				}
+				if lastGenErr != nil {
+					return fmt.Errorf("ralph: interleaved: wave %d: %w", waveNum, lastGenErr)
+				}
+			}
+
+			// Write per-epic files (AC-6.5.3).
+			for epicID, content := range results {
 				n := epicNumber[epicID]
-				staleFile := filepath.Join(cfg.ProjectRoot, opts.OutputDir,
-					fmt.Sprintf("epic-%d-%s.md", n, epicID))
-				os.Remove(staleFile) // best-effort
+				filename := fmt.Sprintf("epic-%d-%s.md", n, epicID)
+				absPath := filepath.Join(cfg.ProjectRoot, opts.OutputDir, filename)
+				if wErr := os.MkdirAll(filepath.Dir(absPath), 0755); wErr != nil {
+					return fmt.Errorf("ralph: interleaved: mkdir: %w", wErr)
+				}
+				if wErr := os.WriteFile(absPath, []byte(content), 0644); wErr != nil {
+					return fmt.Errorf("ralph: interleaved: write %s: %w", filename, wErr)
+				}
+				fmt.Fprintf(pw, "[wave-%d] %s записан (%d байт)\n", waveNum, filename, len(content))
 			}
 
-			// Story 25.3: retry genWave with exponential backoff on transient errors.
-			var lastGenErr error
-			maxAttempts := opts.MaxRetries + 1 // MaxRetries = additional retries beyond initial attempt
-			if maxAttempts < 1 {
-				maxAttempts = 1
-			}
-			for attempt := 0; attempt < maxAttempts; attempt++ {
-				if attempt > 0 {
-					backoff := time.Duration(1<<uint(attempt-1)) * time.Second
-					fmt.Fprintf(pw, "[wave-%d] GenWave retry %d/%d, backoff %v\n", waveNum, attempt, opts.MaxRetries, backoff)
-					sleepFn(backoff)
-					if ctx.Err() != nil {
-						return fmt.Errorf("ralph: interleaved: wave %d: context cancelled during retry: %w", waveNum, ctx.Err())
+			// Execute wave via RunnerFunc (AC-6.5.4).
+			if opts.RunnerFn != nil {
+				merged := mergeWaveContent(results)
+			runnerRetry:
+				if runErr := opts.RunnerFn(ctx, cfg, merged); runErr != nil {
+					// Partial run: some tasks exhausted review retries but the runner
+					// still exited cleanly. Mark epics as "partial" so they are retried
+					// on the next run rather than silently accepted as done.
+					if errors.Is(runErr, config.ErrIncompleteRun) {
+						fmt.Fprintf(pw, "[wave %d] частично выполнен: некоторые задачи не прошли ревью, будут повторены\n", waveNum)
+						for _, epicID := range activeEpics {
+							waveResults[epicID] = "partial"
+						}
+						goto waveEnd
+					}
+					// Wave failure handling (AC-6.6.1, AC-6.6.2).
+					if opts.NoInteractive {
+						// Auto-skip in non-interactive mode (AC-6.6.2).
+						fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
+						for _, epicID := range activeEpics {
+							waveResults[epicID] = "skipped"
+							failureReasons[epicID] = runErr.Error()
+						}
+						skippedWaves++
+						goto waveEnd
+					}
+					// Interactive R/S/A menu (AC-6.6.1).
+					action := promptWaveFailure(pw, stdinReader, waveNum, runErr)
+					switch action {
+					case ActionRetry:
+						goto runnerRetry
+					case ActionSkip:
+						fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
+						for _, epicID := range activeEpics {
+							waveResults[epicID] = "skipped"
+							failureReasons[epicID] = runErr.Error()
+						}
+						skippedWaves++
+						goto waveEnd
+					case ActionAbort:
+						// AC-6.6.5: abort → exit code 3 (context.Canceled).
+						return fmt.Errorf("ralph: interleaved: user aborted at wave %d: %w", waveNum, context.Canceled)
 					}
 				}
-				var genErr error
-				results, _, genErr = genWave(ctx, cfg, plan.WaveOpts{
-					Inputs:             opts.Inputs,
-					EpicPlan:           epicPlan,
-					EpicBodies:         epicBodies,
-					WaveEpics:          activeEpics,
-					WaveNumber:         waveNum,
-					CompletedEpics:     completedEpics,
-					CodeContextSummary: codeContext,
-					KnowledgeSummary:   knowledgeSummary,
-					Stack:              opts.Stack,
-					OutputDir:          opts.OutputDir,
-					MaxRetries:         opts.MaxRetries,
-					NoReview:           opts.NoReview,
-					ProgressWriter:     pw,
-				})
-				if genErr == nil {
-					lastGenErr = nil
-					break
+			}
+
+			// Mark epics as done in wave results (only active, not pre-skipped).
+			for _, epicID := range activeEpics {
+				waveResults[epicID] = "done"
+			}
+
+			// Update completed epics for next wave's dependency context.
+			for epicID, content := range results {
+				completedEpics[epicID] = content
+			}
+
+			// Create git tag after successful wave (AC-6.6.3).
+			createWaveTag(pw, cfg.ProjectRoot, runID, waveNum)
+
+		waveEnd:
+			// Story 25.2 AC-1: cascade skip for each skipped epic in this wave.
+			for _, epicID := range waveEpics {
+				if waveResults[epicID] != "skipped" {
+					continue
 				}
-				lastGenErr = genErr
-			}
-			if lastGenErr != nil {
-				return fmt.Errorf("ralph: interleaved: wave %d: %w", waveNum, lastGenErr)
-			}
-		}
-
-		// Write per-epic files (AC-6.5.3).
-		for epicID, content := range results {
-			n := epicNumber[epicID]
-			filename := fmt.Sprintf("epic-%d-%s.md", n, epicID)
-			absPath := filepath.Join(cfg.ProjectRoot, opts.OutputDir, filename)
-			if wErr := os.MkdirAll(filepath.Dir(absPath), 0755); wErr != nil {
-				return fmt.Errorf("ralph: interleaved: mkdir: %w", wErr)
-			}
-			if wErr := os.WriteFile(absPath, []byte(content), 0644); wErr != nil {
-				return fmt.Errorf("ralph: interleaved: write %s: %w", filename, wErr)
-			}
-			fmt.Fprintf(pw, "[wave-%d] %s записан (%d байт)\n", waveNum, filename, len(content))
-		}
-
-		// Execute wave via RunnerFunc (AC-6.5.4).
-		if opts.RunnerFn != nil {
-			merged := mergeWaveContent(results)
-		runnerRetry:
-			if runErr := opts.RunnerFn(ctx, cfg, merged); runErr != nil {
-				// Partial run: some tasks exhausted review retries but the runner
-				// still exited cleanly. Mark epics as "partial" so they are retried
-				// on the next run rather than silently accepted as done.
-				if errors.Is(runErr, config.ErrIncompleteRun) {
-					fmt.Fprintf(pw, "[wave %d] частично выполнен: некоторые задачи не прошли ревью, будут повторены\n", waveNum)
-					for _, epicID := range activeEpics {
-						waveResults[epicID] = "partial"
+				cascaded := plan.CascadeSkip(dag, epicID)
+				for _, cID := range cascaded {
+					if waveResults[cID] == "" || waveResults[cID] == "skipped-cascade" {
+						waveResults[cID] = "skipped-cascade"                                   // AC-2, AC-5
+						fmt.Fprintf(pw, "[cascade] skip %s because %s skipped\n", cID, epicID) // AC-3
 					}
-					goto waveEnd
 				}
-				// Wave failure handling (AC-6.6.1, AC-6.6.2).
-				if opts.NoInteractive {
-					// Auto-skip in non-interactive mode (AC-6.6.2).
-					fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
-					for _, epicID := range activeEpics {
-						waveResults[epicID] = "skipped"
-						failureReasons[epicID] = runErr.Error()
-					}
-					skippedWaves++
-					goto waveEnd
-				}
-				// Interactive R/S/A menu (AC-6.6.1).
-				action := promptWaveFailure(pw, stdinReader, waveNum, runErr)
-				switch action {
-				case ActionRetry:
-					goto runnerRetry
-				case ActionSkip:
-					fmt.Fprintf(pw, "[wave %d] skipped: %v\n", waveNum, runErr)
-					for _, epicID := range activeEpics {
-						waveResults[epicID] = "skipped"
-						failureReasons[epicID] = runErr.Error()
-					}
-					skippedWaves++
-					goto waveEnd
-				case ActionAbort:
-					// AC-6.6.5: abort → exit code 3 (context.Canceled).
-					return fmt.Errorf("ralph: interleaved: user aborted at wave %d: %w", waveNum, context.Canceled)
-				}
+			}
+
+			// Save state after wave (AC-6.6.4).
+			state = &plan.EpicState{
+				Version:       1,
+				Wave:          waveNum,
+				Completed:     keysFromMap(completedEpics),
+				Status:        "in-progress",
+				WaveResults:   copyMap(waveResults),
+				RunID:         runID,
+				EpicPlanHash:  epicPlanHash(epicPlanData),
+				CompletedHash: completedEpicsHash(completedEpics),
+			}
+			if saveErr := plan.SaveState(statePath, state); saveErr != nil {
+				fmt.Fprintf(pw, "[wave-%d] warning: save state: %v\n", waveNum, saveErr)
+			}
+
+			// Extract code context for next wave (graceful degradation).
+			codeContext, _ = ccFn(cfg, codeContextBudget)
+
+			// Update knowledge summary for next wave.
+			if cfg.PlanKnowledgeBridgeEnabled {
+				knowledgeSummary = buildKnowledgeSummary(cfg)
+			}
+
+			// MaxWaves limit: stop after N waves per run, preserve state for next run.
+			wavesExecuted++
+			if opts.MaxWaves > 0 && wavesExecuted >= opts.MaxWaves {
+				fmt.Fprintf(pw, "\n[interleaved] Лимит волн достигнут (%d/%d). Запустите снова для следующих волн.\n",
+					wavesExecuted, len(waves))
+				return nil // state file preserved (not deleted) — next run resumes
+			}
+		} // end inner wave loop
+
+		// Story 25.4: check for cascade-skipped epics → tail replan trigger.
+		hasCascadeSkip := false
+		var failedEpicIDs []string
+		for epicID, status := range waveResults {
+			if status == "skipped-cascade" {
+				hasCascadeSkip = true
+			}
+			if status == "skipped" {
+				failedEpicIDs = append(failedEpicIDs, epicID)
+			}
+		}
+		sort.Strings(failedEpicIDs)
+
+		if !hasCascadeSkip || tailReplanDone || tailAttempt >= cfg.TailReplanMax {
+			break // normal completion or tail replan exhausted
+		}
+
+		// Step 4: Tail replan — regenerate remaining epic plan.
+		fmt.Fprintf(pw, "\n[tail-replan] Обнаружены каскадно-пропущенные эпики, перепланирование (попытка %d/%d)...\n",
+			tailAttempt+1, cfg.TailReplanMax)
+
+		newEpicPlanData, replanErr := tailReplanFn(ctx, cfg, epicPlanData, completedEpics, failedEpicIDs, failureReasons)
+		if replanErr != nil {
+			fmt.Fprintf(pw, "[tail-replan] ошибка: %v\n", replanErr)
+			break // fall through to existing partial/success exit logic
+		}
+
+		tailReplanDone = true
+
+		// Rebuild from new plan.
+		epicPlanData = newEpicPlanData
+		var parseErr error
+		epicPlan, dag, parseErr = plan.ParseEpicPlan(newEpicPlanData)
+		if parseErr != nil {
+			fmt.Fprintf(pw, "[tail-replan] ошибка разбора нового плана: %v\n", parseErr)
+			break
+		}
+		var topoErr error
+		waves, topoErr = plan.TopoSort(dag)
+		if topoErr != nil {
+			fmt.Fprintf(pw, "[tail-replan] ошибка сортировки: %v\n", topoErr)
+			break
+		}
+		epicBodies = plan.ExtractEpicBodies(string(newEpicPlanData))
+
+		// Rebuild epicNumber from new waves.
+		epicNumber = make(map[string]int, len(epicPlan.Epics))
+		num := 1
+		for _, wave := range waves {
+			for _, epicID := range wave {
+				epicNumber[epicID] = num
+				num++
 			}
 		}
 
-		// Mark epics as done in wave results (only active, not pre-skipped).
-		for _, epicID := range activeEpics {
-			waveResults[epicID] = "done"
+		// Remove stale cached epic files.
+		stalePattern := filepath.Join(cfg.ProjectRoot, opts.OutputDir, "epic-*.md")
+		staleFiles, _ := filepath.Glob(stalePattern)
+		for _, sf := range staleFiles {
+			os.Remove(sf) // best-effort
 		}
 
-		// Update completed epics for next wave's dependency context.
-		for epicID, content := range results {
-			completedEpics[epicID] = content
-		}
-
-		// Create git tag after successful wave (AC-6.6.3).
-		createWaveTag(pw, cfg.ProjectRoot, runID, waveNum)
-
-	waveEnd:
-		// Story 25.2 AC-1: cascade skip for each skipped epic in this wave.
-		for _, epicID := range waveEpics {
-			if waveResults[epicID] != "skipped" {
-				continue
-			}
-			cascaded := plan.CascadeSkip(dag, epicID)
-			for _, cID := range cascaded {
-				if waveResults[cID] == "" || waveResults[cID] == "skipped-cascade" {
-					waveResults[cID] = "skipped-cascade" // AC-2, AC-5
-					fmt.Fprintf(pw, "[cascade] skip %s because %s skipped\n", cID, epicID) // AC-3
-				}
+		// Reset waveResults: keep "done" entries, remove skipped/cascade.
+		for epicID, status := range waveResults {
+			if status != "done" {
+				delete(waveResults, epicID)
 			}
 		}
+		// Reset failure reasons for fresh tracking.
+		failureReasons = make(map[string]string)
+		skippedWaves = 0
+		wavesExecuted = 0
+		resumeWave = 0 // new plan starts from wave 1 — don't skip waves from previous plan
 
-		// Save state after wave (AC-6.6.4).
-		state = &plan.EpicState{
+		// Write new epic-plan.md to disk.
+		epicPlanPath := filepath.Join(cfg.ProjectRoot, "epic-plan.md")
+		if writeErr := os.WriteFile(epicPlanPath, newEpicPlanData, 0644); writeErr != nil {
+			fmt.Fprintf(pw, "[tail-replan] ошибка записи: %v\n", writeErr)
+			break
+		}
+
+		// Save state with new plan hash and wave 0.
+		state := &plan.EpicState{
 			Version:       1,
-			Wave:          waveNum,
+			Wave:          0,
 			Completed:     keysFromMap(completedEpics),
 			Status:        "in-progress",
 			WaveResults:   copyMap(waveResults),
@@ -945,123 +1058,10 @@ func runInterleaved(ctx context.Context, cfg *config.Config, opts interleavedOpt
 			CompletedHash: completedEpicsHash(completedEpics),
 		}
 		if saveErr := plan.SaveState(statePath, state); saveErr != nil {
-			fmt.Fprintf(pw, "[wave-%d] warning: save state: %v\n", waveNum, saveErr)
+			fmt.Fprintf(pw, "[tail-replan] warning: save state: %v\n", saveErr)
 		}
 
-		// Extract code context for next wave (graceful degradation).
-		codeContext, _ = ccFn(cfg, codeContextBudget)
-
-		// Update knowledge summary for next wave.
-		if cfg.PlanKnowledgeBridgeEnabled {
-			knowledgeSummary = buildKnowledgeSummary(cfg)
-		}
-
-		// MaxWaves limit: stop after N waves per run, preserve state for next run.
-		wavesExecuted++
-		if opts.MaxWaves > 0 && wavesExecuted >= opts.MaxWaves {
-			fmt.Fprintf(pw, "\n[interleaved] Лимит волн достигнут (%d/%d). Запустите снова для следующих волн.\n",
-				wavesExecuted, len(waves))
-			return nil // state file preserved (not deleted) — next run resumes
-		}
-	} // end inner wave loop
-
-	// Story 25.4: check for cascade-skipped epics → tail replan trigger.
-	hasCascadeSkip := false
-	var failedEpicIDs []string
-	for epicID, status := range waveResults {
-		if status == "skipped-cascade" {
-			hasCascadeSkip = true
-		}
-		if status == "skipped" {
-			failedEpicIDs = append(failedEpicIDs, epicID)
-		}
-	}
-	sort.Strings(failedEpicIDs)
-
-	if !hasCascadeSkip || tailReplanDone || tailAttempt >= cfg.TailReplanMax {
-		break // normal completion or tail replan exhausted
-	}
-
-	// Step 4: Tail replan — regenerate remaining epic plan.
-	fmt.Fprintf(pw, "\n[tail-replan] Обнаружены каскадно-пропущенные эпики, перепланирование (попытка %d/%d)...\n",
-		tailAttempt+1, cfg.TailReplanMax)
-
-	newEpicPlanData, replanErr := tailReplanFn(ctx, cfg, epicPlanData, completedEpics, failedEpicIDs, failureReasons)
-	if replanErr != nil {
-		fmt.Fprintf(pw, "[tail-replan] ошибка: %v\n", replanErr)
-		break // fall through to existing partial/success exit logic
-	}
-
-	tailReplanDone = true
-
-	// Rebuild from new plan.
-	epicPlanData = newEpicPlanData
-	var parseErr error
-	epicPlan, dag, parseErr = plan.ParseEpicPlan(newEpicPlanData)
-	if parseErr != nil {
-		fmt.Fprintf(pw, "[tail-replan] ошибка разбора нового плана: %v\n", parseErr)
-		break
-	}
-	var topoErr error
-	waves, topoErr = plan.TopoSort(dag)
-	if topoErr != nil {
-		fmt.Fprintf(pw, "[tail-replan] ошибка сортировки: %v\n", topoErr)
-		break
-	}
-	epicBodies = plan.ExtractEpicBodies(string(newEpicPlanData))
-
-	// Rebuild epicNumber from new waves.
-	epicNumber = make(map[string]int, len(epicPlan.Epics))
-	num := 1
-	for _, wave := range waves {
-		for _, epicID := range wave {
-			epicNumber[epicID] = num
-			num++
-		}
-	}
-
-	// Remove stale cached epic files.
-	stalePattern := filepath.Join(cfg.ProjectRoot, opts.OutputDir, "epic-*.md")
-	staleFiles, _ := filepath.Glob(stalePattern)
-	for _, sf := range staleFiles {
-		os.Remove(sf) // best-effort
-	}
-
-	// Reset waveResults: keep "done" entries, remove skipped/cascade.
-	for epicID, status := range waveResults {
-		if status != "done" {
-			delete(waveResults, epicID)
-		}
-	}
-	// Reset failure reasons for fresh tracking.
-	failureReasons = make(map[string]string)
-	skippedWaves = 0
-	wavesExecuted = 0
-	resumeWave = 0 // new plan starts from wave 1 — don't skip waves from previous plan
-
-	// Write new epic-plan.md to disk.
-	epicPlanPath := filepath.Join(cfg.ProjectRoot, "epic-plan.md")
-	if writeErr := os.WriteFile(epicPlanPath, newEpicPlanData, 0644); writeErr != nil {
-		fmt.Fprintf(pw, "[tail-replan] ошибка записи: %v\n", writeErr)
-		break
-	}
-
-	// Save state with new plan hash and wave 0.
-	state := &plan.EpicState{
-		Version:       1,
-		Wave:          0,
-		Completed:     keysFromMap(completedEpics),
-		Status:        "in-progress",
-		WaveResults:   copyMap(waveResults),
-		RunID:         runID,
-		EpicPlanHash:  epicPlanHash(epicPlanData),
-		CompletedHash: completedEpicsHash(completedEpics),
-	}
-	if saveErr := plan.SaveState(statePath, state); saveErr != nil {
-		fmt.Fprintf(pw, "[tail-replan] warning: save state: %v\n", saveErr)
-	}
-
-	fmt.Fprintf(pw, "[tail-replan] Новый план: %d эпиков, %d волн\n", len(epicPlan.Epics), len(waves))
+		fmt.Fprintf(pw, "[tail-replan] Новый план: %d эпиков, %d волн\n", len(epicPlan.Epics), len(waves))
 
 	} // end outer tail replan loop
 

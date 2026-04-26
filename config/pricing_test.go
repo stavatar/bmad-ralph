@@ -4,10 +4,10 @@ import "testing"
 
 func TestDefaultPricing_KnownModels(t *testing.T) {
 	tests := []struct {
-		model       string
-		wantInput   float64
-		wantOutput  float64
-		wantCache   float64
+		model      string
+		wantInput  float64
+		wantOutput float64
+		wantCache  float64
 	}{
 		{"claude-sonnet-4-20250514", 3.0, 15.0, 0.30},
 		{"claude-opus-4-20250514", 15.0, 75.0, 1.50},

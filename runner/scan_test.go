@@ -759,13 +759,13 @@ func TestScanTasks_EpicIDBMADFixture(t *testing.T) {
 // the regression case (TypeScript generics in AC text) and indentation preservation.
 func TestReplaceTaskByLine_Success(t *testing.T) {
 	tests := []struct {
-		name            string
-		content         string
-		lineNum         int
-		newText         string
-		wantLine        string // expected line at lineNum after replace
-		wantPreserved   []string
-		wantAbsent      []string
+		name          string
+		content       string
+		lineNum       int
+		newText       string
+		wantLine      string // expected line at lineNum after replace
+		wantPreserved []string
+		wantAbsent    []string
 	}{
 		{
 			name:          "plain task no indent",
@@ -784,32 +784,32 @@ func TestReplaceTaskByLine_Success(t *testing.T) {
 			wantPreserved: []string{"# Tasks"},
 		},
 		{
-			name:          "indented 4-space",
-			content:       "    - [ ] Deep task\n",
-			lineNum:       1,
-			newText:       "New",
-			wantLine:      "    - [ ] [REWRITTEN] New",
+			name:     "indented 4-space",
+			content:  "    - [ ] Deep task\n",
+			lineNum:  1,
+			newText:  "New",
+			wantLine: "    - [ ] [REWRITTEN] New",
 		},
 		{
-			name:          "indented tab",
-			content:       "\t- [ ] Tab task\n",
-			lineNum:       1,
-			newText:       "New",
-			wantLine:      "\t- [ ] [REWRITTEN] New",
+			name:     "indented tab",
+			content:  "\t- [ ] Tab task\n",
+			lineNum:  1,
+			newText:  "New",
+			wantLine: "\t- [ ] [REWRITTEN] New",
 		},
 		{
-			name:          "typescript generics in newText — BUG-A regression case",
-			content:       "- [ ] Original task\n",
-			lineNum:       1,
-			newText:       "Implement `createAndRunImport(buffer: Buffer, mentorId: string): Promise<{ imported: number, errors: Array<{ line: number }> }>`",
-			wantLine:      "- [ ] [REWRITTEN] Implement `createAndRunImport(buffer: Buffer, mentorId: string): Promise<{ imported: number, errors: Array<{ line: number }> }>`",
+			name:     "typescript generics in newText — BUG-A regression case",
+			content:  "- [ ] Original task\n",
+			lineNum:  1,
+			newText:  "Implement `createAndRunImport(buffer: Buffer, mentorId: string): Promise<{ imported: number, errors: Array<{ line: number }> }>`",
+			wantLine: "- [ ] [REWRITTEN] Implement `createAndRunImport(buffer: Buffer, mentorId: string): Promise<{ imported: number, errors: Array<{ line: number }> }>`",
 		},
 		{
-			name:          "cyrillic newText",
-			content:       "- [ ] Старая задача\n",
-			lineNum:       1,
-			newText:       "Новая задача с кириллицей",
-			wantLine:      "- [ ] [REWRITTEN] Новая задача с кириллицей",
+			name:     "cyrillic newText",
+			content:  "- [ ] Старая задача\n",
+			lineNum:  1,
+			newText:  "Новая задача с кириллицей",
+			wantLine: "- [ ] [REWRITTEN] Новая задача с кириллицей",
 		},
 		{
 			name:          "middle line among multiple tasks",

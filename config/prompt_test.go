@@ -141,10 +141,10 @@ func TestAssemblePrompt_EdgeCases(t *testing.T) {
 			want:         "",
 		},
 		{
-			name:    "invalid template syntax",
-			tmpl:    `{{if .SerenaEnabled}`,
-			data:    TemplateData{},
-			wantErr: true,
+			name:        "invalid template syntax",
+			tmpl:        `{{if .SerenaEnabled}`,
+			data:        TemplateData{},
+			wantErr:     true,
 			errContains: "config: assemble prompt: parse:",
 		},
 		{

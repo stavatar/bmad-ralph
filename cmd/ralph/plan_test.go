@@ -479,7 +479,7 @@ func (wcc *waveCodeContext) fn() CodeContextFn {
 func TestRunInterleaved_ThreeWaves(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -498,15 +498,15 @@ func TestRunInterleaved_ThreeWaves(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		MaxRetries:      0,
-		RunnerFn:        tracker.fn(),
-		Phase1Fn:        mockPhase1(threeEpicPlanContent),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   ccFn.fn(),
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		RunnerFn:       tracker.fn(),
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  ccFn.fn(),
+		ProgressWriter: &buf,
 	})
 	if err != nil {
 		t.Fatalf("runInterleaved error: %v", err)
@@ -554,7 +554,7 @@ func TestRunInterleaved_ThreeWaves(t *testing.T) {
 func TestRunInterleaved_FrozenEpicPlan(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -570,14 +570,14 @@ func TestRunInterleaved_FrozenEpicPlan(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		MaxRetries:      0,
-		Phase1Fn:        mockPhase1(threeEpicPlanContent),
-		GenerateWaveFn:  GenerateWaveFn(wrappedFn),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: GenerateWaveFn(wrappedFn),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
 	})
 	if err != nil {
 		t.Fatalf("runInterleaved error: %v", err)
@@ -609,7 +609,7 @@ func TestRunInterleaved_FrozenEpicPlan(t *testing.T) {
 func TestRunInterleaved_FilesWrittenPerWave(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -622,14 +622,14 @@ func TestRunInterleaved_FilesWrittenPerWave(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		MaxRetries:      0,
-		Phase1Fn:        mockPhase1(threeEpicPlanContent),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
 	})
 	if err != nil {
 		t.Fatalf("runInterleaved error: %v", err)
@@ -661,7 +661,7 @@ func TestRunInterleaved_FilesWrittenPerWave(t *testing.T) {
 func TestRunInterleaved_RunnerFuncCalled(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -675,15 +675,15 @@ func TestRunInterleaved_RunnerFuncCalled(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		MaxRetries:      0,
-		RunnerFn:        tracker.fn(),
-		Phase1Fn:        mockPhase1(threeEpicPlanContent),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		RunnerFn:       tracker.fn(),
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
 	})
 	if err != nil {
 		t.Fatalf("runInterleaved error: %v", err)
@@ -721,7 +721,7 @@ func TestRunInterleaved_RunnerFuncCalled(t *testing.T) {
 func TestRunInterleaved_SingleWave(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -745,15 +745,15 @@ Build the core module.
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		MaxRetries:      0,
-		RunnerFn:        tracker.fn(),
-		Phase1Fn:        mockPhase1(singleEpicPlan),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		RunnerFn:       tracker.fn(),
+		Phase1Fn:       mockPhase1(singleEpicPlan),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
 	})
 	if err != nil {
 		t.Fatalf("runInterleaved error: %v", err)
@@ -840,7 +840,7 @@ func TestRunInterleaved_Phase1Error(t *testing.T) {
 func TestRunInterleaved_DependencyContext(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -853,14 +853,14 @@ func TestRunInterleaved_DependencyContext(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		MaxRetries:      0,
-		Phase1Fn:        mockPhase1(threeEpicPlanContent),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
 	})
 	if err != nil {
 		t.Fatalf("runInterleaved error: %v", err)
@@ -955,7 +955,7 @@ func TestPromptWaveFailure_InvalidThenRetry(t *testing.T) {
 func TestRunInterleaved_WaveFailure_NoInteractive(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -978,17 +978,17 @@ func TestRunInterleaved_WaveFailure_NoInteractive(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		NoInteractive:   true,
-		MaxRetries:      0,
-		RunID:           "test-run",
-		RunnerFn:        failRunner,
-		Phase1Fn:        mockPhase1(threeEpicPlanContent),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  true,
+		MaxRetries:     0,
+		RunID:          "test-run",
+		RunnerFn:       failRunner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
 	})
 
 	// Should return ExitCodeError with code 1 (AC-6.6.2).
@@ -1024,7 +1024,7 @@ func TestRunInterleaved_WaveFailure_NoInteractive(t *testing.T) {
 func TestRunInterleaved_PartialRun_EpicNotInCompleted(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -1081,7 +1081,7 @@ func TestRunInterleaved_PartialRun_EpicNotInCompleted(t *testing.T) {
 func TestRunInterleaved_Abort_ExitCode(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -1109,18 +1109,18 @@ Build the core module.
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		NoInteractive:   false, // interactive mode
-		MaxRetries:      0,
-		RunID:           "test-abort",
-		RunnerFn:        failRunner,
-		Phase1Fn:        mockPhase1(singleEpicPlan),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		StdinReader:     strings.NewReader("a\n"), // user selects Abort
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  false, // interactive mode
+		MaxRetries:     0,
+		RunID:          "test-abort",
+		RunnerFn:       failRunner,
+		Phase1Fn:       mockPhase1(singleEpicPlan),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		StdinReader:    strings.NewReader("a\n"), // user selects Abort
+		ProgressWriter: &buf,
 	})
 
 	if err == nil {
@@ -1223,7 +1223,7 @@ func TestEpicState_WaveResults(t *testing.T) {
 func TestRunInterleaved_CrashRecovery(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -1257,15 +1257,15 @@ func TestRunInterleaved_CrashRecovery(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		MaxRetries:      0,
-		RunnerFn:        tracker.fn(),
-		Phase1Fn:        mockPhase1(threeEpicPlanContent), // Phase 1 skipped due to recovery
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		RunnerFn:       tracker.fn(),
+		Phase1Fn:       mockPhase1(threeEpicPlanContent), // Phase 1 skipped due to recovery
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
 	})
 	if err != nil {
 		t.Fatalf("runInterleaved error: %v", err)
@@ -1302,7 +1302,7 @@ func TestRunInterleaved_CrashRecovery(t *testing.T) {
 func TestRunInterleaved_SkippedWaveRetried(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -1368,7 +1368,7 @@ func TestRunInterleaved_SkippedWaveRetried(t *testing.T) {
 func TestRunInterleaved_CleanExit_DeletesState(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -1391,15 +1391,15 @@ Build the core module.
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		MaxRetries:      0,
-		RunID:           "clean-exit",
-		Phase1Fn:        mockPhase1(singlePlan),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		MaxRetries:     0,
+		RunID:          "clean-exit",
+		Phase1Fn:       mockPhase1(singlePlan),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		ProgressWriter: &buf,
 	})
 	if err != nil {
 		t.Fatalf("runInterleaved error: %v", err)
@@ -1416,7 +1416,7 @@ Build the core module.
 func TestRunInterleaved_WaveFailure_Interactive_Skip(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &config.Config{
-		ProjectRoot:              dir,
+		ProjectRoot:                dir,
 		PlanKnowledgeBridgeEnabled: false,
 	}
 
@@ -1439,18 +1439,18 @@ func TestRunInterleaved_WaveFailure_Interactive_Skip(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := runInterleaved(context.Background(), cfg, interleavedOpts{
-		OutputDir:       "",
-		Stack:           "go",
-		NoReview:        true,
-		NoInteractive:   false,
-		MaxRetries:      0,
-		RunID:           "skip-test",
-		RunnerFn:        failRunner,
-		Phase1Fn:        mockPhase1(threeEpicPlanContent),
-		GenerateWaveFn:  genWave.fn(),
-		CodeContextFn:   func(_ *config.Config, _ int) (string, error) { return "", nil },
-		StdinReader:     strings.NewReader("s\n"), // user selects Skip
-		ProgressWriter:  &buf,
+		OutputDir:      "",
+		Stack:          "go",
+		NoReview:       true,
+		NoInteractive:  false,
+		MaxRetries:     0,
+		RunID:          "skip-test",
+		RunnerFn:       failRunner,
+		Phase1Fn:       mockPhase1(threeEpicPlanContent),
+		GenerateWaveFn: genWave.fn(),
+		CodeContextFn:  func(_ *config.Config, _ int) (string, error) { return "", nil },
+		StdinReader:    strings.NewReader("s\n"), // user selects Skip
+		ProgressWriter: &buf,
 	})
 
 	// Should return ExitCodeError with code 1 (partial).

@@ -588,14 +588,14 @@ func TestIsLegacyFormat_TableDriven(t *testing.T) {
 			want:    true,
 		},
 		{
-			name: "V2 with epic-plan YAML",
+			name:    "V2 with epic-plan YAML",
 			content: "---\nepics:\n  - id: \"core\"\n    title: \"Core\"\n    depends_on: []\n    shared_files: []\n---\n\n## core: Core\n\nBuild core.\n",
-			want: false,
+			want:    false,
 		},
 		{
-			name: "V3 full plan",
+			name:    "V3 full plan",
 			content: "---\nepics:\n  - id: \"core\"\n    title: \"Core module\"\n    depends_on: []\n    shared_files: []\n  - id: \"auth\"\n    title: \"Auth\"\n    depends_on: [\"core\"]\n    shared_files: []\n---\n\n## core: Core module\n\nBuild base types.\n\n## auth: Auth\n\nAuth on top of core.\n",
-			want: false,
+			want:    false,
 		},
 		{
 			name:    "YAML frontmatter without epics field",
@@ -613,9 +613,9 @@ func TestIsLegacyFormat_TableDriven(t *testing.T) {
 			want:    true,
 		},
 		{
-			name: "epics line with trailing content",
+			name:    "epics line with trailing content",
 			content: "---\nepics: []\n---\n\nEmpty plan.\n",
-			want: false,
+			want:    false,
 		},
 	}
 

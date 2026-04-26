@@ -19,9 +19,9 @@ type EpicState struct {
 	Wave          int               `json:"wave"`
 	Completed     []string          `json:"completed"`
 	Status        string            `json:"status"`
-	WaveResults   map[string]string `json:"wave_results,omitempty"`  // epicID → "done"|"skipped"
+	WaveResults   map[string]string `json:"wave_results,omitempty"` // epicID → "done"|"skipped"
 	RunID         string            `json:"run_id,omitempty"`
-	EpicPlanHash  string            `json:"epic_plan_hash,omitempty"`  // SHA-256 prefix of epic-plan content
+	EpicPlanHash  string            `json:"epic_plan_hash,omitempty"` // SHA-256 prefix of epic-plan content
 	CompletedHash string            `json:"completed_hash,omitempty"` // SHA-256 prefix of sorted completed epic IDs
 }
 

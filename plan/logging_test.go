@@ -108,15 +108,15 @@ func TestSaveRunLog_ValidJSON(t *testing.T) {
 	path := filepath.Join(dir, "metrics.jsonl")
 
 	pr := PhaseResult{
-		Phase:          "epic-plan",
-		ElapsedSeconds: 10.5,
-		InputTokens:    1000,
-		OutputTokens:   500,
-		CacheReadTokens: 200,
-		CostUSD:        0.05,
-		PromptHash:     "a1b2c3d4",
-		ReviewSeverity: "OK",
-		Timestamp:      time.Date(2026, 3, 13, 10, 0, 0, 0, time.UTC),
+		Phase:            "epic-plan",
+		ElapsedSeconds:   10.5,
+		InputTokens:      1000,
+		OutputTokens:     500,
+		CacheReadTokens:  200,
+		CostUSD:          0.05,
+		PromptHash:       "a1b2c3d4",
+		ReviewSeverity:   "OK",
+		Timestamp:        time.Date(2026, 3, 13, 10, 0, 0, 0, time.UTC),
 		ValidationErrors: []ValidationError{{Field: "yaml", Message: "bad", Fatal: true}},
 	}
 

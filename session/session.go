@@ -41,15 +41,15 @@ const (
 // The caller (runner/plan) fills this from config.Config values.
 // Session package does NOT import config — receives everything via Options.
 type Options struct {
-	Command                    string  // Claude CLI path (config.ClaudeCommand)
-	Dir                        string  // Working directory (config.ProjectRoot)
-	Prompt                     string  // -p flag content (stdin for prompts > maxPromptArgLen)
-	MaxTurns                   int     // --max-turns value (0 = omit)
-	Model                      string  // --model value (empty = omit)
-	ReasoningLevel             string  // --thinking-budget value: "xhigh", "high", "" (omit = default)
-	OutputJSON                 bool    // --output-format json
-	Resume                     string  // --resume session_id (empty = omit)
-	DangerouslySkipPermissions bool    // --dangerously-skip-permissions
+	Command                    string            // Claude CLI path (config.ClaudeCommand)
+	Dir                        string            // Working directory (config.ProjectRoot)
+	Prompt                     string            // -p flag content (stdin for prompts > maxPromptArgLen)
+	MaxTurns                   int               // --max-turns value (0 = omit)
+	Model                      string            // --model value (empty = omit)
+	ReasoningLevel             string            // --thinking-budget value: "xhigh", "high", "" (omit = default)
+	OutputJSON                 bool              // --output-format json
+	Resume                     string            // --resume session_id (empty = omit)
+	DangerouslySkipPermissions bool              // --dangerously-skip-permissions
 	AppendSystemPrompt         *string           // Channel 1 delivery — critical rules via system prompt (nil = omit)
 	InjectFeedback             string            // Reviewer feedback for retry session (empty = omit); merged with AppendSystemPrompt into single --append-system-prompt flag
 	Env                        map[string]string // Extra env vars merged into subprocess environment (nil = no extra vars)

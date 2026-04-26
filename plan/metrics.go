@@ -29,10 +29,10 @@ type RunMetrics struct {
 // PlanStructuralMetrics holds plan quality indicators computed from the DAG.
 // All fields are zero until populated by ComputeStructuralMetrics (Story 3.2).
 type PlanStructuralMetrics struct {
-	CriticalPathLength  int     `json:"critical_path_length"`
-	FanoutRatio         float64 `json:"fanout_ratio"`
-	DependencyDensity   float64 `json:"dependency_density"`
-	WaveBalanceGini     float64 `json:"wave_balance_gini"`
+	CriticalPathLength   int     `json:"critical_path_length"`
+	FanoutRatio          float64 `json:"fanout_ratio"`
+	DependencyDensity    float64 `json:"dependency_density"`
+	WaveBalanceGini      float64 `json:"wave_balance_gini"`
 	InterfaceConsistency float64 `json:"interface_consistency"`
 }
 

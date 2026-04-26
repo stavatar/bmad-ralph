@@ -717,12 +717,12 @@ func TestFormatSummary_WithoutSerenaSync(t *testing.T) {
 
 func TestFormatSummary_ContextLine(t *testing.T) {
 	tests := []struct {
-		name       string
-		fillPct    float64
+		name        string
+		fillPct     float64
 		compactions int
 		criticalPct int
-		wantText   string
-		wantMarker bool // expect [!]
+		wantText    string
+		wantMarker  bool // expect [!]
 	}{
 		{
 			name:        "normal no compactions",

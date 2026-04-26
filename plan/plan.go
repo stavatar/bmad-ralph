@@ -85,7 +85,7 @@ type phaseOpts struct {
 	Prompt         string
 	WorkDir        string
 	Stack          string
-	MaxRetries     int  // review retries (separate from validation retries)
+	MaxRetries     int // review retries (separate from validation retries)
 	NoReview       bool
 	LegacyCheck    bool // when true, skip validation for v1 legacy format content
 	ValidateFn     func([]byte) []ValidationError
@@ -97,10 +97,10 @@ type phaseOpts struct {
 
 // PhaseResult captures what happened during a runPhase invocation.
 type PhaseResult struct {
-	Phase            string            `json:"phase"`             // "epic-plan", "tasks", "tasks-{epicID}"
+	Phase            string            `json:"phase"` // "epic-plan", "tasks", "tasks-{epicID}"
 	ElapsedSeconds   float64           `json:"elapsed_seconds"`
 	ValidationErrors []ValidationError `json:"validation_errors,omitempty"`
-	ReviewSeverity   string            `json:"review_severity"`   // "OK", "CRITICAL", "HIGH", "MEDIUM", "LOW", ""
+	ReviewSeverity   string            `json:"review_severity"` // "OK", "CRITICAL", "HIGH", "MEDIUM", "LOW", ""
 	ReviewIssues     []string          `json:"review_issues,omitempty"`
 	PatchApplied     bool              `json:"patch_applied"`
 	PatchSucceeded   bool              `json:"patch_succeeded"`
@@ -482,10 +482,10 @@ func Run(ctx context.Context, cfg *config.Config, opts PlanOpts) error {
 
 	// Unified generate→validate→review cycle.
 	generatedPlan, phaseResult, phaseErr := runPhase(ctx, cfg, phaseOpts{
-		Name:   "plan",
-		Prompt: prompt,
-		WorkDir: workDir,
-		Stack:  opts.Stack,
+		Name:       "plan",
+		Prompt:     prompt,
+		WorkDir:    workDir,
+		Stack:      opts.Stack,
 		MaxRetries: opts.MaxRetries,
 		NoReview:   opts.NoReview,
 		ValidateFn: func(b []byte) []ValidationError {
@@ -787,7 +787,7 @@ func runTwoPhase(ctx context.Context, cfg *config.Config, opts PlanOpts, outputP
 		NoReview:    opts.NoReview,
 		LegacyCheck: true,
 		ValidateFn:  ValidateEpicPlan,
-		ReviewFn:   runEpicPlanReview,
+		ReviewFn:    runEpicPlanReview,
 		PatchFn: func(issues, content, stack string) (string, error) {
 			prompt, promptErr := GenerateEpicPlanPatchPrompt(issues, content, stack)
 			if promptErr != nil {

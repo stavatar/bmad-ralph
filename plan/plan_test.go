@@ -193,9 +193,9 @@ func TestRun_GenerateSuccess(t *testing.T) {
 		Name: "generate_success",
 		Steps: []testutil.ScenarioStep{
 			{
-				Type:      "execute",
-				ExitCode:  0,
-				SessionID: "plan-session-1",
+				Type:       "execute",
+				ExitCode:   0,
+				SessionID:  "plan-session-1",
 				OutputFile: "output.txt",
 			},
 		},
@@ -378,15 +378,15 @@ func TestRun_ReviewOK(t *testing.T) {
 		Name: "review_ok",
 		Steps: []testutil.ScenarioStep{
 			{
-				Type:      "execute",
-				ExitCode:  0,
-				SessionID: "plan-generate",
+				Type:       "execute",
+				ExitCode:   0,
+				SessionID:  "plan-generate",
 				OutputFile: "output.txt",
 			},
 			{
-				Type:      "execute",
-				ExitCode:  0,
-				SessionID: "plan-review",
+				Type:       "execute",
+				ExitCode:   0,
+				SessionID:  "plan-review",
 				OutputFile: "review-output.txt",
 			},
 		},
@@ -494,11 +494,11 @@ func TestRun_ReviewIssuesTriggersRetry(t *testing.T) {
 
 func TestResolveRole_Scenarios(t *testing.T) {
 	tests := []struct {
-		name        string
-		filename    string
-		explicit    string
-		singleDoc   bool
-		wantRole    string
+		name      string
+		filename  string
+		explicit  string
+		singleDoc bool
+		wantRole  string
 	}{
 		{
 			name:     "default mapping prd.md",
@@ -2477,10 +2477,10 @@ func TestRunPhase_Integration_PatchAccepted(t *testing.T) {
 
 	reviewCalled := false
 	content, result, err := runPhase(ctx, cfg, phaseOpts{
-		Name:    "phase-1",
-		Prompt:  "generate epic plan",
-		WorkDir: workDir,
-		Stack:   "go",
+		Name:       "phase-1",
+		Prompt:     "generate epic plan",
+		WorkDir:    workDir,
+		Stack:      "go",
 		ValidateFn: ValidateEpicPlan,
 		ReviewFn: func(_ context.Context, _ *config.Config, _ []PlanInput, _ string, _ string, _ string, _ string) (string, error) {
 			reviewCalled = true
@@ -2595,13 +2595,13 @@ func TestRunPhase_SinglePhase_NoPatch(t *testing.T) {
 func TestPrintSummary_TwoPhase(t *testing.T) {
 	var buf strings.Builder
 	metrics := RunMetrics{
-		EpicCount:        7,
-		TaskCount:        43,
-		WaveCount:        3,
-		TotalCostUSD:     0.72,
-		TotalElapsed:     1103, // 18m 23s
-		CacheHitRate:     0.64,
-		TotalInputTokens: 10000,
+		EpicCount:         7,
+		TaskCount:         43,
+		WaveCount:         3,
+		TotalCostUSD:      0.72,
+		TotalElapsed:      1103, // 18m 23s
+		CacheHitRate:      0.64,
+		TotalInputTokens:  10000,
 		TotalOutputTokens: 5000,
 		Quality: PlanStructuralMetrics{
 			CriticalPathLength: 3,

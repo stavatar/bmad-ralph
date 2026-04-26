@@ -222,7 +222,7 @@ func TestPreFlightCheck_CommitFound_UntrackedOnly(t *testing.T) {
 
 	mock := &mockLogOnelineGit{
 		lines:      []string{"abc1234 feat: add validation " + marker},
-		dirtyFiles: nil,                        // DirtyFiles filters out untracked, so returns nil
+		dirtyFiles: nil,                         // DirtyFiles filters out untracked, so returns nil
 		diffStats:  &DiffStats{FilesChanged: 1}, // real commit with file changes
 	}
 
