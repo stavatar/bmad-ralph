@@ -1697,6 +1697,57 @@ func TestMetricsCollector_NewFields_NilReceiver(t *testing.T) {
 	mc.RecordFormatterCall(false)
 	mc.RecordReviewMalformedRetry()
 	mc.RecordFilterToZeroEscalation()
+	// Story 30-3 (R-1) entry points — also nil-safe.
+	mc.RecordHighFillPctReview(true)
+	mc.RecordHighFillPctReview(false)
+	mc.RecordHighFillPctEscalationHalt()
+}
+
+// TestMetricsCollector_RecordHighFillPctReview_Increments verifies that
+// RecordHighFillPctReview increments per-task counters and that the
+// retryTriggered flag controls highFillPctRetriesForTask separately from
+// highFillPctReviewsForTask (Story 30-3 / R-1, AC-18 counter orthogonality).
+func TestMetricsCollector_RecordHighFillPctReview_Increments(t *testing.T) {
+	mc := NewMetricsCollector("run-r1", nil)
+	mc.StartTask("task-r1")
+
+	mc.RecordHighFillPctReview(true)  // Clean→Failed conversion + retry attempt
+	mc.RecordHighFillPctReview(true)  // 2nd retry attempt
+	mc.RecordHighFillPctReview(false) // 3rd conversion → escalation (no retry incremented)
+
+	mc.FinishTask("completed", "sha-r1")
+	rm := mc.Finish()
+
+	if got := rm.Tasks[0].HighFillPctReviewsForTask; got != 3 {
+		t.Errorf("Tasks[0].HighFillPctReviewsForTask = %d, want 3", got)
+	}
+	if got := rm.Tasks[0].HighFillPctRetriesForTask; got != 2 {
+		t.Errorf("Tasks[0].HighFillPctRetriesForTask = %d, want 2 (only retryTriggered=true counts)", got)
+	}
+	if rm.HighFillPctReviewsTotal != 3 {
+		t.Errorf("HighFillPctReviewsTotal = %d, want 3", rm.HighFillPctReviewsTotal)
+	}
+	if rm.HighFillPctRetriesTotal != 2 {
+		t.Errorf("HighFillPctRetriesTotal = %d, want 2", rm.HighFillPctRetriesTotal)
+	}
+}
+
+// TestMetricsCollector_RecordHighFillPctEscalationHalt_Increments verifies that
+// RecordHighFillPctEscalationHalt increments the run-level halt counter
+// (Story 30-3 / R-1).
+func TestMetricsCollector_RecordHighFillPctEscalationHalt_Increments(t *testing.T) {
+	mc := NewMetricsCollector("run-r1-halt", nil)
+	mc.StartTask("task-r1-halt")
+
+	mc.RecordHighFillPctEscalationHalt()
+	mc.RecordHighFillPctEscalationHalt()
+
+	mc.FinishTask("error", "sha-r1-halt")
+	rm := mc.Finish()
+
+	if rm.HighFillPctEscalationHalts != 2 {
+		t.Errorf("HighFillPctEscalationHalts = %d, want 2", rm.HighFillPctEscalationHalts)
+	}
 }
 
 // TestMetricsCollector_Finish_AggregatesC2Metrics_AcrossTasks verifies that

@@ -1444,6 +1444,91 @@ func TestConfig_Validate_Errors(t *testing.T) {
 	}
 }
 
+// --- Story 30-3 (R-1) config tests ---
+
+// TestConfig_Defaults_R1 verifies that defaults.yaml provides the documented
+// R-1 defaults (95.0% threshold, 1 retry).
+func TestConfig_Defaults_R1(t *testing.T) {
+	cfg := defaultConfig()
+	if cfg.HighFillPctThreshold != DefaultHighFillPctThreshold {
+		t.Errorf("HighFillPctThreshold = %.2f, want %.2f", cfg.HighFillPctThreshold, DefaultHighFillPctThreshold)
+	}
+	if cfg.HighFillPctRetryLimit != DefaultHighFillPctRetryLimit {
+		t.Errorf("HighFillPctRetryLimit = %d, want %d", cfg.HighFillPctRetryLimit, DefaultHighFillPctRetryLimit)
+	}
+	// Sanity: defaults are usable (constants reflect the percentage convention).
+	if DefaultHighFillPctThreshold != 95.0 {
+		t.Errorf("DefaultHighFillPctThreshold = %.2f, want 95.0 (percent convention per Story 30-3)", DefaultHighFillPctThreshold)
+	}
+	if DefaultHighFillPctRetryLimit != 1 {
+		t.Errorf("DefaultHighFillPctRetryLimit = %d, want 1", DefaultHighFillPctRetryLimit)
+	}
+}
+
+// TestConfig_Validate_R1Limits is a table-driven test for AC-20 covering all
+// boundary cases of HighFillPctThreshold and HighFillPctRetryLimit.
+func TestConfig_Validate_R1Limits(t *testing.T) {
+	base := Config{
+		ClaudeCommand:         "claude",
+		ModelExecute:          "claude-opus-4-6",
+		ModelReview:           "claude-sonnet-4-6",
+		MaxTurns:              50,
+		MaxIterations:         3,
+		MaxReviewIterations:   3,
+		ReviewMinSeverity:     "",
+		GatesCheckpoint:       0,
+		DistillCooldown:       5,
+		DistillTimeout:        600,
+		LearningsBudget:       200,
+		ContextWarnPct:        55,
+		ContextCriticalPct:    65,
+		ReviewLightMaxFiles:   5,
+		ReviewLightMaxLines:   50,
+		TailReplanMax:         1,
+		HighFillPctThreshold:  DefaultHighFillPctThreshold,
+		HighFillPctRetryLimit: DefaultHighFillPctRetryLimit,
+	}
+
+	tests := []struct {
+		name        string
+		mutate      func(*Config)
+		wantErr     bool
+		errContains string
+	}{
+		{"valid_default", func(c *Config) {}, false, ""},
+		{"threshold_zero", func(c *Config) { c.HighFillPctThreshold = 0.0 }, false, ""},
+		{"threshold_at_max", func(c *Config) { c.HighFillPctThreshold = 200.0 }, false, ""},
+		{"threshold_negative", func(c *Config) { c.HighFillPctThreshold = -1.0 }, true, "high_fill_pct_threshold must be in [0, 200]"},
+		{"threshold_too_high", func(c *Config) { c.HighFillPctThreshold = 250.0 }, true, "high_fill_pct_threshold must be in [0, 200]"},
+		{"retry_limit_zero", func(c *Config) { c.HighFillPctRetryLimit = 0 }, false, ""},
+		{"retry_limit_negative", func(c *Config) { c.HighFillPctRetryLimit = -1 }, true, "high_fill_pct_retry_limit must be >= 0"},
+		{"retry_limit_high", func(c *Config) { c.HighFillPctRetryLimit = 100 }, false, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if !strings.Contains(err.Error(), "config: validate:") {
+					t.Errorf("error = %q, want prefix %q", err.Error(), "config: validate:")
+				}
+				if !strings.Contains(err.Error(), tt.errContains) {
+					t.Errorf("error = %q, want containing %q", err.Error(), tt.errContains)
+				}
+			} else {
+				if err != nil {
+					t.Errorf("expected no error, got %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestConfig_Validate_SimilarityDisabledSkipsThresholdValidation(t *testing.T) {
 	cfg := Config{
 		ClaudeCommand:       "claude",

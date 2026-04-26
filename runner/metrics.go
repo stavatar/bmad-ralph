@@ -90,6 +90,11 @@ type TaskMetrics struct {
 	FormatterConsecutiveCount      int `json:"formatter_consecutive_count,omitempty"`
 	MalformedRetryCount            int `json:"malformed_retry_count,omitempty"`
 	FilterToZeroEscalationsForTask int `json:"filter_to_zero_escalations_for_task,omitempty"`
+
+	// Story 30-3 (R-1) per-task fields. Naming convention v2.25 (camelCase task
+	// fields, but TaskMetrics struct exposes them as PascalCase JSON keys).
+	HighFillPctReviewsForTask int `json:"high_fill_pct_reviews_for_task,omitempty"`
+	HighFillPctRetriesForTask int `json:"high_fill_pct_retries_for_task,omitempty"`
 }
 
 // RunMetrics holds accumulated metrics for an entire run.
@@ -135,6 +140,12 @@ type RunMetrics struct {
 	ReviewSessionFailedTotal    int `json:"review_session_failed_total"`
 	ReviewFormatBrokenHalts     int `json:"review_format_broken_halts"`
 	FilterToZeroEscalations     int `json:"filter_to_zero_escalations"`
+
+	// Story 30-3 (R-1) run-level metrics. Naming convention v2.25 (PascalCase
+	// + Total/Halts suffix).
+	HighFillPctReviewsTotal    int `json:"high_fill_pct_reviews_total"`
+	HighFillPctRetriesTotal    int `json:"high_fill_pct_retries_total"`
+	HighFillPctEscalationHalts int `json:"high_fill_pct_escalation_halts"`
 }
 
 // taskAccumulator is internal mutable state for the current task.
@@ -164,6 +175,14 @@ type taskAccumulator struct {
 	formatterConsecutiveCount      int // running counter for current task; FormatterConsecutiveMax = max over tasks
 	malformedRetryCount            int
 	filterToZeroEscalationsForTask int
+
+	// Story 30-3 (R-1) per-task accumulators. Disjoint from review-failed counter
+	// per AC-18. highFillPctReviewsForTask counts Clean→Failed conversions
+	// (R-1 trigger events); highFillPctRetriesForTask counts retry-on-fresh-session
+	// attempts that went back into the review cycle.
+	highFillPctReviewsForTask int
+	highFillPctRetriesForTask int
+	highFillPctEscalationHalt bool // true when this task's R-1 escalation halted
 }
 
 // MetricsCollector accumulates session metrics across a run.
@@ -187,6 +206,11 @@ type MetricsCollector struct {
 	serenaSync          *SerenaSyncMetrics
 	serenaSyncCount     int
 	serenaSyncFailCount int
+	// Story 30-3 (R-1) run-level halt counter. Lives on collector (not in
+	// taskAccumulator) because escalation-halt is a control-flow event raised
+	// by the Execute loop on a single task and recorded via a dedicated entry
+	// point — symmetric with reviewSessionFailedTotal pattern.
+	highFillPctEscalationHalts int
 }
 
 // NewMetricsCollector creates a MetricsCollector for the given run.
@@ -291,6 +315,9 @@ func (mc *MetricsCollector) FinishTask(status, commitSHA string) {
 		FormatterConsecutiveCount:      mc.current.formatterConsecutiveCount,
 		MalformedRetryCount:            mc.current.malformedRetryCount,
 		FilterToZeroEscalationsForTask: mc.current.filterToZeroEscalationsForTask,
+		// Story 30-3 (R-1) per-task copy.
+		HighFillPctReviewsForTask: mc.current.highFillPctReviewsForTask,
+		HighFillPctRetriesForTask: mc.current.highFillPctRetriesForTask,
 	}
 	mc.tasks = append(mc.tasks, tm)
 
@@ -322,6 +349,8 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 	var formatterCallsTotal, reviewMalformedRetriesTotal, filterToZeroEscalations int
 	var formatterConsecutiveMax int
 	var reviewSessionFailedTotal, reviewFormatBrokenHalts int
+	// Story 30-3 (R-1) aggregators.
+	var highFillPctReviewsTotal, highFillPctRetriesTotal int
 	for _, t := range mc.tasks {
 		switch t.Status {
 		case "completed":
@@ -341,6 +370,9 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 		formatterCallsTotal += t.FormatterCallsForTask
 		reviewMalformedRetriesTotal += t.MalformedRetryCount
 		filterToZeroEscalations += t.FilterToZeroEscalationsForTask
+		// Story 30-3 (R-1) aggregation across tasks.
+		highFillPctReviewsTotal += t.HighFillPctReviewsForTask
+		highFillPctRetriesTotal += t.HighFillPctRetriesForTask
 		if t.FormatterConsecutiveCount > formatterConsecutiveMax {
 			formatterConsecutiveMax = t.FormatterConsecutiveCount
 		}
@@ -386,6 +418,10 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 		ReviewSessionFailedTotal:    reviewSessionFailedTotal,
 		ReviewFormatBrokenHalts:     reviewFormatBrokenHalts,
 		FilterToZeroEscalations:     filterToZeroEscalations,
+		// Story 30-3 (R-1) run-level metrics.
+		HighFillPctReviewsTotal:    highFillPctReviewsTotal,
+		HighFillPctRetriesTotal:    highFillPctRetriesTotal,
+		HighFillPctEscalationHalts: mc.highFillPctEscalationHalts,
 	}
 }
 
@@ -581,6 +617,34 @@ func (mc *MetricsCollector) RecordFilterToZeroEscalation() {
 		return
 	}
 	mc.current.filterToZeroEscalationsForTask++
+}
+
+// RecordHighFillPctReview records a Clean→Failed conversion event for the
+// current task due to fill_pct overflow (Story 30-3 / R-1). Increments
+// task-local highFillPctReviewsForTask. When retryTriggered=true, also
+// increments task-local highFillPctRetriesForTask (signals an actual retry
+// attempt; false signals an escalation transition without retry). Nil
+// receiver or no-current-task is a no-op.
+func (mc *MetricsCollector) RecordHighFillPctReview(retryTriggered bool) {
+	if mc == nil || mc.current == nil {
+		return
+	}
+	mc.current.highFillPctReviewsForTask++
+	if retryTriggered {
+		mc.current.highFillPctRetriesForTask++
+	}
+}
+
+// RecordHighFillPctEscalationHalt records that R-1 escalation halted (rather
+// than recovered) for the current task (Story 30-3 / R-1). Increments
+// run-level highFillPctEscalationHalts. Nil receiver is a no-op (no-current-
+// task is fine — halt counter lives on collector, not on accumulator, mirroring
+// the reviewSessionFailedTotal pattern).
+func (mc *MetricsCollector) RecordHighFillPctEscalationHalt() {
+	if mc == nil {
+		return
+	}
+	mc.highFillPctEscalationHalts++
 }
 
 // CategorizeError classifies an error as transient, persistent, or unknown

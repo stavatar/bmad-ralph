@@ -109,6 +109,7 @@ type ReviewResult struct {
 	SessionMetrics     *session.SessionMetrics // token usage from review session (nil if parse failed or ExitError)
 	SessionID          string                  // SessionID is for logging/metrics only; MUST NOT be used for resume routing or any control-flow decision (review-resume removed in Story 28.1; only execute-resume via ResumeExtractFn remains).
 	Model              string                  // model used for review session (for cost tracking)
+	HighFillPctBlocked bool                    // Story 30-3 (R-1): true when Clean was overridden to Failed due to fill_pct > threshold. Caller uses this to differentiate type-1 retry path (regular session crash) from R-1 retry path (fresh session retry then escalation).
 }
 
 // ReviewFunc is the signature for the review step called after each successful execute.
@@ -315,6 +316,36 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	outcome.SessionMetrics = reviewMetrics
 	outcome.Model = resolvedModel
 	outcome.SessionID = reviewSessionID
+
+	// Story 30-3 (R-1): defense-in-depth — block Clean verdict when fill_pct
+	// exceeds threshold. This catches degraded judgments on context-overflowed
+	// sessions even after C-2 fix removed resume-semantics.
+	//
+	// Guards:
+	//   1. outcome.Clean must be true (R-1 only converts Clean → Failed; never escalates Failed).
+	//   2. outcome.SessionMetrics must be non-nil (no metrics → fillPct unknown → do not block).
+	//   3. cfg.HighFillPctThreshold must be > 0 (zero disables R-1; preserves backwards
+	//      compat with tests constructing config.Config{} without applyDefaults).
+	//   4. fillPct strictly > threshold (boundary at exact threshold accepts — see AC-13).
+	//
+	// fillPct here is computed independently of Execute-loop's reviewFillPct
+	// (runner.go logging path); the formula is idempotent (pure function over
+	// SessionMetrics + ContextWindow), so duplicate compute is safe.
+	if outcome.Clean && outcome.SessionMetrics != nil && rc.Cfg.HighFillPctThreshold > 0 {
+		fillPct := EstimateMaxContextFill(outcome.SessionMetrics, DefaultContextWindow)
+		if fillPct > rc.Cfg.HighFillPctThreshold {
+			if rc.Logger != nil {
+				rc.Logger.Warn("high fill_pct on clean verdict — blocking acceptance",
+					"fill_pct", fmt.Sprintf("%.1f%%", fillPct),
+					"threshold", fmt.Sprintf("%.1f%%", rc.Cfg.HighFillPctThreshold),
+					"task", currentTaskText,
+				)
+			}
+			outcome.Clean = false
+			outcome.Failed = true
+			outcome.HighFillPctBlocked = true
+		}
+	}
 
 	// Story 6.4: post-validate lessons on non-clean review (FR28a)
 	// Clean review = no findings = no lessons to validate.
@@ -1472,6 +1503,7 @@ func (r *Runner) execute(ctx context.Context) error {
 		malformedRetryCount := 0
 		formatterCallsForTask := 0          // Story 28.5: per-task formatter session counter (Malformed pipeline, cells 4/8). Bounded by cfg.FormatterCallLimit.
 		filterToZeroEscalationsForTask := 0 // Story 28.3: per-task filter-to-zero escalation counter (incremented BEFORE diag.Action switch per CRITICAL #1 v2.26)
+		highFillRetriesForTask := 0         // Story 30-3 (R-1): per-task R-1 retry counter, naming v2.25 (camelCase + ForTask suffix). Disjoint from reviewSessionFailedCount (type-1) per AC-18.
 		prevFindingsText := ""              // Story 9.3: previous cycle findings for incremental review context
 		prevFindingsHash := ""              // Story 27.2: P3 hallucination detection — hash of previous cycle findings
 		hallucCount := 0                    // Story 27.2: P3 consecutive identical-findings counter
@@ -2276,6 +2308,87 @@ func (r *Runner) execute(ctx context.Context) error {
 					_ = r.Git.AutoCommit(ctx, TaskHash(taskText))
 				}
 				break // AC4: clean review exits review cycle loop
+			}
+
+			// Story 30-3 (R-1): defense-in-depth — Clean→Failed conversion due to
+			// fill_pct overflow. Retry on a fresh session up to HighFillPctRetryLimit
+			// times (per task), then escalate via filter-to-zero diagnostic router
+			// (Story 28.3 obvyazka) with EscalationStep StepName="HIGH_FILL_PCT".
+			// Counter is disjoint from reviewSessionFailedCount (type-1) per AC-18.
+			if rr.HighFillPctBlocked {
+				_ = ClearFindingsFile(r.Cfg.ProjectRoot) // symmetric with type-1/type-3 cleanup
+				if highFillRetriesForTask < r.Cfg.HighFillPctRetryLimit {
+					highFillRetriesForTask++
+					if r.Metrics != nil {
+						r.Metrics.RecordHighFillPctReview(true) // retryTriggered=true
+					}
+					log.Warn("R-1 retry — review on fresh session due to high fill_pct",
+						"attempt", fmt.Sprintf("%d/%d", highFillRetriesForTask, r.Cfg.HighFillPctRetryLimit),
+						"task", taskText,
+					)
+					// Fresh session = default behavior post Story 28.1 (no review-resume).
+					skipExecutePhase = true
+					continue // back to review cycle loop
+				}
+				// Limit reached — escalate via filter-to-zero diagnostic router.
+				if r.Metrics != nil {
+					r.Metrics.RecordHighFillPctReview(false) // retryTriggered=false (escalation)
+				}
+				log.Error("R-1 retry limit reached — escalating",
+					"attempts", fmt.Sprintf("%d", highFillRetriesForTask),
+					"task", taskText,
+				)
+				ftzAction, ftzDiag, ftzErr := r.handleFilterToZero(ctx, &taskEsc)
+				if ftzErr != nil {
+					return fmt.Errorf("runner: r-1 escalation: %w", ftzErr)
+				}
+				r.persistEscalation(TaskHash(taskText), &taskEsc)
+
+				verdict := ""
+				reason := ""
+				if ftzDiag != nil {
+					verdict = ftzDiag.Action
+					reason = ftzDiag.Reason
+				}
+				taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+					StepName: "HIGH_FILL_PCT",
+					Action:   verdict,
+					Result:   reason,
+				})
+
+				switch ftzAction {
+				case escalationRetry:
+					_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+					log.Info("R-1 escalation: continue, retrying review cycle",
+						"task", taskText,
+					)
+					continue
+				case escalationRewrite:
+					reviewCycles = 0
+					consecutiveNoCommit = 0
+					prevFindingsHash = ""
+					hallucCount = 0
+					continue
+				case escalationEpicRegen:
+					reviewCycles = 0
+					consecutiveNoCommit = 0
+					prevFindingsHash = ""
+					hallucCount = 0
+					continue
+				case escalationSkipFindings:
+					r.acceptAsClean(ctx, taskText, "HIGH_FILL_PCT", &taskEsc, log)
+					break
+				case escalationHalt:
+					if r.Metrics != nil {
+						r.Metrics.RecordHighFillPctEscalationHalt()
+						r.Metrics.RecordError("high_fill_pct_limit_reached",
+							fmt.Sprintf("R-1 escalation halted on verdict %q for %q", verdict, taskText))
+						r.Metrics.FinishTask("error", lastKnownSHA)
+					}
+					reviewExhausted = true
+					anyReviewExhausted = true
+					return fmt.Errorf("runner: r-1 escalation halted on verdict %q for %q: %w", verdict, taskText, config.ErrFilterToZeroLimitReached)
+				}
 			}
 
 			// Story 28.4: Failed-branch routing per design v2.20.

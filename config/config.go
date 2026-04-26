@@ -83,17 +83,25 @@ type Config struct {
 	// Implementation contract: `if count >= limit { halt }`, where count is
 	// 0-initialized and incremented AFTER each failure. Stories 28.3/28.4/28.5
 	// consume these fields; 28.7 only adds them as a stable foundation.
-	ReviewSessionFailedRetryLimit int    `yaml:"review_session_failed_retry_limit"` // default 3
-	ReviewMalformedRetryLimit     int    `yaml:"review_malformed_retry_limit"`      // default 2
-	FormatterCallLimit            int    `yaml:"formatter_call_limit"`              // default 1
-	FilterToZeroEscalationLimit   int    `yaml:"filter_to_zero_escalation_limit"`   // default 2
-	FindingsChunkSize             int    `yaml:"findings_chunk_size"`
-	MaxDecomposeDepth             int    `yaml:"max_decompose_depth"`
-	DecomposeBranchFactor         int    `yaml:"decompose_branch_factor"`
-	LogDir                        string `yaml:"log_dir"`
-	StoriesDir                    string `yaml:"stories_dir"`
-	ProjectRoot                   string `yaml:"-"`
-	RunID                         string `yaml:"-"` // Runtime-only: UUID v4 set by cmd/ralph, not from config file
+	ReviewSessionFailedRetryLimit int `yaml:"review_session_failed_retry_limit"` // default 3
+	ReviewMalformedRetryLimit     int `yaml:"review_malformed_retry_limit"`      // default 2
+	FormatterCallLimit            int `yaml:"formatter_call_limit"`              // default 1
+	FilterToZeroEscalationLimit   int `yaml:"filter_to_zero_escalation_limit"`   // default 2
+
+	// Story 30-3 (R-1 defense-in-depth): block clean review verdict when
+	// review-session fill_pct exceeds the threshold. fill_pct is a percentage
+	// (0..200), measured by EstimateMaxContextFill. Zero threshold disables
+	// the feature (preserves existing tests that construct config.Config{} without
+	// applying defaults). Validate enforces [0, 200] range.
+	HighFillPctThreshold  float64 `yaml:"high_fill_pct_threshold"`   // default 95.0; clean blocked when fill_pct > threshold
+	HighFillPctRetryLimit int     `yaml:"high_fill_pct_retry_limit"` // default 1; retries on fresh session before escalation
+	FindingsChunkSize     int     `yaml:"findings_chunk_size"`
+	MaxDecomposeDepth     int     `yaml:"max_decompose_depth"`
+	DecomposeBranchFactor int     `yaml:"decompose_branch_factor"`
+	LogDir                string  `yaml:"log_dir"`
+	StoriesDir            string  `yaml:"stories_dir"`
+	ProjectRoot           string  `yaml:"-"`
+	RunID                 string  `yaml:"-"` // Runtime-only: UUID v4 set by cmd/ralph, not from config file
 }
 
 // CLIFlags holds command-line flag values for the three-level cascade:
@@ -142,6 +150,11 @@ const (
 	DefaultReviewMalformedRetryLimit     = 2 // 2 retries on malformed/partial-verdict review output (types 2/3)
 	DefaultFormatterCallLimit            = 1 // 1 formatter session per task (Haiku reformat of malformed review-findings.md)
 	DefaultFilterToZeroEscalationLimit   = 2 // 2 filter-to-zero escalations before halt
+
+	// Story 30-3 (R-1) defaults. Threshold is a percentage value because the
+	// EstimateMaxContextFill formula returns 0..200% (not a fraction).
+	DefaultHighFillPctThreshold  float64 = 95.0
+	DefaultHighFillPctRetryLimit         = 1
 )
 
 func defaultConfig() *Config {
@@ -440,6 +453,16 @@ func (c *Config) Validate() error {
 	}
 	if c.FilterToZeroEscalationLimit < 0 {
 		return fmt.Errorf("config: validate: filter_to_zero_escalation_limit must be >= 0, got %d", c.FilterToZeroEscalationLimit)
+	}
+	// Story 30-3 (R-1) limits. Threshold range [0, 200] because
+	// EstimateMaxContextFill is a percentage that may exceed 100% on edge
+	// cases. Zero threshold is valid (disables R-1). RetryLimit zero is
+	// valid (escalate immediately on first overflow).
+	if c.HighFillPctThreshold < 0 || c.HighFillPctThreshold > 200 {
+		return fmt.Errorf("config: validate: high_fill_pct_threshold must be in [0, 200], got %.2f", c.HighFillPctThreshold)
+	}
+	if c.HighFillPctRetryLimit < 0 {
+		return fmt.Errorf("config: validate: high_fill_pct_retry_limit must be >= 0, got %d", c.HighFillPctRetryLimit)
 	}
 	// Decomposition depth/branching (Story D.1 AC-D1.7). Validate rejects explicit
 	// out-of-range user values (< 0, > 5). Zero is treated as "not set" and survives
