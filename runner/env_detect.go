@@ -26,13 +26,41 @@ type EnvIssue struct {
 	RawError string // raw error text from JSONL for LLM context (Story 26.4)
 }
 
-// DefaultEnvPatterns is the registry of known environment error patterns.
+// DefaultEnvPatterns is the registry of 7 universal environment error patterns.
+// Patterns cover CATEGORIES of errors (tool/module/service/auth/disk/port/memory)
+// rather than stack-specific phrases. Stack-specific phrases were deliberately
+// removed in favor of E-2a prompt convention (Story 29-2):
+// the model is the primary defense; these patterns are a safety net for the
+// case when the model "forgot" to emit ENV_SETUP: / ENV_BLOCKED: signals.
+//
+// Pattern matching is first-match-wins (for-break in DetectEnvIssues).
+// Patterns are deliberately disjoint: missing_tool requires "command not found"
+// suffix, missing_module requires "module/package/crate not found", so e.g.
+// "EACCES: permission denied" falls through to auth_or_permission via no-match
+// on earlier patterns rather than via specific-before-general ordering.
+//
+// Story 29-3 / E-2b: replaces 5 Node.js-specific patterns with 7 universal ones.
 var DefaultEnvPatterns = []EnvPattern{
-	{regexp.MustCompile(`(?i)command not found`), "missing_tool", "install the missing tool"},
-	{regexp.MustCompile(`(?i)Cannot find module`), "missing_module", "npm install"},
-	{regexp.MustCompile(`ECONNREFUSED`), "service_down", "start the required service"},
-	{regexp.MustCompile(`(?i)not generated`), "codegen_missing", "run code generation"},
-	{regexp.MustCompile(`node_modules.*not found`), "missing_deps", "npm install"},
+	// Universal "tool not found" — covers any "<name>: command not found".
+	{regexp.MustCompile(`(?i)([a-z][\w-]*)\s*:\s*command not found`), "missing_tool", "install the missing tool"},
+
+	// Universal "module/package/crate not found" — Python/Node/Go/Rust.
+	{regexp.MustCompile(`(?i)(no module named|cannot find module|cannot find package|can't find crate|crate .* not found)`), "missing_module", "install missing dependency"},
+
+	// Network / service down — universal.
+	{regexp.MustCompile(`(?i)(ECONNREFUSED|connection refused|cannot connect to|connection to .* refused)`), "service_down", "start required service"},
+
+	// Auth / permission — universal.
+	{regexp.MustCompile(`(?i)(401 unauthorized|403 forbidden|access denied|permission denied|EACCES|authentication required|publickey)`), "auth_or_permission", "check credentials/permissions"},
+
+	// Disk space — universal.
+	{regexp.MustCompile(`(?i)(ENOSPC|no space left)`), "disk_full", "free disk space"},
+
+	// Port in use — universal.
+	{regexp.MustCompile(`(?i)(EADDRINUSE|address already in use|port .* (?:is )?already)`), "port_in_use", "free the port or use different port"},
+
+	// Out of memory — universal.
+	{regexp.MustCompile(`(?i)(out of memory|OOM|cannot allocate memory|JavaScript heap out of memory)`), "memory_exhausted", "increase memory limit or close other processes"},
 }
 
 // DangerousCommands is the blacklist of destructive command substrings.
