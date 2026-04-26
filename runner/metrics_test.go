@@ -1595,3 +1595,205 @@ func TestMetricsCollector_Finish_ContextAggregation(t *testing.T) {
 		t.Errorf("RunMetrics.MaxContextFillPct = %f, want 55.0", rm.MaxContextFillPct)
 	}
 }
+
+// =============================================================================
+// Story 28.8: C-2 review-capitulation fix metrics observability (AC: #1-#13)
+// =============================================================================
+
+// TestMetricsCollector_RecordFormatterCall_Increments verifies that
+// RecordFormatterCall increments task-local counters and that FinishTask copies
+// the value into TaskMetrics, with run-level FormatterCallsTotal aggregated by
+// Finish.
+func TestMetricsCollector_RecordFormatterCall_Increments(t *testing.T) {
+	mc := NewMetricsCollector("run-fmt", nil)
+	mc.StartTask("task-fmt")
+
+	mc.RecordFormatterCall(true)
+	mc.RecordFormatterCall(true)
+	mc.RecordFormatterCall(false)
+
+	mc.FinishTask("completed", "sha-fmt")
+	rm := mc.Finish()
+
+	if len(rm.Tasks) != 1 {
+		t.Fatalf("len(Tasks) = %d, want 1", len(rm.Tasks))
+	}
+	if got := rm.Tasks[0].FormatterCallsForTask; got != 3 {
+		t.Errorf("Tasks[0].FormatterCallsForTask = %d, want 3", got)
+	}
+	if got := rm.Tasks[0].FormatterConsecutiveCount; got != 3 {
+		t.Errorf("Tasks[0].FormatterConsecutiveCount = %d, want 3", got)
+	}
+	if rm.FormatterCallsTotal != 3 {
+		t.Errorf("FormatterCallsTotal = %d, want 3", rm.FormatterCallsTotal)
+	}
+	if rm.FormatterConsecutiveMax != 3 {
+		t.Errorf("FormatterConsecutiveMax = %d, want 3", rm.FormatterConsecutiveMax)
+	}
+}
+
+// TestMetricsCollector_RecordReviewMalformedRetry_ResetsConsecutive verifies
+// that RecordReviewMalformedRetry increments malformedRetryCount and resets
+// formatterConsecutiveCount to 0 (the malformed-retry breaks the consecutive
+// formatter series, per design v2.13).
+func TestMetricsCollector_RecordReviewMalformedRetry_ResetsConsecutive(t *testing.T) {
+	mc := NewMetricsCollector("run-mfr", nil)
+	mc.StartTask("task-mfr")
+
+	mc.RecordFormatterCall(true)
+	mc.RecordFormatterCall(true)
+	mc.RecordReviewMalformedRetry()
+	mc.RecordFormatterCall(true)
+
+	mc.FinishTask("completed", "sha-mfr")
+	rm := mc.Finish()
+
+	if got := rm.Tasks[0].FormatterCallsForTask; got != 3 {
+		t.Errorf("Tasks[0].FormatterCallsForTask = %d, want 3", got)
+	}
+	if got := rm.Tasks[0].FormatterConsecutiveCount; got != 1 {
+		t.Errorf("Tasks[0].FormatterConsecutiveCount = %d, want 1 (reset by malformed retry)", got)
+	}
+	if got := rm.Tasks[0].MalformedRetryCount; got != 1 {
+		t.Errorf("Tasks[0].MalformedRetryCount = %d, want 1", got)
+	}
+	if rm.ReviewMalformedRetriesTotal != 1 {
+		t.Errorf("ReviewMalformedRetriesTotal = %d, want 1", rm.ReviewMalformedRetriesTotal)
+	}
+	if rm.FormatterConsecutiveMax != 1 {
+		t.Errorf("FormatterConsecutiveMax = %d, want 1 (running counter at finish time)", rm.FormatterConsecutiveMax)
+	}
+}
+
+// TestMetricsCollector_RecordFilterToZeroEscalation_Increments verifies that
+// RecordFilterToZeroEscalation increments per-task and run-level counters.
+func TestMetricsCollector_RecordFilterToZeroEscalation_Increments(t *testing.T) {
+	mc := NewMetricsCollector("run-ftz", nil)
+	mc.StartTask("task-ftz")
+
+	mc.RecordFilterToZeroEscalation()
+	mc.RecordFilterToZeroEscalation()
+
+	mc.FinishTask("completed", "sha-ftz")
+	rm := mc.Finish()
+
+	if got := rm.Tasks[0].FilterToZeroEscalationsForTask; got != 2 {
+		t.Errorf("Tasks[0].FilterToZeroEscalationsForTask = %d, want 2", got)
+	}
+	if rm.FilterToZeroEscalations != 2 {
+		t.Errorf("FilterToZeroEscalations = %d, want 2", rm.FilterToZeroEscalations)
+	}
+}
+
+// TestMetricsCollector_NewFields_NilReceiver verifies all 3 new Story 28.8
+// Record-methods are nil-receiver safe (do not panic when called on nil
+// *MetricsCollector). Mirrors the pattern of RecordSerenaSync_NilReceiver and
+// RecordAgentFinding_NilReceiver.
+func TestMetricsCollector_NewFields_NilReceiver(t *testing.T) {
+	t.Parallel()
+	var mc *MetricsCollector
+	// Should not panic.
+	mc.RecordFormatterCall(true)
+	mc.RecordFormatterCall(false)
+	mc.RecordReviewMalformedRetry()
+	mc.RecordFilterToZeroEscalation()
+}
+
+// TestMetricsCollector_Finish_AggregatesC2Metrics_AcrossTasks verifies that
+// Finish correctly aggregates C-2 fix run-level metrics across multiple tasks:
+// FormatterCallsTotal sums per-task values; FormatterConsecutiveMax is the max
+// of per-task running counters; ReviewMalformedRetriesTotal and
+// FilterToZeroEscalations sum per-task values.
+func TestMetricsCollector_Finish_AggregatesC2Metrics_AcrossTasks(t *testing.T) {
+	mc := NewMetricsCollector("run-agg", nil)
+
+	// Task 1: 2 formatter calls + 1 filter-to-zero escalation.
+	mc.StartTask("task-1")
+	mc.RecordFormatterCall(true)
+	mc.RecordFormatterCall(true)
+	mc.RecordFilterToZeroEscalation()
+	mc.FinishTask("completed", "sha-1")
+
+	// Task 2: 3 formatter calls + 1 malformed retry.
+	mc.StartTask("task-2")
+	mc.RecordFormatterCall(true)
+	mc.RecordFormatterCall(true)
+	mc.RecordFormatterCall(true)
+	mc.RecordReviewMalformedRetry()
+	mc.FinishTask("completed", "sha-2")
+
+	rm := mc.Finish()
+
+	if rm.FormatterCallsTotal != 5 {
+		t.Errorf("FormatterCallsTotal = %d, want 5", rm.FormatterCallsTotal)
+	}
+	// Task 1 finishes with consecutive=2; task 2 reaches 3 then resets to 0 by
+	// malformed retry. Max over tasks is max(2, 0) = 2.
+	if rm.FormatterConsecutiveMax != 2 {
+		t.Errorf("FormatterConsecutiveMax = %d, want 2", rm.FormatterConsecutiveMax)
+	}
+	if rm.FilterToZeroEscalations != 1 {
+		t.Errorf("FilterToZeroEscalations = %d, want 1", rm.FilterToZeroEscalations)
+	}
+	if rm.ReviewMalformedRetriesTotal != 1 {
+		t.Errorf("ReviewMalformedRetriesTotal = %d, want 1", rm.ReviewMalformedRetriesTotal)
+	}
+}
+
+// TestMetricsCollector_Finish_ReviewSessionFailedTotal_FromErrorCategories verifies
+// that Finish computes ReviewSessionFailedTotal and ReviewFormatBrokenHalts by
+// counting matching category strings ("review_session_failed",
+// "review_format_broken") in TaskMetrics.Errors.Categories. Story 28.4 will
+// emit these exact strings via RecordError.
+func TestMetricsCollector_Finish_ReviewSessionFailedTotal_FromErrorCategories(t *testing.T) {
+	mc := NewMetricsCollector("run-cat", nil)
+
+	// Task 1: 2× review_session_failed + 1× review_format_broken + unrelated category.
+	mc.StartTask("task-cat-1")
+	mc.RecordError("review_session_failed", "no output")
+	mc.RecordError("review_session_failed", "no output again")
+	mc.RecordError("review_format_broken", "malformed retries exhausted")
+	mc.RecordError("transient", "rate limit")
+	mc.FinishTask("error", "")
+
+	// Task 2: 1× review_format_broken.
+	mc.StartTask("task-cat-2")
+	mc.RecordError("review_format_broken", "malformed retries exhausted")
+	mc.FinishTask("error", "")
+
+	rm := mc.Finish()
+
+	if rm.ReviewSessionFailedTotal != 2 {
+		t.Errorf("ReviewSessionFailedTotal = %d, want 2", rm.ReviewSessionFailedTotal)
+	}
+	if rm.ReviewFormatBrokenHalts != 2 {
+		t.Errorf("ReviewFormatBrokenHalts = %d, want 2", rm.ReviewFormatBrokenHalts)
+	}
+}
+
+// TestRunMetrics_C2Fields_OmitEmpty verifies that the four new TaskMetrics C-2
+// fields use json:"...,omitempty" so that tasks without C-2 events produce
+// compact JSONL output (no zero-value pollution). Marshals a TaskMetrics with
+// all C-2 fields zero and asserts that none of the omitempty JSON keys appear.
+func TestRunMetrics_C2Fields_OmitEmpty(t *testing.T) {
+	t.Parallel()
+	tm := TaskMetrics{
+		Name:   "task-omit",
+		Status: "completed",
+	}
+	data, err := json.Marshal(tm)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	out := string(data)
+	for _, key := range []string{
+		"formatter_calls_for_task",
+		"formatter_consecutive_count",
+		"malformed_retry_count",
+		"filter_to_zero_escalations_for_task",
+	} {
+		if strings.Contains(out, key) {
+			t.Errorf("JSON output unexpectedly contains zero-value field %q: %s", key, out)
+		}
+	}
+}

@@ -82,6 +82,14 @@ type TaskMetrics struct {
 	Errors              *ErrorStats       `json:"errors,omitempty"`
 	TotalCompactions    int               `json:"total_compactions"`
 	MaxContextFillPct   float64           `json:"max_context_fill_pct"`
+
+	// C-2 review-capitulation fix per-task fields (Story 28.8). Per-task
+	// observability copied from taskAccumulator on FinishTask. omitempty keeps
+	// JSONL compact for tasks that never triggered C-2 events.
+	FormatterCallsForTask          int `json:"formatter_calls_for_task,omitempty"`
+	FormatterConsecutiveCount      int `json:"formatter_consecutive_count,omitempty"`
+	MalformedRetryCount            int `json:"malformed_retry_count,omitempty"`
+	FilterToZeroEscalationsForTask int `json:"filter_to_zero_escalations_for_task,omitempty"`
 }
 
 // RunMetrics holds accumulated metrics for an entire run.
@@ -115,6 +123,18 @@ type RunMetrics struct {
 	SerenaSync          *SerenaSyncMetrics            `json:"serena_sync,omitempty"`
 	TotalCompactions    int                           `json:"total_compactions"`
 	MaxContextFillPct   float64                       `json:"max_context_fill_pct"`
+
+	// C-2 review-capitulation fix run-level metrics (Story 28.8).
+	FormatterCallsTotal int `json:"formatter_calls_total"`
+	// FormatterConsecutiveMax tracks the maximum consecutive formatter calls on a
+	// single task. At default FormatterCallLimit=1 this metric is always <=1
+	// (ceiling). Becomes meaningful only when FormatterCallLimit>=2 (e.g., for
+	// experiments with raised limit). Kept for forward-compatibility per design v2.13.
+	FormatterConsecutiveMax     int `json:"formatter_consecutive_max"`
+	ReviewMalformedRetriesTotal int `json:"review_malformed_retries_total"`
+	ReviewSessionFailedTotal    int `json:"review_session_failed_total"`
+	ReviewFormatBrokenHalts     int `json:"review_format_broken_halts"`
+	FilterToZeroEscalations     int `json:"filter_to_zero_escalations"`
 }
 
 // taskAccumulator is internal mutable state for the current task.
@@ -137,6 +157,13 @@ type taskAccumulator struct {
 	latency             *LatencyBreakdown
 	totalCompactions    int
 	maxContextFillPct   float64
+
+	// C-2 review-capitulation fix per-task accumulators (Story 28.8). reviewSessionFailedCount
+	// intentionally lives in Execute loop (control-flow halt counter), not here, per design v2.25.
+	formatterCallsForTask          int
+	formatterConsecutiveCount      int // running counter for current task; FormatterConsecutiveMax = max over tasks
+	malformedRetryCount            int
+	filterToZeroEscalationsForTask int
 }
 
 // MetricsCollector accumulates session metrics across a run.
@@ -259,6 +286,11 @@ func (mc *MetricsCollector) FinishTask(status, commitSHA string) {
 		Latency:             mc.current.latency,
 		TotalCompactions:    mc.current.totalCompactions,
 		MaxContextFillPct:   mc.current.maxContextFillPct,
+		// C-2 fix per-task copy (Story 28.8).
+		FormatterCallsForTask:          mc.current.formatterCallsForTask,
+		FormatterConsecutiveCount:      mc.current.formatterConsecutiveCount,
+		MalformedRetryCount:            mc.current.malformedRetryCount,
+		FilterToZeroEscalationsForTask: mc.current.filterToZeroEscalationsForTask,
 	}
 	mc.tasks = append(mc.tasks, tm)
 
@@ -286,6 +318,10 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 	var completed, failed, skipped int
 	var totalCompactions int
 	var maxFillPct float64
+	// Story 28.8: C-2 fix run-level aggregators.
+	var formatterCallsTotal, reviewMalformedRetriesTotal, filterToZeroEscalations int
+	var formatterConsecutiveMax int
+	var reviewSessionFailedTotal, reviewFormatBrokenHalts int
 	for _, t := range mc.tasks {
 		switch t.Status {
 		case "completed":
@@ -298,6 +334,28 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 		totalCompactions += t.TotalCompactions
 		if t.MaxContextFillPct > maxFillPct {
 			maxFillPct = t.MaxContextFillPct
+		}
+		// C-2 fix run-level aggregation (Story 28.8). FormatterCallsTotal,
+		// ReviewMalformedRetriesTotal, FilterToZeroEscalations sum across tasks;
+		// FormatterConsecutiveMax is max of per-task running counters.
+		formatterCallsTotal += t.FormatterCallsForTask
+		reviewMalformedRetriesTotal += t.MalformedRetryCount
+		filterToZeroEscalations += t.FilterToZeroEscalationsForTask
+		if t.FormatterConsecutiveCount > formatterConsecutiveMax {
+			formatterConsecutiveMax = t.FormatterConsecutiveCount
+		}
+		// ReviewSessionFailedTotal / ReviewFormatBrokenHalts come from
+		// RecordError categories (live in Execute loop, not in taskAccumulator,
+		// per design v2.25). Story 28.4 calls RecordError with these exact strings.
+		if t.Errors != nil {
+			for _, cat := range t.Errors.Categories {
+				switch cat {
+				case "review_session_failed":
+					reviewSessionFailedTotal++
+				case "review_format_broken":
+					reviewFormatBrokenHalts++
+				}
+			}
 		}
 	}
 
@@ -321,6 +379,13 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 		SerenaSync:          mc.serenaSync,
 		TotalCompactions:    totalCompactions,
 		MaxContextFillPct:   maxFillPct,
+		// Story 28.8: C-2 fix run-level metrics.
+		FormatterCallsTotal:         formatterCallsTotal,
+		FormatterConsecutiveMax:     formatterConsecutiveMax,
+		ReviewMalformedRetriesTotal: reviewMalformedRetriesTotal,
+		ReviewSessionFailedTotal:    reviewSessionFailedTotal,
+		ReviewFormatBrokenHalts:     reviewFormatBrokenHalts,
+		FilterToZeroEscalations:     filterToZeroEscalations,
 	}
 }
 
@@ -480,6 +545,42 @@ func (mc *MetricsCollector) RecordLatency(breakdown LatencyBreakdown) {
 	mc.current.latency.GateMs += breakdown.GateMs
 	mc.current.latency.ReviewMs += breakdown.ReviewMs
 	mc.current.latency.DistillMs += breakdown.DistillMs
+}
+
+// RecordFormatterCall records a formatter session invocation for the current task (Story 28.8).
+// Increments task-local formatterCallsForTask and formatterConsecutiveCount. The success
+// parameter is reserved for future success/CANNOT_TRANSLATE differentiation per design v2.6
+// — at present run-level FormatterCallsTotal sums all calls regardless of success. Nil receiver
+// or no-current-task is a no-op.
+func (mc *MetricsCollector) RecordFormatterCall(success bool) {
+	if mc == nil || mc.current == nil {
+		return
+	}
+	mc.current.formatterCallsForTask++
+	mc.current.formatterConsecutiveCount++
+	_ = success // reserved for future success/failure differentiation per v2.6
+}
+
+// RecordReviewMalformedRetry records a review malformed/partial-verdict retry event for the
+// current task (Story 28.8). Increments task-local malformedRetryCount and resets
+// formatterConsecutiveCount to 0 — a malformed retry breaks the formatter "consecutive" series
+// (consecutive = without interruption, per design v2.13). Nil receiver or no-current-task is a no-op.
+func (mc *MetricsCollector) RecordReviewMalformedRetry() {
+	if mc == nil || mc.current == nil {
+		return
+	}
+	mc.current.malformedRetryCount++
+	mc.current.formatterConsecutiveCount = 0 // reset consecutive on retry per v2.13
+}
+
+// RecordFilterToZeroEscalation records a filter-to-zero escalation event for the current task
+// (Story 28.8). Increments task-local filterToZeroEscalationsForTask. Nil receiver or
+// no-current-task is a no-op.
+func (mc *MetricsCollector) RecordFilterToZeroEscalation() {
+	if mc == nil || mc.current == nil {
+		return
+	}
+	mc.current.filterToZeroEscalationsForTask++
 }
 
 // CategorizeError classifies an error as transient, persistent, or unknown
