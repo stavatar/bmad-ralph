@@ -1,4 +1,4 @@
-# generated: 2026-03-24
+# generated: 2026-04-26
 # project: bmad-ralph
 # tracking_system: file-system
 # story_location: docs/sprint-artifacts
@@ -26,7 +26,7 @@
 # - SM typically drafts next story ONLY after previous one is 'done' to incorporate learnings
 # - Dev moves story to 'review', dev reviews, then Dev moves to 'done'
 
-generated: 2026-03-24
+generated: 2026-04-26
 project: bmad-ralph
 tracking_system: file-system
 story_location: docs/sprint-artifacts
@@ -411,3 +411,23 @@ development_status:
   27-4-execute-md-instructions-integration-tests: done
   27-5-preflight-go-logoneline-limit-20-50: done
   epic-27-retrospective: optional
+
+  # ═══════════════════════════════════════════════════════════════
+  # C-2 REVIEW CAPITULATION FIX — docs/analysis/2026-04-25-c2-fix-design.md (Final v2.27)
+  # Архитектурный фикс ложного CLEAN при review-капитуляции на повторах.
+  # Закрывает C-2 (CRITICAL) + C-1 автоматически + D-2b как мелкое дополнение.
+  # Bug-report: docs/analysis/2026-04-21-codelearnplatform-bugs-report.md
+  # Epic: docs/epics/epic-28-c2-review-capitulation-fix-stories.md (8 stories)
+  # ═══════════════════════════════════════════════════════════════
+
+  # Epic 28: C-2 Review Capitulation Fix (8 stories)
+  epic-28: backlog
+  28-1-determine-review-outcome-rewrite: backlog
+  28-2-marker-helper-and-result-fields: backlog
+  28-3-filter-to-zero-escalation: backlog
+  28-4-failure-types-and-retry: backlog
+  28-5-formatter-session: backlog
+  28-6-review-prompt-and-allowed-tools: backlog
+  28-7-config-limits: backlog
+  28-8-metrics: backlog
+  epic-28-retrospective: optional
