@@ -33,6 +33,9 @@ var executeTemplate string
 //go:embed prompts/review.md
 var reviewTemplate string
 
+//go:embed prompts/formatter.md
+var formatterPrompt string // Story 28.5: Haiku-based text reformatter for malformed review-findings.md.
+
 //go:embed prompts/agents/quality.md
 var agentQualityPrompt string
 
@@ -308,6 +311,63 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 		}
 	}
 
+	return outcome, nil
+}
+
+// runFormatterSession runs a Haiku-based formatter session that translates
+// malformed review-findings.md into ### [SEVERITY] blocks (Story 28.5).
+//
+// AllowedTools is restricted to "Read Write" — the formatter physically cannot
+// execute Bash, Edit, Glob, Grep, or any MCP tool (least-privilege defense per
+// design v2.4 + v2.10). The embedded prompt forbids writing the canonical
+// "# No findings" marker or marking [x]; the formatter is a pure translator,
+// not a verdict-maker.
+//
+// On success returns the new ReviewResult after re-parsing review-findings.md
+// via DetermineReviewOutcome (DRY across the critical path: same parser as
+// RealReview). On a non-ExitError Claude crash returns the wrapped error.
+//
+// Lifecycle integration (caller responsibilities):
+//   - Caller increments formatterCallsForTask BEFORE calling and bounds against
+//     cfg.FormatterCallLimit; this function does not enforce the limit.
+//   - Caller calls RecordFormatterCall(success) after this function returns,
+//     where success := newRR.HasCleanMarker == false && len(newRR.Findings) > 0.
+//   - If newRR.HasCleanMarker is true (anomaly — formatter wrote the marker
+//     despite the prompt forbidding it), caller MUST reject the result and
+//     route to a fresh review retry. Accepting it would re-introduce the C-2
+//     capitulation reproduce path through the formatter (defense-in-depth:
+//     prompt-level + runtime-level).
+func runFormatterSession(ctx context.Context, rc RunConfig, currentTaskText string) (ReviewResult, error) {
+	opts := session.Options{
+		Command:                    rc.Cfg.ClaudeCommand,
+		Dir:                        rc.Cfg.ProjectRoot,
+		Prompt:                     formatterPrompt,
+		MaxTurns:                   rc.Cfg.MaxTurns,
+		Model:                      rc.Cfg.DiagnosticModel, // Haiku reuse per AC-4 (no separate cfg.FormatterModel).
+		OutputJSON:                 true,
+		DangerouslySkipPermissions: true,
+		AllowedTools:               "Read Write", // CRITICAL physical restriction (AC-19 — exact equality).
+	}
+
+	start := time.Now()
+	raw, execErr := session.Execute(ctx, opts)
+	elapsed := time.Since(start)
+	if rc.Logger != nil {
+		rc.Logger.SaveSession("formatter", raw, raw.ExitCode, elapsed, 0, 0.0)
+	}
+	if execErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(execErr, &exitErr) {
+			return ReviewResult{}, fmt.Errorf("runner: formatter: execute: %w", execErr)
+		}
+		// ExitError: proceed to file-state check — formatter may have partially written.
+	}
+
+	// Re-parse via DetermineReviewOutcome (same parser as RealReview — DRY on critical path).
+	outcome, outcomeErr := DetermineReviewOutcome(rc.TasksFile, currentTaskText, rc.Cfg.ProjectRoot)
+	if outcomeErr != nil {
+		return ReviewResult{}, fmt.Errorf("runner: formatter: re-parse: %w", outcomeErr)
+	}
 	return outcome, nil
 }
 
@@ -1323,6 +1383,7 @@ func (r *Runner) execute(ctx context.Context) error {
 		// failure to exactly one bucket; mixing them would mask the failure class.
 		reviewSessionFailedCount := 0
 		malformedRetryCount := 0
+		formatterCallsForTask := 0          // Story 28.5: per-task formatter session counter (Malformed pipeline, cells 4/8). Bounded by cfg.FormatterCallLimit.
 		filterToZeroEscalationsForTask := 0 // Story 28.3: per-task filter-to-zero escalation counter (incremented BEFORE diag.Action switch per CRITICAL #1 v2.26)
 		prevFindingsText := ""              // Story 9.3: previous cycle findings for incremental review context
 		prevFindingsHash := ""              // Story 27.2: P3 hallucination detection — hash of previous cycle findings
@@ -2194,14 +2255,104 @@ func (r *Runner) execute(ctx context.Context) error {
 				"findings", fmt.Sprintf("%v", len(rr.Findings) > 0),
 			)
 
-			// Zero parsed findings: distinguish empty file vs unparseable content.
+			// Story 28.5: Malformed pipeline (cells 4/8 — HasUnparsedContent=true).
+			// Formula v2.26 yields Failed=false for these cells, so they bypass the Failed
+			// branch above. Try a formatter session (Haiku, AllowedTools="Read Write")
+			// to translate the free-form review text into ### [SEVERITY] blocks.
+			//   - SUCCESS  (formatter wrote severity blocks)         → update rr, fall through to Dirty path
+			//                                                          (writeFilteredFindings ALWAYS runs per v2.19,
+			//                                                          preserving Epic 9 progressive filter).
+			//   - ANOMALY  (formatter wrote "# No findings" marker)  → reject, fall through to malformed retry
+			//                                                          (defense-in-depth against C-2 reproduce).
+			//   - CANNOT_TRANSLATE / still malformed                 → fall through to malformed retry.
+			//   - CRASH    (non-ExitError)                           → fall through to malformed retry.
+			//   - LIMIT REACHED (formatterCallsForTask >= limit)     → skip formatter, go straight to malformed retry.
+			if rr.HasUnparsedContent {
+				if formatterCallsForTask < r.Cfg.FormatterCallLimit {
+					log.Warn("review malformed; running formatter session",
+						"task", taskText,
+						"formatter_calls", fmt.Sprintf("%d/%d", formatterCallsForTask, r.Cfg.FormatterCallLimit),
+					)
+					formatterCallsForTask++
+					formatterResult, formatterErr := runFormatterSession(ctx, rc, taskText)
+					switch {
+					case formatterErr != nil:
+						log.Warn("formatter session error, falling back to review retry",
+							"err", formatterErr.Error(),
+						)
+						if r.Metrics != nil {
+							r.Metrics.RecordFormatterCall(false)
+						}
+					case formatterResult.HasCleanMarker:
+						// ANOMALY (AC-7 / AC-13 / AC-17): formatter wrote the marker despite prompt forbid.
+						// Reject and route to malformed retry — never accept as clean from a formatter.
+						log.Warn("formatter wrote clean marker (anomaly), rejecting and falling back to review retry",
+							"task", taskText,
+						)
+						if r.Metrics != nil {
+							r.Metrics.RecordFormatterCall(false)
+						}
+					case len(formatterResult.Findings) > 0:
+						// SUCCESS: severity blocks parsed. Replace rr and let the existing Dirty
+						// path (filter pipeline + execute) run on the reformatted findings —
+						// writeFilteredFindings ALWAYS applies (v2.19 anti-pattern guard).
+						log.Info("formatter session produced severity blocks",
+							"task", taskText,
+							"findings_count", fmt.Sprintf("%d", len(formatterResult.Findings)),
+						)
+						if r.Metrics != nil {
+							r.Metrics.RecordFormatterCall(true)
+						}
+						rr = formatterResult
+						rr.HasUnparsedContent = false // explicit reset — Dirty path expects parseable findings.
+					default:
+						// CANNOT_TRANSLATE or still-malformed: formatter failed to extract issues.
+						log.Warn("formatter could not translate; falling back to review retry",
+							"task", taskText,
+						)
+						if r.Metrics != nil {
+							r.Metrics.RecordFormatterCall(false)
+						}
+					}
+				}
+
+				// If still HasUnparsedContent (formatter skipped at limit, crashed, anomaly, or
+				// CANNOT_TRANSLATE), route through malformed retry. SUCCESS reset HasUnparsedContent
+				// to false above, so this branch is skipped on success and Dirty path takes over.
+				if rr.HasUnparsedContent {
+					_ = ClearFindingsFile(r.Cfg.ProjectRoot) // symmetry with 28.4 Failed branch (v2.8 + v2.11).
+					malformedRetryCount++
+					if r.Metrics != nil {
+						r.Metrics.RecordReviewMalformedRetry()
+					}
+					log.Warn("review malformed retry",
+						"task", taskText,
+						"malformed_count", fmt.Sprintf("%d/%d", malformedRetryCount, r.Cfg.ReviewMalformedRetryLimit),
+					)
+					if malformedRetryCount >= r.Cfg.ReviewMalformedRetryLimit {
+						log.Error("review format broken: malformed retry limit reached after formatter",
+							"task", taskText,
+							"limit", fmt.Sprintf("%d", r.Cfg.ReviewMalformedRetryLimit),
+						)
+						if r.Metrics != nil {
+							r.Metrics.RecordError("review_format_broken",
+								fmt.Sprintf("malformed retry limit %d reached after formatter for %q",
+									r.Cfg.ReviewMalformedRetryLimit, taskText))
+							r.Metrics.FinishTask("error", lastKnownSHA)
+						}
+						reviewExhausted = true
+						anyReviewExhausted = true
+						return fmt.Errorf("runner: execute: %w", config.ErrReviewFormatBroken)
+					}
+					skipExecutePhase = true
+					continue // retry review session with a fresh attempt.
+				}
+			}
+
+			// Zero parsed findings without HasUnparsedContent — review session produced an
+			// empty findings file but no marker (legacy edge case; cells 1/3/5/7 are handled
+			// by Clean/Failed branches above). Accept as clean to avoid stalling.
 			if len(rr.Findings) == 0 {
-				// TODO(28.4-28.5): formatter pipeline + malformed retry will be wired here per design v2.4 + v2.20.
-				// Story 28.1 removed the review-resume + capitulation prompt path; the replacement
-				// (formatter session via Haiku, then halt with ErrReviewFormatBroken on retry exhaustion)
-				// lands in Stories 28.4 (malformedRetryCount + halt) and 28.5 (formatter call).
-				// Until then HasUnparsedContent (cells 4/8) falls through to "accept as clean" below.
-				// Empty findings file or unparsed content — accept as clean (legacy behaviour pending 28.4/28.5).
 				log.Info("review returned zero parseable findings, accepting as clean",
 					"task", taskText,
 					"had_unparsed", fmt.Sprintf("%v", rr.HasUnparsedContent),
