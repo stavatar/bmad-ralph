@@ -614,16 +614,23 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 //
 // Flow:
 //  1. callDiagnosticRouter invokes Haiku (RunDiagnostic) to classify the failure.
-//  2. Route on DiagnosticResult.Action:
-//     - "rewrite"    → handleRewrite
-//     - "decompose"  → handleDecompose (AC-D2.5)
-//     - "epic_regen" → handleEpicRegen
-//     - "smoke_test" → handleSmokeTest (D.4 stub)
+//  2. Route on DiagnosticResult.Action — symmetric with handleExhausted (AC-D3.1):
+//     - "continue":     increment DiagnosticContinueCount, return escalationRetry
+//                       (M-1: max 1 continue per task; at limit fall through to handleDecompose).
+//     - "rewrite":      delegate to handleRewrite.
+//     - "prerequisite": delegate to handleEpicRegen.
+//     - "decompose":    delegate to handleDecompose (AC-D2.5).
+//     - "epic_regen":   delegate to handleEpicRegen.
+//     - "smoke_test":   delegate to handleSmokeTest (D.4 stub).
 //  3. Default (unknown or error) → log.Warn + handleDecompose.
 //
 // The default branch logs to expose misconfigured diagnostic.md rubric — silent
 // fallthrough would hide router bugs. decompose is the default fallback because it
 // is the only action with a convergence guarantee (AC-D3.3).
+//
+// D-1 fix (codeLearnPlatform run 2026-04-21): added "continue" and "prerequisite"
+// cases that were silently funneled to default→decompose. Symmetric with
+// handleExhausted; restores enum-switch-completeness invariant.
 //
 // WasRewritten (previously used for routing) is no longer read — kept on the struct
 // for EscalationHistory only (AC-D2.6).
@@ -639,8 +646,17 @@ func (r *Runner) handleSpinning(ctx context.Context, taskEsc *TaskEscalation) (e
 	log.Info("[escalation] spinning diagnostic", "action", diag.Action, "reason", diag.Reason)
 
 	switch diag.Action {
+	case "continue":
+		if taskEsc.DiagnosticContinueCount >= 1 {
+			log.Warn("[escalation] continue limit reached in spinning, forcing decompose")
+			return r.handleDecompose(ctx, taskEsc)
+		}
+		taskEsc.DiagnosticContinueCount++
+		return escalationRetry, nil
 	case "rewrite":
 		return r.handleRewrite(ctx, taskEsc)
+	case "prerequisite":
+		return r.handleEpicRegen(ctx, taskEsc)
 	case "decompose":
 		return r.handleDecompose(ctx, taskEsc)
 	case "epic_regen":

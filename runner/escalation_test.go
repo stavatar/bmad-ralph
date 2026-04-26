@@ -1523,20 +1523,26 @@ func TestHandleRewrite_GathersContext(t *testing.T) {
 }
 
 // TestRunner_HandleSpinning_DiagnosticRouting verifies AC-D2.4: handleSpinning consults
-// RunDiagnostic and routes to the handler matching the verdict. "rewrite" → handleRewrite,
-// "decompose" → handleDecompose, "epic_regen" → handleEpicRegen, "smoke_test" →
-// handleSmokeTest (D.4 real impl; disagreeing verdict returns escalationSkipFindings),
-// unknown → log.Warn + handleDecompose.
+// RunDiagnostic and routes to the handler matching the verdict. Symmetric with
+// handleExhausted (AC-D3.1) — covers all 6 D.3 verdicts plus default fallback:
+// "continue" → escalationRetry (D-1 fix), "rewrite" → handleRewrite,
+// "prerequisite" → handleEpicRegen (D-1 fix), "decompose" → handleDecompose,
+// "epic_regen" → handleEpicRegen, "smoke_test" → handleSmokeTest (D.4 real impl;
+// disagreeing verdict returns escalationSkipFindings), unknown → log.Warn +
+// handleDecompose.
 //
 // Uses DecomposeTaskFn / InsertSubtasksFn / CrossModelSmokeTestFn injection to stay off
 // real Haiku / Opus and file I/O. Also injects ReplaceTaskByLineFn + RewriteTaskFn for
-// the "rewrite" case and RegenEpicFn for the "epic_regen" case.
+// the "rewrite" case and RegenEpicFn for the "epic_regen" / "prerequisite" cases.
 func TestRunner_HandleSpinning_DiagnosticRouting(t *testing.T) {
 	tests := []struct {
 		name       string
 		verdict    string
 		wantAction escalationAction
 	}{
+		// D-1 fix: continue and prerequisite were missing — funneled to default→decompose.
+		{name: "continue verdict routes to escalationRetry", verdict: "continue", wantAction: escalationRetry},
+		{name: "prerequisite verdict routes to handleEpicRegen", verdict: "prerequisite", wantAction: escalationEpicRegen},
 		{name: "decompose verdict routes to handleDecompose", verdict: "decompose", wantAction: escalationRetry},
 		{name: "rewrite verdict routes to handleRewrite", verdict: "rewrite", wantAction: escalationRewrite},
 		{name: "epic_regen verdict routes to handleEpicRegen", verdict: "epic_regen", wantAction: escalationEpicRegen},
@@ -1609,6 +1615,17 @@ func TestRunner_HandleSpinning_DiagnosticRouting(t *testing.T) {
 
 			// Assert the RIGHT handler ran for each verdict.
 			switch tc.verdict {
+			case "continue":
+				// D-1 fix: continue increments DiagnosticContinueCount and returns
+				// escalationRetry without invoking any handler. Verify no other
+				// handler was called.
+				if decomposeCalls != 0 || insertCalls != 0 || rewriteCalls != 0 || regenCalls != 0 || smokeCalls != 0 {
+					t.Errorf("continue verdict invoked a handler: decompose=%d insert=%d rewrite=%d regen=%d smoke=%d",
+						decomposeCalls, insertCalls, rewriteCalls, regenCalls, smokeCalls)
+				}
+				if te.DiagnosticContinueCount != 1 {
+					t.Errorf("DiagnosticContinueCount = %d, want 1 (incremented by continue branch)", te.DiagnosticContinueCount)
+				}
 			case "decompose", "mystery_verdict":
 				if decomposeCalls != 1 {
 					t.Errorf("DecomposeTaskFn calls = %d, want 1 for verdict %q", decomposeCalls, tc.verdict)
@@ -1620,7 +1637,8 @@ func TestRunner_HandleSpinning_DiagnosticRouting(t *testing.T) {
 				if rewriteCalls != 1 {
 					t.Errorf("RewriteTaskFn calls = %d, want 1 for verdict %q", rewriteCalls, tc.verdict)
 				}
-			case "epic_regen":
+			case "prerequisite", "epic_regen":
+				// D-1 fix: prerequisite delegates to handleEpicRegen, symmetric with handleExhausted.
 				if regenCalls != 1 {
 					t.Errorf("RegenEpicFn calls = %d, want 1 for verdict %q", regenCalls, tc.verdict)
 				}
@@ -1630,6 +1648,69 @@ func TestRunner_HandleSpinning_DiagnosticRouting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRunner_HandleSpinning_DiagnosticContinue_LimitReached verifies D-1 fix
+// continue-limit symmetry with handleExhausted: when DiagnosticContinueCount >= 1
+// and verdict is "continue", handleSpinning forces decompose instead of
+// re-incrementing the counter (M-1 limit, AC-D3.1).
+func TestRunner_HandleSpinning_DiagnosticContinue_LimitReached(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] some task\n"), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+
+	var (
+		decomposeCalls int
+		insertCalls    int
+	)
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:           tmpDir,
+			MaxDecomposeDepth:     3,
+			DecomposeBranchFactor: 4,
+		},
+		TasksFile: tasksFile,
+		Git:       nopGitClient{},
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+			return &DiagnosticResult{Action: "continue", Reason: "still making progress"}, nil
+		},
+		DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+			decomposeCalls++
+			return []Subtask{{Text: "a", AC: []string{"x"}}, {Text: "b", AC: []string{"y"}}}, nil
+		},
+		InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error {
+			insertCalls++
+			return nil
+		},
+	}
+
+	te := &TaskEscalation{
+		CurrentTaskText:         "some task",
+		CurrentTaskLineNum:      1,
+		CurrentTaskDepth:        0,
+		DiagnosticContinueCount: 1, // already at the limit
+	}
+	action, err := r.handleSpinning(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleSpinning returned error: %v", err)
+	}
+	// At the limit, continue verdict falls through to handleDecompose → escalationRetry.
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (handleDecompose success)", action)
+	}
+	// DiagnosticContinueCount must NOT increment past the limit.
+	if te.DiagnosticContinueCount != 1 {
+		t.Errorf("DiagnosticContinueCount = %d, want 1 (not incremented past limit)", te.DiagnosticContinueCount)
+	}
+	// handleDecompose must have been invoked.
+	if decomposeCalls != 1 {
+		t.Errorf("DecomposeTaskFn calls = %d, want 1 (forced decompose at continue limit)", decomposeCalls)
+	}
+	if insertCalls != 1 {
+		t.Errorf("InsertSubtasksFn calls = %d, want 1", insertCalls)
 	}
 }
 
