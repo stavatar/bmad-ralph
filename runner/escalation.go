@@ -133,6 +133,7 @@ type TaskEscalation struct {
 	DiagnosticDone          bool             `json:"diagnostic_done"`
 	DiagnosticContinueCount int              `json:"diagnostic_continue_count"`
 	EnvFixCount             int              `json:"env_fix_count"`
+	EnvFixStashRef          string           `json:"env_fix_stash_ref,omitempty"` // Story 29-4 (E-1b): stash ref ("stash@{0}") set by envRecovery before fix-task; consumed by StashPop on the next iteration of the original task. Persisted because the value must survive the fix-task iteration in between (a separate taskEsc) and crash recovery is best-effort: on restart, if the stash no longer exists (manual `git stash drop` or auto-cleanup), StashPop is a no-op-with-error and we continue gracefully.
 	BlockerReason           string           `json:"-"`
 	OriginalTaskBackup      string           `json:"-"`
 	CurrentTaskText         string           `json:"-"` // current task text for RewriteParams (set when task starts)
@@ -1870,6 +1871,26 @@ func (r *Runner) envRecovery(ctx context.Context, issue EnvIssue, taskEsc *TaskE
 	if genErr != nil {
 		log.Warn("env fix task generation failed", "error", genErr.Error(), "category", issue.Category)
 		return false
+	}
+
+	// Story 29-4 (E-1b): stash dirty worktree before env-fix-task insertion.
+	// Keeps the fix-task running on a clean worktree, preventing it from merging
+	// in-flight changes into the env-setup commit. Best-effort — on stash error
+	// we log and continue: typical fix-task (e.g. `pnpm install`) still works.
+	// nil-Git guard: existing unit tests construct Runner without a Git client,
+	// expecting envRecovery's pre-Stash logic to still work. Without the guard
+	// these tests would crash on nil-pointer dereference.
+	if r.Git != nil {
+		stashMsg := fmt.Sprintf("ralph env-fix: %s", TaskHash(taskText))
+		stashRef, stashErr := r.Git.Stash(ctx, stashMsg)
+		if stashErr != nil {
+			log.Warn("env recovery stash failed", "error", stashErr.Error(), "task", taskText)
+		} else {
+			taskEsc.EnvFixStashRef = stashRef
+			if stashRef != "" {
+				log.Info("env recovery worktree stashed", "ref", stashRef, "msg", stashMsg)
+			}
+		}
 	}
 
 	if insertErr := InsertTaskBefore(r.TasksFile, taskText, fixTaskText); insertErr != nil {

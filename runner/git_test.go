@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bmad-ralph/bmad-ralph/config"
 )
 
 // runGit executes a git command in dir with deterministic author/committer env vars.
@@ -643,5 +645,145 @@ func TestExecGitClient_DiffStats_BinaryFile(t *testing.T) {
 	}
 	if len(stats.Packages) != 1 || stats.Packages[0] != "." {
 		t.Errorf("Packages = %v, want [\".\"]", stats.Packages)
+	}
+}
+
+// --- Story 29-4 (E-1b): git stash/pop tests ---
+
+// TestExecGitClient_Stash_DirtyWorktree_CreatesStash verifies that Stash on a
+// dirty worktree creates a stash entry and clears the worktree (AC-8 #1).
+func TestExecGitClient_Stash_DirtyWorktree_CreatesStash(t *testing.T) {
+	dir := initGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "draft.js"), []byte("partial\n"), 0o644); err != nil {
+		t.Fatalf("write draft.js: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+
+	client := &ExecGitClient{Dir: dir}
+	ref, err := client.Stash(context.Background(), "test stash")
+	if err != nil {
+		t.Fatalf("Stash: %v", err)
+	}
+	if ref != "stash@{0}" {
+		t.Errorf("ref = %q, want %q", ref, "stash@{0}")
+	}
+	if list := runGit(t, dir, "stash", "list"); !strings.Contains(list, "test stash") {
+		t.Errorf("stash list missing 'test stash': %q", list)
+	}
+	if status := runGit(t, dir, "status", "--porcelain"); status != "" {
+		t.Errorf("worktree should be clean after stash, got: %q", status)
+	}
+}
+
+// TestExecGitClient_Stash_CleanWorktree_NoOp verifies that Stash on a clean
+// worktree returns ("", nil) without creating a stash entry (AC-8 #2).
+func TestExecGitClient_Stash_CleanWorktree_NoOp(t *testing.T) {
+	dir := initGitRepo(t)
+	client := &ExecGitClient{Dir: dir}
+	ref, err := client.Stash(context.Background(), "test")
+	if err != nil {
+		t.Fatalf("Stash: %v", err)
+	}
+	if ref != "" {
+		t.Errorf("ref = %q, want \"\" (no-op on clean worktree)", ref)
+	}
+	if list := runGit(t, dir, "stash", "list"); list != "" {
+		t.Errorf("stash list should be empty after no-op, got: %q", list)
+	}
+}
+
+// TestExecGitClient_StashPop_RestoresWorktree verifies that StashPop restores
+// previously stashed changes (AC-8 #3).
+func TestExecGitClient_StashPop_RestoresWorktree(t *testing.T) {
+	dir := initGitRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatalf("modify README: %v", err)
+	}
+	client := &ExecGitClient{Dir: dir}
+	ref, err := client.Stash(context.Background(), "test stash")
+	if err != nil {
+		t.Fatalf("Stash: %v", err)
+	}
+	if status := runGit(t, dir, "status", "--porcelain"); status != "" {
+		t.Fatalf("worktree should be clean after stash, got: %q", status)
+	}
+
+	if err := client.StashPop(context.Background(), ref); err != nil {
+		t.Fatalf("StashPop: %v", err)
+	}
+	data, readErr := os.ReadFile(filepath.Join(dir, "README.md"))
+	if readErr != nil {
+		t.Fatalf("read README: %v", readErr)
+	}
+	// Tolerate CRLF on Windows — git auto-converts LF on checkout under default
+	// core.autocrlf settings (`.claude/rules/wsl-ntfs.md`).
+	got := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if got != "changed\n" {
+		t.Errorf("README content = %q, want %q", got, "changed\n")
+	}
+	if list := runGit(t, dir, "stash", "list"); list != "" {
+		t.Errorf("stash list should be empty after pop, got: %q", list)
+	}
+}
+
+// TestExecGitClient_StashPop_Conflict_ReturnsSentinel verifies that a 3-way
+// merge conflict during pop returns config.ErrStashPopConflict (AC-8 #4 — main
+// regression test for sentinel-based control flow).
+//
+// Setup creates a true 3-way conflict: commit Z, stash modification A,
+// commit B over Z, then pop A onto B — git produces "CONFLICT" / "Merge conflict"
+// markers that StashPop detects.
+func TestExecGitClient_StashPop_Conflict_ReturnsSentinel(t *testing.T) {
+	dir := initGitRepo(t)
+	target := filepath.Join(dir, "conflict.txt")
+
+	// Initial commit Z (tracked file).
+	if err := os.WriteFile(target, []byte("Z\n"), 0o644); err != nil {
+		t.Fatalf("write Z: %v", err)
+	}
+	runGit(t, dir, "add", "conflict.txt")
+	runGit(t, dir, "commit", "-m", "Z")
+
+	// Modify to A and stash.
+	if err := os.WriteFile(target, []byte("A\n"), 0o644); err != nil {
+		t.Fatalf("write A: %v", err)
+	}
+	client := &ExecGitClient{Dir: dir}
+	ref, err := client.Stash(context.Background(), "stash A")
+	if err != nil {
+		t.Fatalf("Stash: %v", err)
+	}
+
+	// Commit B over Z (different change to same line) → 3-way conflict on pop.
+	if err := os.WriteFile(target, []byte("B\n"), 0o644); err != nil {
+		t.Fatalf("write B: %v", err)
+	}
+	runGit(t, dir, "add", "conflict.txt")
+	runGit(t, dir, "commit", "-m", "B")
+
+	popErr := client.StashPop(context.Background(), ref)
+	if popErr == nil {
+		t.Fatal("StashPop: want error on conflict, got nil")
+	}
+	if !errors.Is(popErr, config.ErrStashPopConflict) {
+		t.Errorf("error %v, want errors.Is(config.ErrStashPopConflict)", popErr)
+	}
+	if !strings.Contains(popErr.Error(), "git stash pop") {
+		t.Errorf("error %q missing 'git stash pop' prefix", popErr.Error())
+	}
+}
+
+// TestExecGitClient_StashPop_EmptyRef_NoOp verifies that StashPop with empty
+// ref is a no-op without invoking git (AC-8 #5).
+func TestExecGitClient_StashPop_EmptyRef_NoOp(t *testing.T) {
+	dir := initGitRepo(t)
+	client := &ExecGitClient{Dir: dir}
+	if err := client.StashPop(context.Background(), ""); err != nil {
+		t.Errorf("StashPop(empty ref): want nil, got %v", err)
+	}
+	if list := runGit(t, dir, "stash", "list"); list != "" {
+		t.Errorf("stash list should be empty: %q", list)
 	}
 }

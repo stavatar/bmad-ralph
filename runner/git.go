@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/bmad-ralph/bmad-ralph/config"
 )
 
 // GitClient abstracts git operations for the runner.
@@ -23,6 +25,9 @@ type GitClient interface {
 	DirtyFiles(ctx context.Context) ([]string, error)
 	AutoCommit(ctx context.Context, taskHash string) error
 	EnsureTaskMarker(ctx context.Context, taskHash string) error
+	// Story 29-4 (E-1b): stash dirty worktree before env-fix-task; pop after fix-task commit.
+	Stash(ctx context.Context, message string) (stashRef string, err error)
+	StashPop(ctx context.Context, stashRef string) error
 }
 
 // Sentinel errors for git health check failures.
@@ -264,4 +269,71 @@ func (e *ExecGitClient) LogOneline(ctx context.Context, n int) ([]string, error)
 		return nil, nil
 	}
 	return lines, nil
+}
+
+// Stash saves dirty worktree state to git stash with a marker message.
+// Story 29-4 (E-1b): used before env-fix-task insertion to keep fix-task
+// running on a clean worktree.
+//
+// Behavior:
+//   - If `git status --porcelain` is empty (clean worktree), returns ("", nil) — no-op.
+//   - Otherwise, runs `git stash push -m <message> --include-untracked`.
+//   - Returns "stash@{0}" on success — a fresh stash always sits at the top of the stack.
+//     Note: ralph is single-process; concurrent runs would race on this index but that
+//     is out of scope here.
+//   - On error, returns "" and a wrapped error.
+//
+// The --include-untracked flag ensures untracked files (e.g., new files Claude
+// just created) are also stashed — without this they would conflict with the
+// fix-task or remain in the worktree as garbage.
+func (e *ExecGitClient) Stash(ctx context.Context, message string) (string, error) {
+	statusCmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
+	statusCmd.Dir = e.Dir
+	out, err := statusCmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("runner: git stash: status: %w", err)
+	}
+	if len(strings.TrimSpace(string(out))) == 0 {
+		return "", nil // clean worktree — no-op
+	}
+
+	pushCmd := exec.CommandContext(ctx, "git", "stash", "push", "-m", message, "--include-untracked")
+	pushCmd.Dir = e.Dir
+	if _, err := pushCmd.Output(); err != nil {
+		return "", fmt.Errorf("runner: git stash: push: %w", err)
+	}
+
+	// A fresh stash always sits at index 0 in the stash stack.
+	return "stash@{0}", nil
+}
+
+// StashPop restores a stashed worktree state via `git stash pop <stashRef>`.
+// Story 29-4 (E-1b): used after env-fix-task commit to restore in-flight
+// changes that were stashed before the fix-task ran.
+//
+// Behavior:
+//   - If stashRef is empty (no stash was made), returns nil — no-op.
+//   - Otherwise, runs `git stash pop <stashRef>`.
+//   - On merge conflict (stashed changes conflict with current worktree),
+//     returns config.ErrStashPopConflict (wrapped via %w — caller halts task).
+//   - On other errors, returns wrapped error.
+//
+// Detection of merge conflict: `git stash pop` exits non-zero with stderr
+// containing "CONFLICT" or "Merge conflict" markers. Implementation detects
+// via CombinedOutput substring match — robust across git versions.
+func (e *ExecGitClient) StashPop(ctx context.Context, stashRef string) error {
+	if stashRef == "" {
+		return nil // no stash made, no-op
+	}
+	cmd := exec.CommandContext(ctx, "git", "stash", "pop", stashRef)
+	cmd.Dir = e.Dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	combined := string(out)
+	if strings.Contains(combined, "CONFLICT") || strings.Contains(combined, "Merge conflict") {
+		return fmt.Errorf("runner: git stash pop: %w: %s", config.ErrStashPopConflict, strings.TrimSpace(combined))
+	}
+	return fmt.Errorf("runner: git stash pop: %w", err)
 }

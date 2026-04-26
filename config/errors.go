@@ -15,6 +15,11 @@ var (
 	// ErrFilterToZeroLimitReached — filter-to-zero escalation limit reached (design v2.17).
 	ErrReviewFormatBroken       = errors.New("review format broken: malformed retry limit reached")
 	ErrFilterToZeroLimitReached = errors.New("filter-to-zero escalation limit reached")
+	// Story 29-4 (E-1b) — env-fix git stash/pop infrastructure.
+	// ErrStashPopConflict signals that `git stash pop` failed with a merge conflict
+	// when restoring the worktree state stashed before an env-fix-task. Caller
+	// (runner.Execute) halts the original task — manual intervention required.
+	ErrStashPopConflict = errors.New("git stash pop: merge conflict — original task halted")
 )
 
 // ExitCodeError represents a Claude CLI exit with a specific code.

@@ -419,6 +419,7 @@ func runFormatterSession(ctx context.Context, rc RunConfig, currentTaskText stri
 	return outcome, nil
 }
 
+
 // DetermineReviewOutcome computes ReviewResult from file state after a review session.
 // Story 28.1 rewrote the order-of-checks: the canonical clean marker "# No findings"
 // is recognised FIRST (before parsing severity blocks), and the Failed formula was
@@ -1428,11 +1429,44 @@ func (r *Runner) execute(ctx context.Context) error {
 			taskEsc.DiagnosticDone = prev.DiagnosticDone
 			taskEsc.DiagnosticContinueCount = prev.DiagnosticContinueCount
 			taskEsc.EscalationHistory = prev.EscalationHistory
+			taskEsc.EnvFixStashRef = prev.EnvFixStashRef // Story 29-4 (E-1b): restore stash ref so StashPop runs on this iteration.
 			log.Info("escalation state recovered",
 				"task", taskText,
 				"was_rewritten", fmt.Sprintf("%v", prev.WasRewritten),
 				"error_injection_retries", fmt.Sprintf("%d", prev.ErrorInjectionRetries),
 			)
+		}
+
+		// Story 29-4 (E-1b): if a stash was made on a previous iteration before
+		// inserting an env-fix-task, pop it now that we are back on the original
+		// task. This restores the in-flight changes that were stashed before the
+		// fix-task ran. Errors are handled per AC-7:
+		//   - ErrStashPopConflict → halt the task (manual resolution required).
+		//   - Other errors → log warning and continue (the stash may have been
+		//     manually dropped between runs).
+		if taskEsc.EnvFixStashRef != "" {
+			popErr := r.Git.StashPop(ctx, taskEsc.EnvFixStashRef)
+			if errors.Is(popErr, config.ErrStashPopConflict) {
+				log.Error("env recovery stash pop conflict — original task halted",
+					"ref", taskEsc.EnvFixStashRef,
+					"task", taskText,
+				)
+				taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+					StepName: "ENV_RECOVERY", Action: "stash-pop-halt", Result: "merge conflict",
+				})
+				r.persistEscalation(TaskHash(taskText), &taskEsc)
+				if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
+					return haltErr
+				}
+				return fmt.Errorf("runner: env-fix stash pop conflict: %w", popErr)
+			}
+			if popErr != nil {
+				log.Warn("env recovery stash pop failed", "ref", taskEsc.EnvFixStashRef, "error", popErr.Error())
+			} else {
+				log.Info("env recovery worktree restored", "ref", taskEsc.EnvFixStashRef)
+			}
+			taskEsc.EnvFixStashRef = ""
+			r.persistEscalation(TaskHash(taskText), &taskEsc)
 		}
 
 		// Pre-flight check: if a [task:<hash>] commit exists and no findings,

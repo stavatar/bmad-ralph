@@ -1006,6 +1006,8 @@ func (nopGitClient) LogOneline(_ context.Context, _ int) ([]string, error) { ret
 func (nopGitClient) DirtyFiles(_ context.Context) ([]string, error)        { return nil, nil }
 func (nopGitClient) AutoCommit(_ context.Context, _ string) error          { return nil }
 func (nopGitClient) EnsureTaskMarker(_ context.Context, _ string) error    { return nil }
+func (nopGitClient) Stash(_ context.Context, _ string) (string, error)     { return "", nil }
+func (nopGitClient) StashPop(_ context.Context, _ string) error            { return nil }
 
 // --- RunOnce ScanTasks error ---
 

@@ -31,6 +31,15 @@ type MockGitClient struct {
 	LogOnelineCount   int // tracks LogOneline calls
 	DirtyFilesCount   int // tracks DirtyFiles calls
 	AutoCommitCount   int // tracks AutoCommit calls
+
+	// Story 29-4 (E-1b): git stash/pop infrastructure for env-fix.
+	StashRefs      []string // sequence of stash refs to return
+	StashErrors    []error  // sequence of errors for Stash (parallel to StashRefs)
+	StashMessages  []string // tracks Stash message arguments (for assertion)
+	StashCount     int      // tracks Stash calls
+	StashPopErrors []error  // sequence of errors for StashPop
+	StashPopRefs   []string // tracks StashPop ref arguments
+	StashPopCount  int      // tracks StashPop calls
 }
 
 // HealthCheck returns the next error from HealthCheckErrors sequence.
@@ -133,4 +142,35 @@ func (m *MockGitClient) DiffStats(_ context.Context, _, _ string) (*runner.DiffS
 		return m.DiffStatsResults[idx], nil
 	}
 	return m.DiffStatsResults[len(m.DiffStatsResults)-1], nil
+}
+
+// Stash returns the next ref/error from sequences. Tracks call count and message.
+// Story 29-4 (E-1b). Zero-value slices yield ("", nil) — clean-worktree behavior,
+// which preserves backwards compat with existing tests that do not configure Stash.
+func (m *MockGitClient) Stash(_ context.Context, message string) (string, error) {
+	idx := m.StashCount
+	m.StashCount++
+	m.StashMessages = append(m.StashMessages, message)
+	if idx < len(m.StashErrors) && m.StashErrors[idx] != nil {
+		return "", m.StashErrors[idx]
+	}
+	if len(m.StashRefs) == 0 {
+		return "", nil // unconfigured: clean worktree behavior
+	}
+	if idx < len(m.StashRefs) {
+		return m.StashRefs[idx], nil
+	}
+	return m.StashRefs[len(m.StashRefs)-1], nil
+}
+
+// StashPop returns the next error from StashPopErrors sequence. Tracks call count and ref.
+// Story 29-4 (E-1b). Empty stashRef is a no-op (mirrors ExecGitClient behavior).
+func (m *MockGitClient) StashPop(_ context.Context, stashRef string) error {
+	idx := m.StashPopCount
+	m.StashPopCount++
+	m.StashPopRefs = append(m.StashPopRefs, stashRef)
+	if idx < len(m.StashPopErrors) {
+		return m.StashPopErrors[idx]
+	}
+	return nil
 }
