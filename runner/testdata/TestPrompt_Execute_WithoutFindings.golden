@@ -71,6 +71,10 @@ If environment problem cannot be auto-fixed (missing secret, external service do
 Examples: `[ENV_BLOCKED: DATABASE_URL env var not set]`, `[ENV_BLOCKED: redis on port 6379 not responding]`
 Then stop immediately. Do NOT attempt to fix the issue yourself.
 
+These ENV_SETUP/ENV_BLOCKED signals apply to any stack/language/tool — Node.js, Python, Go, Rust, JVM, Ruby, .NET, mobile (iOS/Android), cloud CLIs (AWS/GCP/Azure), databases, Docker, Kubernetes, etc.
+
+Do not try to work around environment issues by modifying code, mocking dependencies, or skipping tests — emit the signal instead.
+
 If a reviewer finding is already addressed or invalid (false positive):
 ```
 [FINDINGS_INVALID: id=<N> reason=<brief explanation>]

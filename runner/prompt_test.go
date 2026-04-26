@@ -1566,3 +1566,86 @@ func TestPrompt_Execute_EnvVsBlockerDistinction(t *testing.T) {
 		t.Error("execute prompt missing BLOCKER usage constraint")
 	}
 }
+
+// --- Story 29-2 (E-2a): stack-agnostic ENV_SETUP/ENV_BLOCKED conventions ---
+
+// TestPrompt_Execute_StackAgnosticInstruction verifies that the execute prompt
+// mentions at least 5 distinct stacks (Story 29-2 / E-2a AC-9). Counter-style
+// assertion is robust to minor rewraps and individual stack omissions.
+func TestPrompt_Execute_StackAgnosticInstruction(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	// Story 29-2 (E-2a): explicit stack-agnostic instruction.
+	stacks := []string{"Node.js", "Python", "Go", "Rust", "JVM", "Ruby", ".NET", "iOS/Android", "AWS", "GCP", "Azure", "Docker", "Kubernetes"}
+	found := 0
+	for _, s := range stacks {
+		if strings.Contains(got, s) {
+			found++
+		}
+	}
+	if found < 5 {
+		t.Errorf("execute prompt must mention at least 5 stacks (Story 29-2 E-2a), found %d in %v", found, stacks)
+	}
+}
+
+// TestPrompt_Execute_HasStackAgnosticPhrase verifies the canonical
+// "any stack/language/tool" phrase is present (Story 29-2 / E-2a AC-10).
+// Case-insensitive: accepts "any" or "ANY" capitalisation.
+func TestPrompt_Execute_HasStackAgnosticPhrase(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	// Story 29-2 (E-2a): canonical stack-agnostic phrase.
+	if !strings.Contains(got, "any stack/language/tool") &&
+		!strings.Contains(got, "ANY stack/language/tool") {
+		t.Errorf("execute prompt missing 'any stack/language/tool' canonical phrase (Story 29-2 E-2a)")
+	}
+}
+
+// TestPrompt_Execute_NoWorkaroundInstruction verifies the explicit prohibition
+// against working around env issues by code modification (Story 29-2 / E-2a
+// AC-11). Two substrings — the prohibition opener and a concrete example —
+// ensure the prohibition is concrete and unambiguous.
+func TestPrompt_Execute_NoWorkaroundInstruction(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := executeReplacements()
+
+	got, err := config.AssemblePrompt(executeTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt error: %v", err)
+	}
+
+	// Story 29-2 (E-2a): explicit prohibition of code workarounds for env issues.
+	if !strings.Contains(got, "Do not try to work around") {
+		t.Errorf("execute prompt missing 'Do not try to work around' prohibition (Story 29-2 E-2a)")
+	}
+	if !strings.Contains(got, "modifying code") {
+		t.Errorf("execute prompt missing 'modifying code' workaround callout (Story 29-2 E-2a)")
+	}
+}
+
+// TestPrompt_Execute_EnvSizeGuard protects against template-size drift
+// (Story 29-2 / E-2a AC-12). Upper bound 15 KB protects against runaway
+// drift; lower 2 KB sanity floor protects against accidental embed-collapse.
+func TestPrompt_Execute_EnvSizeGuard(t *testing.T) {
+	const maxSize = 15 * 1024 // 15 KB
+	if size := len(executeTemplate); size > maxSize {
+		t.Errorf("executeTemplate size %d bytes exceeds %d byte budget (Story 29-2 E-2a)", size, maxSize)
+	}
+	// Sanity floor — protect against accidental template-collapse (e.g. embed broken).
+	const minSize = 2 * 1024 // 2 KB
+	if size := len(executeTemplate); size < minSize {
+		t.Errorf("executeTemplate size %d bytes suspiciously small (< %d byte sanity floor)", size, minSize)
+	}
+}
