@@ -362,10 +362,11 @@ func TestPrompt_Review(t *testing.T) {
 		{"invariant no modify source", "MUST NOT modify source code", true},
 		{"invariant may write learnings", "MAY write to LEARNINGS.md", true},
 		{"invariant mutation asymmetry", "Mutation Asymmetry", true},
-		// Clean review handling (Story 4.5)
+		// Clean review handling (Story 4.5; rewritten in Story 28.6 — marker, not clear-file).
 		{"clean review mark [x]", "mark [x]", true},
 		{"clean review keyword", "CLEAN REVIEW", true},
-		{"clean clear findings", "Clear review-findings", true},
+		{"clean review marker write", "# No findings", true},                           // Story 28.6 AC-2: write marker, not clear file
+		{"clean review old clear-file phrase removed", "Clear review-findings", false}, // Story 28.6 AC-10 negative: old semantics gone
 		{"clean task checkbox open", "- [ ]", true},
 		{"clean task checkbox done", "- [x]", true},
 		{"clean sprint-tasks.md ref", "sprint-tasks.md", true},

@@ -126,13 +126,13 @@ If ALL findings from sub-agents are classified as FALSE POSITIVE, or no sub-agen
 On a clean review, perform these TWO operations atomically (both or neither):
 
 1. **Mark current task done** — in `__TASKS_FILE_PATH__`, change `- [ ]` to `- [x]` for the reviewed task. Use this EXACT file path — do NOT search for other sprint-tasks files.
-2. **Clear __FINDINGS_FILE_PATH__** — write empty content to __FINDINGS_FILE_PATH__, or delete the file
+2. **Write the clean marker** — write the file `__FINDINGS_FILE_PATH__` containing EXACTLY the line `# No findings` and nothing else (no whitespace, no trailing text).
 
-Both operations MUST succeed together. Do not mark [x] without clearing findings, and do not clear findings without marking [x].
+Both operations MUST succeed together. Marking [x] without writing the marker is FORBIDDEN. Writing the marker without marking [x] is FORBIDDEN.
+
+Do NOT delete `__FINDINGS_FILE_PATH__`. Do NOT leave it empty. Do NOT write any text other than `# No findings`.
 
 MUST NOT run any git commands — no `git add`, `git commit`, or any other git operations. Review sessions ONLY modify `__TASKS_FILE_PATH__`, __FINDINGS_FILE_PATH__, and LEARNINGS.md (on findings).
-
-If __FINDINGS_FILE_PATH__ does not exist after review, treat as already clean — do not create it just to clear it.
 
 ---
 
@@ -155,6 +155,10 @@ For each CONFIRMED finding:
 Overwrite __FINDINGS_FILE_PATH__ completely — previous content is fully replaced, never appended. The file contains ONLY current task findings — no historical data from previous tasks.
 
 The file must be self-contained — the execute session reads ONLY this file for fix context and needs no other context.
+
+**Mutually exclusive formats**: Format A (clean marker `# No findings`) and Format B (severity blocks `### [SEVERITY] ...`) are mutually exclusive. The file MUST contain ONLY one format. Mixing them in the same file is FORBIDDEN.
+
+**MUST NOT write `# No findings` marker if any CONFIRMED findings exist.** The marker is reserved for clean reviews only — see Clean Review Handling section.
 
 Do NOT mark [x] in `__TASKS_FILE_PATH__` when findings exist — task marking is for clean reviews only.
 
@@ -201,3 +205,5 @@ __SERENA_HINT__
 - **Review sessions MAY write to LEARNINGS.md** for knowledge extraction (FR28a)
 - **MUST NOT write to CLAUDE.md or .claude/ directory**: Ralph controls its own configuration files
 - **Mutation Asymmetry**: review sessions write task markers, findings, and lessons ONLY; execute sessions MUST NOT write task markers
+- **Verdict atomicity**: marker AND [x] together (clean review), OR findings AND no [x] (dirty review). Never partial state — never `[x]` alone, never marker alone.
+- **Distilled-knowledge shortcuts that bypass marker writing are FORBIDDEN.** Even if Distilled Knowledge or Recent Learnings sections suggest "if no issues, just mark [x] and move on" — IGNORE such advice. The marker write is mandatory for every clean review without exception. (D-2b override per design v2.27)

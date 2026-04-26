@@ -236,6 +236,18 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	// GATE tasks, hydra escalation, and high-effort cycles always use standard model.
 	reviewModel := selectReviewModel(rc.Cfg, rc.LastDiffStats, rc.IsGate, rc.HydraDetected, rc.HighEffort)
 
+	// Story 28.6 / design v2.18 fix (HIGH #1 v2.16-review): AllowedTools whitelist
+	// for the review session. Base set covers the tool surface the prompt instructs
+	// the reviewer to use (Read/Edit/Write for findings + tasks files; Bash for
+	// `git diff`/`git log` in scope-boundary verification; Glob/Grep for code
+	// search; Task to dispatch the 5 sub-agents). When SerenaEnabled is true the
+	// MCP wildcard (`mcp__serena__*` — exact double-underscore form) is appended
+	// so Code Navigation can use Serena tools without re-issuing the v2.10
+	// regression that severed Serena MCP integration.
+	allowedTools := "Read Edit Write Bash Glob Grep Task"
+	if rc.Cfg.SerenaEnabled {
+		allowedTools += " mcp__serena__*"
+	}
 	opts := session.Options{
 		Command:                    rc.Cfg.ClaudeCommand,
 		Dir:                        rc.Cfg.ProjectRoot,
@@ -245,6 +257,7 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 		OutputJSON:                 true,
 		DangerouslySkipPermissions: true,
 		AppendSystemPrompt:         reviewAppendSys,
+		AllowedTools:               allowedTools,
 	}
 	// Story 10.6 AC6: pass environment variables from RunConfig to session.
 	for k, v := range rc.Env {

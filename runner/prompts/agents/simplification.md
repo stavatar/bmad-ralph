@@ -33,3 +33,22 @@ Do NOT report findings in these areas — they are handled by dedicated agents:
 3. Classify each finding by severity: HIGH (significant complexity), MED (moderate verbosity), or LOW (minor style improvement).
 4. Include `- **Агент**: simplification` in every finding you report.
 5. If the code is already clean and concise, explicitly state: "No simplification findings."
+## Constraints
+
+You MUST NOT write to any file (review-findings.md, sprint-tasks.md, LEARNINGS.md, or any other). Return findings via Task tool result only. Writes are reserved for the main reviewer.
+
+You MUST NOT call any of the following MCP tools:
+- `mcp__serena__write_memory`
+- `mcp__serena__replace_symbol_body`
+- `mcp__serena__insert_after_symbol`
+- `mcp__serena__insert_before_symbol`
+- `mcp__serena__safe_delete_symbol`
+- `mcp__serena__edit_memory`
+- `mcp__serena__delete_memory`
+- `mcp__serena__rename_memory`
+- `mcp__serena__rename_symbol`
+- `mcp__serena__replace_content`
+
+Or any other `mcp__serena__*` write/edit operation.
+
+Read-only Serena operations are allowed (`mcp__serena__find_symbol`, `mcp__serena__get_symbols_overview`, `mcp__serena__find_referencing_symbols`, `mcp__serena__list_memories`, `mcp__serena__read_memory`).

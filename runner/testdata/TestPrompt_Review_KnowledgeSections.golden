@@ -78,6 +78,28 @@ Do NOT report findings in these areas — they are handled by dedicated agents:
 4. Include `- **Агент**: quality` in every finding you report.
 5. If you find no issues in your scope, explicitly state: "No quality findings."
 
+---
+
+## Constraints
+
+You MUST NOT write to any file (review-findings.md, sprint-tasks.md, LEARNINGS.md, or any other). Return findings via Task tool result only. Writes are reserved for the main reviewer.
+
+You MUST NOT call any of the following MCP tools:
+- `mcp__serena__write_memory`
+- `mcp__serena__replace_symbol_body`
+- `mcp__serena__insert_after_symbol`
+- `mcp__serena__insert_before_symbol`
+- `mcp__serena__safe_delete_symbol`
+- `mcp__serena__edit_memory`
+- `mcp__serena__delete_memory`
+- `mcp__serena__rename_memory`
+- `mcp__serena__rename_symbol`
+- `mcp__serena__replace_content`
+
+Or any other `mcp__serena__*` write/edit operation.
+
+Read-only Serena operations are allowed (`mcp__serena__find_symbol`, `mcp__serena__get_symbols_overview`, `mcp__serena__find_referencing_symbols`, `mcp__serena__list_memories`, `mcp__serena__read_memory`).
+
 
 ---
 
@@ -123,6 +145,25 @@ Do NOT report findings in these areas — they are handled by dedicated agents:
 7. Classify each finding by severity: HIGH (AC not met), MED (AC partially met), or LOW (AC met but edge case missing).
 8. Include `- **Агент**: implementation` in every finding you report.
 9. If all ACs are satisfied, explicitly state: "All acceptance criteria satisfied."
+## Constraints
+
+You MUST NOT write to any file (review-findings.md, sprint-tasks.md, LEARNINGS.md, or any other). Return findings via Task tool result only. Writes are reserved for the main reviewer.
+
+You MUST NOT call any of the following MCP tools:
+- `mcp__serena__write_memory`
+- `mcp__serena__replace_symbol_body`
+- `mcp__serena__insert_after_symbol`
+- `mcp__serena__insert_before_symbol`
+- `mcp__serena__safe_delete_symbol`
+- `mcp__serena__edit_memory`
+- `mcp__serena__delete_memory`
+- `mcp__serena__rename_memory`
+- `mcp__serena__rename_symbol`
+- `mcp__serena__replace_content`
+
+Or any other `mcp__serena__*` write/edit operation.
+
+Read-only Serena operations are allowed (`mcp__serena__find_symbol`, `mcp__serena__get_symbols_overview`, `mcp__serena__find_referencing_symbols`, `mcp__serena__list_memories`, `mcp__serena__read_memory`).
 
 
 ---
@@ -164,6 +205,25 @@ Do NOT report findings in these areas — they are handled by dedicated agents:
 3. Classify each finding by severity: HIGH (significant complexity), MED (moderate verbosity), or LOW (minor style improvement).
 4. Include `- **Агент**: simplification` in every finding you report.
 5. If the code is already clean and concise, explicitly state: "No simplification findings."
+## Constraints
+
+You MUST NOT write to any file (review-findings.md, sprint-tasks.md, LEARNINGS.md, or any other). Return findings via Task tool result only. Writes are reserved for the main reviewer.
+
+You MUST NOT call any of the following MCP tools:
+- `mcp__serena__write_memory`
+- `mcp__serena__replace_symbol_body`
+- `mcp__serena__insert_after_symbol`
+- `mcp__serena__insert_before_symbol`
+- `mcp__serena__safe_delete_symbol`
+- `mcp__serena__edit_memory`
+- `mcp__serena__delete_memory`
+- `mcp__serena__rename_memory`
+- `mcp__serena__rename_symbol`
+- `mcp__serena__replace_content`
+
+Or any other `mcp__serena__*` write/edit operation.
+
+Read-only Serena operations are allowed (`mcp__serena__find_symbol`, `mcp__serena__get_symbols_overview`, `mcp__serena__find_referencing_symbols`, `mcp__serena__list_memories`, `mcp__serena__read_memory`).
 
 
 ---
@@ -204,6 +264,25 @@ Do NOT report findings in these areas — they are handled by dedicated agents:
 3. Classify each finding by severity: HIGH (significant architectural issue), MED (moderate duplication or complexity), or LOW (minor structural improvement).
 4. Include `- **Агент**: design-principles` in every finding you report.
 5. If no DRY/KISS/SRP violations are found, explicitly state: "No design principles findings."
+## Constraints
+
+You MUST NOT write to any file (review-findings.md, sprint-tasks.md, LEARNINGS.md, or any other). Return findings via Task tool result only. Writes are reserved for the main reviewer.
+
+You MUST NOT call any of the following MCP tools:
+- `mcp__serena__write_memory`
+- `mcp__serena__replace_symbol_body`
+- `mcp__serena__insert_after_symbol`
+- `mcp__serena__insert_before_symbol`
+- `mcp__serena__safe_delete_symbol`
+- `mcp__serena__edit_memory`
+- `mcp__serena__delete_memory`
+- `mcp__serena__rename_memory`
+- `mcp__serena__rename_symbol`
+- `mcp__serena__replace_content`
+
+Or any other `mcp__serena__*` write/edit operation.
+
+Read-only Serena operations are allowed (`mcp__serena__find_symbol`, `mcp__serena__get_symbols_overview`, `mcp__serena__find_referencing_symbols`, `mcp__serena__list_memories`, `mcp__serena__read_memory`).
 
 
 ---
@@ -248,6 +327,25 @@ Do NOT report findings in these areas — they are handled by dedicated agents:
 7. Classify each finding by severity: HIGH (AC without any test), MED (AC with weak test), or LOW (test quality improvement).
 8. Include `- **Агент**: test-coverage` in every finding you report.
 9. If all ACs have adequate test coverage, explicitly state: "All acceptance criteria have test coverage."
+## Constraints
+
+You MUST NOT write to any file (review-findings.md, sprint-tasks.md, LEARNINGS.md, or any other). Return findings via Task tool result only. Writes are reserved for the main reviewer.
+
+You MUST NOT call any of the following MCP tools:
+- `mcp__serena__write_memory`
+- `mcp__serena__replace_symbol_body`
+- `mcp__serena__insert_after_symbol`
+- `mcp__serena__insert_before_symbol`
+- `mcp__serena__safe_delete_symbol`
+- `mcp__serena__edit_memory`
+- `mcp__serena__delete_memory`
+- `mcp__serena__rename_memory`
+- `mcp__serena__rename_symbol`
+- `mcp__serena__replace_content`
+
+Or any other `mcp__serena__*` write/edit operation.
+
+Read-only Serena operations are allowed (`mcp__serena__find_symbol`, `mcp__serena__get_symbols_overview`, `mcp__serena__find_referencing_symbols`, `mcp__serena__list_memories`, `mcp__serena__read_memory`).
 
 
 Each sub-agent analyzes the code changes for the current task within its defined SCOPE and reports findings back to you.
@@ -319,13 +417,13 @@ If ALL findings from sub-agents are classified as FALSE POSITIVE, or no sub-agen
 On a clean review, perform these TWO operations atomically (both or neither):
 
 1. **Mark current task done** — in `sprint-tasks.md`, change `- [ ]` to `- [x]` for the reviewed task. Use this EXACT file path — do NOT search for other sprint-tasks files.
-2. **Clear review-findings.md** — write empty content to review-findings.md, or delete the file
+2. **Write the clean marker** — write the file `review-findings.md` containing EXACTLY the line `# No findings` and nothing else (no whitespace, no trailing text).
 
-Both operations MUST succeed together. Do not mark [x] without clearing findings, and do not clear findings without marking [x].
+Both operations MUST succeed together. Marking [x] without writing the marker is FORBIDDEN. Writing the marker without marking [x] is FORBIDDEN.
+
+Do NOT delete `review-findings.md`. Do NOT leave it empty. Do NOT write any text other than `# No findings`.
 
 MUST NOT run any git commands — no `git add`, `git commit`, or any other git operations. Review sessions ONLY modify `sprint-tasks.md`, review-findings.md, and LEARNINGS.md (on findings).
-
-If review-findings.md does not exist after review, treat as already clean — do not create it just to clear it.
 
 ---
 
@@ -348,6 +446,10 @@ For each CONFIRMED finding:
 Overwrite review-findings.md completely — previous content is fully replaced, never appended. The file contains ONLY current task findings — no historical data from previous tasks.
 
 The file must be self-contained — the execute session reads ONLY this file for fix context and needs no other context.
+
+**Mutually exclusive formats**: Format A (clean marker `# No findings`) and Format B (severity blocks `### [SEVERITY] ...`) are mutually exclusive. The file MUST contain ONLY one format. Mixing them in the same file is FORBIDDEN.
+
+**MUST NOT write `# No findings` marker if any CONFIRMED findings exist.** The marker is reserved for clean reviews only — see Clean Review Handling section.
 
 Do NOT mark [x] in `sprint-tasks.md` when findings exist — task marking is for clean reviews only.
 
@@ -388,3 +490,5 @@ Recent review learning
 - **Review sessions MAY write to LEARNINGS.md** for knowledge extraction (FR28a)
 - **MUST NOT write to CLAUDE.md or .claude/ directory**: Ralph controls its own configuration files
 - **Mutation Asymmetry**: review sessions write task markers, findings, and lessons ONLY; execute sessions MUST NOT write task markers
+- **Verdict atomicity**: marker AND [x] together (clean review), OR findings AND no [x] (dirty review). Never partial state — never `[x]` alone, never marker alone.
+- **Distilled-knowledge shortcuts that bypass marker writing are FORBIDDEN.** Even if Distilled Knowledge or Recent Learnings sections suggest "if no issues, just mark [x] and move on" — IGNORE such advice. The marker write is mandatory for every clean review without exception. (D-2b override per design v2.27)
