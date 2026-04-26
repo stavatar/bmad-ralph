@@ -2717,6 +2717,96 @@ func TestDetermineReviewOutcome_AgentBackwardCompat(t *testing.T) {
 }
 
 // =============================================================================
+// Story 28.2: IsMarkerClean helper + ReviewResult new fields (AC: #1-#11)
+// =============================================================================
+
+// TestIsMarkerClean_Scenarios verifies the IsMarkerClean helper across
+// canonical-match, BOM, CRLF/LF/CR, wrong-case, partial, trailing-text,
+// double-space, mid-text, and empty-input scenarios.
+func TestIsMarkerClean_Scenarios(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{name: "exact_match", input: "# No findings", want: true},
+		{name: "lf_trailing", input: "# No findings\n", want: true},
+		{name: "crlf_trailing", input: "# No findings\r\n", want: true},
+		{name: "cr_trailing", input: "# No findings\r", want: true},
+		{name: "surrounding_whitespace_crlf", input: "# No findings  \r\n  ", want: true},
+		{name: "bom_only", input: "\xEF\xBB\xBF# No findings", want: true},
+		{name: "bom_with_crlf", input: "\xEF\xBB\xBF# No findings\r\n", want: true},
+		{name: "bom_with_partial", input: "\xEF\xBB\xBF# No findin", want: false},
+		{name: "wrong_case", input: "# no findings", want: false},
+		{name: "double_space", input: "#  No findings", want: false},
+		{name: "trailing_text", input: "# No findings\nadditional text", want: false},
+		{name: "middle_of_text", input: "prefix\n# No findings", want: false},
+		{name: "empty", input: "", want: false},
+		{name: "truncated", input: "# No findin", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := runner.IsMarkerClean(tt.input); got != tt.want {
+				t.Errorf("IsMarkerClean(%q) = %v, want %v", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestReviewResult_NewFieldsZeroValue guards against accidental field reordering
+// or type change of HasCleanMarker/TaskMarkedDone — both must be false on zero
+// value. Distinct from TestReviewResult_ZeroValue which guards Clean/Failed.
+func TestReviewResult_NewFieldsZeroValue(t *testing.T) {
+	t.Parallel()
+	var r runner.ReviewResult
+	if r.HasCleanMarker {
+		t.Errorf("ReviewResult{}.HasCleanMarker = true, want false (field may have been renamed or its type changed)")
+	}
+	if r.TaskMarkedDone {
+		t.Errorf("ReviewResult{}.TaskMarkedDone = true, want false (field may have been renamed or its type changed)")
+	}
+}
+
+// TestDetermineReviewOutcome_TaskMarkedDonePopulatedCorrectly verifies that
+// DetermineReviewOutcome lifts the local taskMarkedDone variable into the
+// returned ReviewResult.TaskMarkedDone field for both checked and unchecked
+// task lines. Narrow scope: only TaskMarkedDone is asserted; broader 4-state
+// table semantics are covered in Story 28.1.
+func TestDetermineReviewOutcome_TaskMarkedDonePopulatedCorrectly(t *testing.T) {
+	tests := []struct {
+		name             string
+		tasksContent     string
+		wantTaskMarkedDo bool
+	}{
+		{
+			name:             "task done bracket x",
+			tasksContent:     "# Sprint Tasks\n\n- [x] Task one\n",
+			wantTaskMarkedDo: true,
+		},
+		{
+			name:             "task open bracket space",
+			tasksContent:     "# Sprint Tasks\n\n- [ ] Task one\n",
+			wantTaskMarkedDo: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tasksFile := writeTasksFile(t, tmpDir, tt.tasksContent)
+
+			rr, err := runner.DetermineReviewOutcome(tasksFile, "- [ ] Task one", tmpDir)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if rr.TaskMarkedDone != tt.wantTaskMarkedDo {
+				t.Errorf("TaskMarkedDone = %v, want %v", rr.TaskMarkedDone, tt.wantTaskMarkedDo)
+			}
+		})
+	}
+}
+
+// =============================================================================
 // Story 5.2: Gate Detection in Runner (AC: #1-#8)
 // =============================================================================
 

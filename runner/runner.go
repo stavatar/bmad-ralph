@@ -105,6 +105,8 @@ var findingsInvalidRe = regexp.MustCompile(`\[FINDINGS_INVALID:\s*id=(\d+)[^\]]*
 type ReviewResult struct {
 	Clean              bool                    // true when review found no actionable findings
 	Failed             bool                    // true when review produced neither [x] nor findings (session exited without output)
+	HasCleanMarker     bool                    // HasCleanMarker is true when review-findings.md content (after BOM/whitespace normalization) equals exactly the canonical clean marker "# No findings".
+	TaskMarkedDone     bool                    // TaskMarkedDone is true when [x] was found in tasks file for the current task. Used by Execute loop to distinguish type 3 partial verdict (cell 3, [x] without marker) from type 1 crash without output (cell 7, no [x] no marker).
 	HasUnparsedContent bool                    // true when review-findings.md has content but no parseable ### [SEVERITY] headers
 	Findings           []ReviewFinding         // parsed severity findings from review-findings.md
 	SessionMetrics     *session.SessionMetrics // token usage from review session (nil if parse failed or ExitError)
@@ -187,6 +189,7 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 		return ReviewResult{}, scanErr // ScanTasks already wraps with "runner: scan tasks:" prefix
 	}
 	if !result.HasOpenTasks() {
+		// TaskMarkedDone irrelevant — no current task in this branch.
 		return ReviewResult{Clean: true}, nil
 	}
 
@@ -399,7 +402,26 @@ func DetermineReviewOutcome(tasksFile, currentTaskText, projectRoot string) (Rev
 	// Detect unparsed content: findings file has text but no parseable severity headers.
 	hasUnparsed := findingsNonEmpty && len(findings) == 0
 
-	return ReviewResult{Clean: clean, Failed: failed, HasUnparsedContent: hasUnparsed, Findings: findings}, nil
+	return ReviewResult{
+		Clean:              clean,
+		Failed:             failed,
+		HasCleanMarker:     false, // TODO(28.1): wire to IsMarkerClean(findingsContent) per design v2.5/v2.20
+		TaskMarkedDone:     taskMarkedDone,
+		HasUnparsedContent: hasUnparsed,
+		Findings:           findings,
+	}, nil
+}
+
+// IsMarkerClean reports whether content (after UTF-8 BOM and whitespace normalization)
+// equals exactly the canonical clean marker "# No findings".
+//
+// BOM-stripping is duplicated here for safety against direct callsites that bypass
+// DetermineReviewOutcome's normalization. This is intentional defense-in-depth, not
+// duplication. strings.TrimSpace already handles CRLF/LF/CR and surrounding whitespace,
+// so no extra newline normalization is needed.
+func IsMarkerClean(content string) bool {
+	content = strings.TrimPrefix(content, "\xEF\xBB\xBF")
+	return strings.TrimSpace(content) == "# No findings"
 }
 
 // ClearFindingsFile removes review-findings.md from the project root.
