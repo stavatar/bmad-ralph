@@ -36,6 +36,12 @@ var reviewTemplate string
 //go:embed prompts/formatter.md
 var formatterPrompt string // Story 28.5: Haiku-based text reformatter for malformed review-findings.md.
 
+//go:embed prompts/env-fallback.md
+var envFallbackPrompt string // Story 29-5 (E-2c): Haiku-based env-issue fallback diagnostic.
+
+//go:embed prompts/review-retry-hint.md
+var retryHintTemplate string // Story 30-2 (D-2c): retry-hint AppendSystemPrompt for review session type 1 + type 3 retries.
+
 //go:embed prompts/agents/quality.md
 var agentQualityPrompt string
 
@@ -219,6 +225,27 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	}
 	for k, v := range reviewKnowledge {
 		reviewReplacements[k] = v
+	}
+
+	// Story 30-2 (D-2c) — Option A: merge review retry hint into reviewAppendSys
+	// before opts.AppendSystemPrompt assignment. Hint flows via rc.ReviewRetryHint
+	// (set by Execute loop on type 1/3 retry); empty string is no-op (first attempt).
+	// This is a SEPARATE channel from r.nextAppendSysPrompt (which is execute-session-
+	// scoped per runner.go ~line 1620-1623). reviewAppendSys is *string from
+	// buildKnowledgeReplacements; merge handles both nil/empty and non-empty cases.
+	if rc.ReviewRetryHint != "" {
+		if reviewAppendSys != nil && *reviewAppendSys != "" {
+			merged := *reviewAppendSys + "\n\n" + rc.ReviewRetryHint
+			reviewAppendSys = &merged
+		} else {
+			h := rc.ReviewRetryHint
+			reviewAppendSys = &h
+		}
+		if rc.Logger != nil {
+			rc.Logger.Info("review retry hint applied",
+				"hint_size", fmt.Sprintf("%d bytes", len(rc.ReviewRetryHint)),
+			)
+		}
 	}
 
 	// Story 9.3: build template data with progressive review fields.
@@ -419,6 +446,107 @@ func runFormatterSession(ctx context.Context, rc RunConfig, currentTaskText stri
 	return outcome, nil
 }
 
+// runEnvFallbackDiagnostic runs a Haiku-based diagnostic session that analyzes
+// stdout/stderr from a failed execute session and decides whether the failure
+// describes an environment issue. AllowedTools is restricted to "Read" — fallback
+// physically cannot modify files, run Bash, or invoke MCP tools (Story 29-5 / E-2c).
+//
+// Returns:
+//   - issue *EnvIssue when ENV_SETUP signal parsed (Category="env_setup_fallback").
+//   - issue == nil when NO_ENV_ISSUE response or unparseable output (treated as
+//     no-issue per defensive default — caller falls back to stuck detection).
+//   - err != nil only on session crash (Claude exited non-ExitError). NO_ENV_ISSUE
+//     response and parse failures return (nil, nil), not error.
+//
+// Story 29-5 (E-2c): Priority 4 fallback in checkEnvRecovery, called only after
+// Priority 1+2+3 missed. Limit guarded by cfg.EnvFallbackCallLimit (default 1).
+//
+// Lifecycle integration:
+//   - Caller MUST check envFallbackCallsForTask < cfg.EnvFallbackCallLimit BEFORE invocation.
+//   - Caller invokes RecordEnvFallbackCall(success bool) after invocation —
+//     success=true if issue != nil (env-issue detected), false otherwise.
+//   - On halt path (limit reached + still no fix), caller invokes RecordEnvFallbackHalt().
+func runEnvFallbackDiagnostic(ctx context.Context, rc RunConfig, stdout string, log *RunLogger) (*EnvIssue, error) {
+	// Embed prompt + execute output combined into a single Prompt string.
+	// session.Options has no StdinContent field; stdin delivery happens
+	// automatically via maxPromptArgLen=0 (Windows .cmd shim fix).
+	promptWithInput := envFallbackPrompt + "\n\n--- INPUT (stdout/stderr) ---\n\n" + stdout
+
+	opts := session.Options{
+		Command:                    rc.Cfg.ClaudeCommand,
+		Dir:                        rc.Cfg.ProjectRoot,
+		Prompt:                     promptWithInput,
+		MaxTurns:                   rc.Cfg.MaxTurns,
+		Model:                      rc.Cfg.DiagnosticModel, // Haiku
+		OutputJSON:                 true,
+		DangerouslySkipPermissions: true,
+		AllowedTools:               "Read", // CRITICAL physical restriction (AC-4 — exact equality).
+	}
+
+	start := time.Now()
+	raw, execErr := session.Execute(ctx, opts)
+	elapsed := time.Since(start)
+	if rc.Logger != nil {
+		rc.Logger.SaveSession("env-fallback", raw, raw.ExitCode, elapsed, 0, 0.0)
+	}
+	if execErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(execErr, &exitErr) {
+			return nil, fmt.Errorf("runner: env fallback diagnostic: %w", execErr)
+		}
+		// ExitError: Claude finished with non-zero exit but produced output — try to parse anyway.
+	}
+
+	// Parse session result to extract textual response.
+	output := ""
+	if sr, parseErr := session.ParseResult(raw, elapsed); parseErr == nil {
+		output = sr.Output
+	} else {
+		// Parse failed — fall back to raw stdout (best-effort).
+		output = string(raw.Stdout)
+	}
+
+	// Try to parse ENV_SETUP signal first.
+	if desc, fixCmd := ParseEnvSetup(output); desc != "" {
+		if log != nil {
+			log.Info("[env-recovery] fallback diagnostic: env-issue detected",
+				"detail", desc,
+				"fix_cmd", fixCmd,
+			)
+		}
+		return &EnvIssue{
+			Category: "env_setup_fallback", // distinguish from "env_setup_signal" (Priority 2)
+			Detail:   desc,
+			FixCmd:   fixCmd,
+			Count:    1,
+			RawError: stdout,
+		}, nil
+	}
+
+	// NO_ENV_ISSUE or unparseable — treated as no-issue (defensive default).
+	if log != nil {
+		log.Info("[env-recovery] fallback diagnostic: no env issue")
+	}
+	return nil, nil
+}
+
+// buildRetryHint constructs the retry-hint AppendSystemPrompt by substituting
+// {{.Attempt}} and {{.Limit}} placeholders with current retry counter values.
+// Story 30-2 (D-2c): used for type 1 (session crash) + type 3 (partial verdict)
+// retry paths to give Claude an explicit format reminder. Type 2 (malformed
+// free-form text) uses the formatter pipeline (Story 28.5), not retry hint.
+//
+// Implementation: simple strings.ReplaceAll (no text/template engine) for
+// KISS — only two placeholders, no conditionals.
+func buildRetryHint(attempt, limit int) string {
+	if limit < 1 {
+		limit = 1 // sanity floor: avoid misleading "N/0" hint when defaults are not applied
+	}
+	s := retryHintTemplate
+	s = strings.ReplaceAll(s, "{{.Attempt}}", strconv.Itoa(attempt))
+	s = strings.ReplaceAll(s, "{{.Limit}}", strconv.Itoa(limit))
+	return s
+}
 
 // DetermineReviewOutcome computes ReviewResult from file state after a review session.
 // Story 28.1 rewrote the order-of-checks: the canonical clean marker "# No findings"
@@ -1156,6 +1284,7 @@ type RunConfig struct {
 	Env             map[string]string // environment variables passed to review session (e.g., RALPH_COMPACT_COUNTER)
 	TaskBaseSHA     string            // SHA before first commit of current task — review diffs from here
 	AgentDir        string            // absolute path to deployed sub-agent prompts directory; used by BuildAgentPromptsContent (Story 30-1 / D-2a)
+	ReviewRetryHint string            // Story 30-2 (D-2c): retry hint pass-through for review session type 1 + type 3 retries. Set by Execute loop before r.review(...) callsite when retryHintsInjectedForTask > 0; consumed by RealReview before assigning opts.AppendSystemPrompt. Empty string = no hint (first attempt or after consumption).
 }
 
 // Runner orchestrates the execute-review loop with injectable dependencies.
@@ -1166,34 +1295,35 @@ type RunConfig struct {
 // SerenaSyncFn: called after execute loop when sync enabled and Serena available. Nil = no sync capability.
 // Logger: structured log writer; nil falls back to NopLogger (no-op, no file I/O).
 type Runner struct {
-	Cfg                   *config.Config
-	Git                   GitClient
-	TasksFile             string                                                                                            // path to sprint-tasks.md
-	ReviewFn              ReviewFunc                                                                                        // called after each successful execute with commit
-	GatePromptFn          GatePromptFunc                                                                                    // called after clean review on [GATE] or checkpoint tasks when gates enabled
-	EmergencyGatePromptFn GatePromptFunc                                                                                    // called at execute/review exhaustion when gates enabled (Story 5.5)
-	ResumeExtractFn       ResumeExtractFunc                                                                                 // called before retry to extract session context
-	DistillFn             DistillFunc                                                                                       // called after clean review when budget+cooldown checks pass (Story 6.5a)
-	SerenaSyncFn          func(ctx context.Context, opts SerenaSyncOpts) (*session.SessionResult, error)                    // called after execute loop when sync enabled and Serena available
-	SleepFn               func(time.Duration)                                                                               // injectable sleep for testable backoff
-	HeadCheckRetries      int                                                                                               // HEAD polling attempts after session exit (0 = default 1, set to headCheckRetries in NewRunner)
-	Knowledge             KnowledgeWriter                                                                                   // records execution progress and validates lessons
-	CodeIndexer           CodeIndexerDetector                                                                               // detects code indexing tools (Serena MCP)
-	Logger                *RunLogger                                                                                        // structured log writer; nil = NopLogger
-	Metrics               *MetricsCollector                                                                                 // accumulates session metrics; nil = no collection
-	Similarity            *SimilarityDetector                                                                               // detects repeating diff patterns; nil = disabled (Story 7.8)
-	RewriteTaskFn         func(ctx context.Context, cfg *config.Config, params RewriteParams) (string, error)               // injectable for testing; nil = RewriteTask
-	ReplaceTaskFn         func(tasksFile, oldText, newText string) error                                                    // injectable for testing; nil = ReplaceTask (DEPRECATED fallback for crash-recovery)
-	ReplaceTaskByLineFn   func(tasksFile string, lineNum int, newText string) error                                         // injectable for testing; nil = ReplaceTaskByLine (primary path)
-	RegenEpicFn           func(ctx context.Context, cfg *config.Config, params RegenEpicParams) (string, error)             // injectable for testing; nil = RegenEpic
-	RunDiagnosticFn       func(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) // injectable for testing; nil = RunDiagnostic
-	GenerateEnvFixFn      func(ctx context.Context, cfg *config.Config, issue EnvIssue, failedTask string) (string, error)  // injectable for testing; nil = GenerateEnvFixTask
-	DecomposeTaskFn       func(ctx context.Context, cfg *config.Config, params DecomposeParams) ([]Subtask, error)          // injectable for testing; nil = DecomposeTask (AC-D2.7)
-	InsertSubtasksFn      func(tasksFile string, parentLineNum int, parentDepth int, subtasks []Subtask) error              // injectable for testing; nil = InsertSubtasks (AC-D2.7)
-	CrossModelSmokeTestFn func(ctx context.Context, cfg *config.Config, params SmokeTestParams) (*SmokeTestResult, error)   // injectable for testing; nil = CrossModelSmokeTest (AC-D4.5)
-	lastVerifyOutput      string                                                                                            // output from last RunVerifyCommand after commit (Story 22.5)
-	nextAppendSysPrompt   string                                                                                            // one-shot injection for next session.Execute (Story 23.1)
-	AgentDir              string                                                                                            // absolute path to deployed sub-agent prompts directory; set by Run() via SetupSubAgentFiles (Story 30-1 / D-2a)
+	Cfg                     *config.Config
+	Git                     GitClient
+	TasksFile               string                                                                                            // path to sprint-tasks.md
+	ReviewFn                ReviewFunc                                                                                        // called after each successful execute with commit
+	GatePromptFn            GatePromptFunc                                                                                    // called after clean review on [GATE] or checkpoint tasks when gates enabled
+	EmergencyGatePromptFn   GatePromptFunc                                                                                    // called at execute/review exhaustion when gates enabled (Story 5.5)
+	ResumeExtractFn         ResumeExtractFunc                                                                                 // called before retry to extract session context
+	DistillFn               DistillFunc                                                                                       // called after clean review when budget+cooldown checks pass (Story 6.5a)
+	SerenaSyncFn            func(ctx context.Context, opts SerenaSyncOpts) (*session.SessionResult, error)                    // called after execute loop when sync enabled and Serena available
+	SleepFn                 func(time.Duration)                                                                               // injectable sleep for testable backoff
+	HeadCheckRetries        int                                                                                               // HEAD polling attempts after session exit (0 = default 1, set to headCheckRetries in NewRunner)
+	Knowledge               KnowledgeWriter                                                                                   // records execution progress and validates lessons
+	CodeIndexer             CodeIndexerDetector                                                                               // detects code indexing tools (Serena MCP)
+	Logger                  *RunLogger                                                                                        // structured log writer; nil = NopLogger
+	Metrics                 *MetricsCollector                                                                                 // accumulates session metrics; nil = no collection
+	Similarity              *SimilarityDetector                                                                               // detects repeating diff patterns; nil = disabled (Story 7.8)
+	RewriteTaskFn           func(ctx context.Context, cfg *config.Config, params RewriteParams) (string, error)               // injectable for testing; nil = RewriteTask
+	ReplaceTaskFn           func(tasksFile, oldText, newText string) error                                                    // injectable for testing; nil = ReplaceTask (DEPRECATED fallback for crash-recovery)
+	ReplaceTaskByLineFn     func(tasksFile string, lineNum int, newText string) error                                         // injectable for testing; nil = ReplaceTaskByLine (primary path)
+	RegenEpicFn             func(ctx context.Context, cfg *config.Config, params RegenEpicParams) (string, error)             // injectable for testing; nil = RegenEpic
+	RunDiagnosticFn         func(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) // injectable for testing; nil = RunDiagnostic
+	GenerateEnvFixFn        func(ctx context.Context, cfg *config.Config, issue EnvIssue, failedTask string) (string, error)  // injectable for testing; nil = GenerateEnvFixTask
+	DecomposeTaskFn         func(ctx context.Context, cfg *config.Config, params DecomposeParams) ([]Subtask, error)          // injectable for testing; nil = DecomposeTask (AC-D2.7)
+	InsertSubtasksFn        func(tasksFile string, parentLineNum int, parentDepth int, subtasks []Subtask) error              // injectable for testing; nil = InsertSubtasks (AC-D2.7)
+	CrossModelSmokeTestFn   func(ctx context.Context, cfg *config.Config, params SmokeTestParams) (*SmokeTestResult, error)   // injectable for testing; nil = CrossModelSmokeTest (AC-D4.5)
+	lastVerifyOutput        string                                                                                            // output from last RunVerifyCommand after commit (Story 22.5)
+	nextAppendSysPrompt     string                                                                                            // one-shot injection for next session.Execute (Story 23.1)
+	AgentDir                string                                                                                            // absolute path to deployed sub-agent prompts directory; set by Run() via SetupSubAgentFiles (Story 30-1 / D-2a)
+	envFallbackCallsForTask int                                                                                               // Story 29-5 (E-2c): per-task counter of Haiku env-fallback diagnostic invocations. Reset to 0 on every task in Execute task-loop. Bound by cfg.EnvFallbackCallLimit.
 }
 
 // logger returns the Runner's logger, falling back to NopLogger when Logger is nil.
@@ -1538,6 +1668,8 @@ func (r *Runner) execute(ctx context.Context) error {
 		formatterCallsForTask := 0          // Story 28.5: per-task formatter session counter (Malformed pipeline, cells 4/8). Bounded by cfg.FormatterCallLimit.
 		filterToZeroEscalationsForTask := 0 // Story 28.3: per-task filter-to-zero escalation counter (incremented BEFORE diag.Action switch per CRITICAL #1 v2.26)
 		highFillRetriesForTask := 0         // Story 30-3 (R-1): per-task R-1 retry counter, naming v2.25 (camelCase + ForTask suffix). Disjoint from reviewSessionFailedCount (type-1) per AC-18.
+		r.envFallbackCallsForTask = 0       // Story 29-5 (E-2c): reset per-task Haiku env-fallback counter (lives on Runner; counter is bound by cfg.EnvFallbackCallLimit).
+		var reviewRetryHint string          // Story 30-2 (D-2c): per-task local hint variable. Set on type 1/3 retry; consumed via rc.ReviewRetryHint pass-through before each r.review(...) callsite. Defensive reset after consumption keeps it scoped to one review session.
 		prevFindingsText := ""              // Story 9.3: previous cycle findings for incremental review context
 		prevFindingsHash := ""              // Story 27.2: P3 hallucination detection — hash of previous cycle findings
 		hallucCount := 0                    // Story 27.2: P3 consecutive identical-findings counter

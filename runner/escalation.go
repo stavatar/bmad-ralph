@@ -1828,15 +1828,17 @@ func (r *Runner) checkEnvRecovery(ctx context.Context, raw *session.RawResult, s
 	jsonlPath, pathErr := BuildJSONLPath(r.Cfg.ProjectRoot, sessionID)
 	if pathErr != nil {
 		log.Warn("jsonl path construction failed", "error", pathErr.Error())
-		return false
+		return r.priority4EnvFallback(ctx, output, taskEsc, taskText, log)
 	}
 	issues, detectErr := DetectEnvIssues(jsonlPath)
 	if detectErr != nil {
 		log.Warn("jsonl env detection failed", "error", detectErr.Error())
-		return false
+		return r.priority4EnvFallback(ctx, output, taskEsc, taskText, log)
 	}
 	if len(issues) == 0 {
-		return false
+		// Story 29-5 (E-2c): Priority 4 — LLM fallback diagnostic.
+		// Only reached when Priorities 1+2+3 all missed.
+		return r.priority4EnvFallback(ctx, output, taskEsc, taskText, log)
 	}
 
 	if taskEsc.EnvFixCount >= 2 {
@@ -1845,6 +1847,55 @@ func (r *Runner) checkEnvRecovery(ctx context.Context, raw *session.RawResult, s
 	}
 
 	return r.envRecovery(ctx, issues[0], taskEsc, taskText, log)
+}
+
+// priority4EnvFallback runs Priority 4 LLM fallback diagnostic (Story 29-5 / E-2c).
+// Called only after Priorities 1+2+3 missed. Limit-guarded by
+// cfg.EnvFallbackCallLimit (default 1) via r.envFallbackCallsForTask counter.
+//
+// Returns true when env-issue detected and fix-task inserted; false on
+// limit-reached, NO_ENV_ISSUE response, parse failure, or session crash.
+func (r *Runner) priority4EnvFallback(ctx context.Context, output string, taskEsc *TaskEscalation, taskText string, log *RunLogger) bool {
+	// Limit check — must run BEFORE invocation.
+	if r.envFallbackCallsForTask >= r.Cfg.EnvFallbackCallLimit {
+		log.Info("[env-recovery] fallback call limit reached",
+			"limit", fmt.Sprintf("%d", r.Cfg.EnvFallbackCallLimit),
+			"task", taskText,
+		)
+		if r.Metrics != nil {
+			r.Metrics.RecordEnvFallbackHalt()
+		}
+		return false // fallback to stuck detection
+	}
+
+	// Build a minimal RunConfig snapshot for runEnvFallbackDiagnostic.
+	// (RunConfig.Cfg + .Logger are sufficient.)
+	rc := RunConfig{
+		Cfg:    r.Cfg,
+		Logger: r.Logger,
+	}
+
+	issue, fbErr := runEnvFallbackDiagnostic(ctx, rc, output, log)
+	r.envFallbackCallsForTask++ // counter increment regardless of result
+	if r.Metrics != nil {
+		r.Metrics.RecordEnvFallbackCall(issue != nil)
+	}
+	if fbErr != nil {
+		log.Warn("[env-recovery] fallback diagnostic failed", "error", fbErr.Error(), "task", taskText)
+		return false // session crash — fall back to stuck detection
+	}
+	if issue == nil {
+		log.Info("[env-recovery] fallback: no env issue detected", "task", taskText)
+		return false // NO_ENV_ISSUE response — fall back to stuck detection
+	}
+
+	// EnvFixCount limit check (existing pattern, как в Priority 2/3).
+	if taskEsc.EnvFixCount >= 2 {
+		log.Warn("env fix limit reached", "count", fmt.Sprintf("%d", taskEsc.EnvFixCount), "task", taskText)
+		return false
+	}
+
+	return r.envRecovery(ctx, *issue, taskEsc, taskText, log)
 }
 
 // envRecovery generates a fix-task for an environment issue and inserts it before the current task.

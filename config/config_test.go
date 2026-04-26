@@ -1529,6 +1529,78 @@ func TestConfig_Validate_R1Limits(t *testing.T) {
 	}
 }
 
+// --- Story 29-5 (E-2c) config tests ---
+
+// TestConfig_Defaults_E2c verifies that defaults.yaml provides the documented
+// E-2c default (1 fallback session per task).
+func TestConfig_Defaults_E2c(t *testing.T) {
+	cfg := defaultConfig()
+	if cfg.EnvFallbackCallLimit != DefaultEnvFallbackCallLimit {
+		t.Errorf("EnvFallbackCallLimit = %d, want %d", cfg.EnvFallbackCallLimit, DefaultEnvFallbackCallLimit)
+	}
+	if DefaultEnvFallbackCallLimit != 1 {
+		t.Errorf("DefaultEnvFallbackCallLimit = %d, want 1 (Story 29-5)", DefaultEnvFallbackCallLimit)
+	}
+}
+
+// TestConfig_Validate_EnvFallbackCallLimit covers all boundary cases of the
+// new Story 29-5 limit.
+func TestConfig_Validate_EnvFallbackCallLimit(t *testing.T) {
+	base := Config{
+		ClaudeCommand:         "claude",
+		ModelExecute:          "claude-opus-4-6",
+		ModelReview:           "claude-sonnet-4-6",
+		MaxTurns:              50,
+		MaxIterations:         3,
+		MaxReviewIterations:   3,
+		ReviewMinSeverity:     "",
+		GatesCheckpoint:       0,
+		DistillCooldown:       5,
+		DistillTimeout:        600,
+		LearningsBudget:       200,
+		ContextWarnPct:        55,
+		ContextCriticalPct:    65,
+		ReviewLightMaxFiles:   5,
+		ReviewLightMaxLines:   50,
+		TailReplanMax:         1,
+		HighFillPctThreshold:  DefaultHighFillPctThreshold,
+		HighFillPctRetryLimit: DefaultHighFillPctRetryLimit,
+		EnvFallbackCallLimit:  DefaultEnvFallbackCallLimit,
+	}
+
+	tests := []struct {
+		name        string
+		mutate      func(*Config)
+		wantErr     bool
+		errContains string
+	}{
+		{"valid_default", func(c *Config) {}, false, ""},
+		{"limit_zero", func(c *Config) { c.EnvFallbackCallLimit = 0 }, false, ""},
+		{"limit_high", func(c *Config) { c.EnvFallbackCallLimit = 1000 }, false, ""},
+		{"limit_negative", func(c *Config) { c.EnvFallbackCallLimit = -1 }, true, "env_fallback_call_limit must be >= 0"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if !strings.Contains(err.Error(), tt.errContains) {
+					t.Errorf("error = %q, want containing %q", err.Error(), tt.errContains)
+				}
+			} else {
+				if err != nil {
+					t.Errorf("expected no error, got %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestConfig_Validate_SimilarityDisabledSkipsThresholdValidation(t *testing.T) {
 	cfg := Config{
 		ClaudeCommand:       "claude",

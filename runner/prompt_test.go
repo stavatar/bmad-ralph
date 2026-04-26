@@ -1635,6 +1635,38 @@ func TestPrompt_Execute_NoWorkaroundInstruction(t *testing.T) {
 	}
 }
 
+// TestEnvFallbackPrompt_StructuralAnchors verifies that the env-fallback
+// diagnostic prompt (Story 29-5 / E-2c) contains all required structural
+// anchors: ENV_SETUP format template, NO_ENV_ISSUE token, stack-agnostic
+// phrase, and security MUST-NOT phrases. Size guard protects against drift.
+func TestEnvFallbackPrompt_StructuralAnchors(t *testing.T) {
+	checks := []struct {
+		name   string
+		substr string
+	}{
+		{"ENV_SETUP format template", "[ENV_SETUP:"},
+		{"NO_ENV_ISSUE canonical token", "NO_ENV_ISSUE"},
+		{"stack-agnostic phrase", "ANY stack/language/tool"},
+		{"output strictness MUST NOT", "MUST NOT output anything else"},
+		{"no source modification MUST NOT", "MUST NOT modify any source code"},
+	}
+	for _, c := range checks {
+		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(envFallbackPrompt, c.substr) {
+				t.Errorf("envFallbackPrompt missing %q (Story 29-5 E-2c structural anchor)", c.substr)
+			}
+		})
+	}
+	const maxSize = 5 * 1024 // 5 KB upper bound
+	if size := len(envFallbackPrompt); size > maxSize {
+		t.Errorf("envFallbackPrompt size %d bytes exceeds %d byte budget", size, maxSize)
+	}
+	const minSize = 500 // 500 bytes sanity floor
+	if size := len(envFallbackPrompt); size < minSize {
+		t.Errorf("envFallbackPrompt size %d bytes suspiciously small (< %d byte sanity floor)", size, minSize)
+	}
+}
+
 // TestPrompt_Execute_EnvSizeGuard protects against template-size drift
 // (Story 29-2 / E-2a AC-12). Upper bound 15 KB protects against runaway
 // drift; lower 2 KB sanity floor protects against accidental embed-collapse.

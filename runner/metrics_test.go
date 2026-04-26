@@ -1750,6 +1750,57 @@ func TestMetricsCollector_RecordHighFillPctEscalationHalt_Increments(t *testing.
 	}
 }
 
+// --- Story 29-5 (E-2c) metrics tests ---
+
+// TestMetricsCollector_RecordEnvFallbackCall_Increments verifies that
+// RecordEnvFallbackCall increments the per-task counter regardless of result
+// (Story 29-5 / E-2c) — counter tracks all invocations for cost-budget purposes.
+func TestMetricsCollector_RecordEnvFallbackCall_Increments(t *testing.T) {
+	mc := NewMetricsCollector("run-29-5", nil)
+	mc.StartTask("task-29-5")
+
+	mc.RecordEnvFallbackCall(true)  // env-issue detected
+	mc.RecordEnvFallbackCall(true)  // env-issue detected
+	mc.RecordEnvFallbackCall(false) // NO_ENV_ISSUE — counter still increments
+
+	mc.FinishTask("completed", "sha-29-5")
+	rm := mc.Finish()
+
+	if got := rm.Tasks[0].EnvFallbackCallsForTask; got != 3 {
+		t.Errorf("Tasks[0].EnvFallbackCallsForTask = %d, want 3 (counter increments regardless of result)", got)
+	}
+	if rm.EnvFallbackCallsTotal != 3 {
+		t.Errorf("EnvFallbackCallsTotal = %d, want 3", rm.EnvFallbackCallsTotal)
+	}
+}
+
+// TestMetricsCollector_RecordEnvFallbackHalt_Increments verifies that
+// RecordEnvFallbackHalt increments the run-level halt counter (Story 29-5).
+func TestMetricsCollector_RecordEnvFallbackHalt_Increments(t *testing.T) {
+	mc := NewMetricsCollector("run-29-5-halt", nil)
+	mc.StartTask("task-29-5-halt")
+
+	mc.RecordEnvFallbackHalt()
+	mc.RecordEnvFallbackHalt()
+
+	mc.FinishTask("error", "sha-29-5-halt")
+	rm := mc.Finish()
+
+	if rm.EnvFallbackHalts != 2 {
+		t.Errorf("EnvFallbackHalts = %d, want 2", rm.EnvFallbackHalts)
+	}
+}
+
+// TestMetricsCollector_RecordEnvFallback_NilReceiver verifies nil-safety
+// for both Story 29-5 entry points.
+func TestMetricsCollector_RecordEnvFallback_NilReceiver(t *testing.T) {
+	t.Parallel()
+	var mc *MetricsCollector
+	mc.RecordEnvFallbackCall(true)
+	mc.RecordEnvFallbackCall(false)
+	mc.RecordEnvFallbackHalt()
+}
+
 // TestMetricsCollector_Finish_AggregatesC2Metrics_AcrossTasks verifies that
 // Finish correctly aggregates C-2 fix run-level metrics across multiple tasks:
 // FormatterCallsTotal sums per-task values; FormatterConsecutiveMax is the max

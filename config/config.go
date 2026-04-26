@@ -87,6 +87,10 @@ type Config struct {
 	ReviewMalformedRetryLimit     int `yaml:"review_malformed_retry_limit"`      // default 2
 	FormatterCallLimit            int `yaml:"formatter_call_limit"`              // default 1
 	FilterToZeroEscalationLimit   int `yaml:"filter_to_zero_escalation_limit"`   // default 2
+	// Story 29-5 (E-2c): Haiku-based LLM fallback for env-issues that none of
+	// Priority 1 (ENV_BLOCKED) / 2 (ENV_SETUP signal) / 3 (JSONL pattern) caught.
+	// Default 1 (one fallback session per task). Zero disables the feature.
+	EnvFallbackCallLimit int `yaml:"env_fallback_call_limit"` // default 1
 
 	// Story 30-3 (R-1 defense-in-depth): block clean review verdict when
 	// review-session fill_pct exceeds the threshold. fill_pct is a percentage
@@ -150,6 +154,7 @@ const (
 	DefaultReviewMalformedRetryLimit     = 2 // 2 retries on malformed/partial-verdict review output (types 2/3)
 	DefaultFormatterCallLimit            = 1 // 1 formatter session per task (Haiku reformat of malformed review-findings.md)
 	DefaultFilterToZeroEscalationLimit   = 2 // 2 filter-to-zero escalations before halt
+	DefaultEnvFallbackCallLimit          = 1 // Story 29-5: 1 Haiku env-fallback diagnostic per task
 
 	// Story 30-3 (R-1) defaults. Threshold is a percentage value because the
 	// EstimateMaxContextFill formula returns 0..200% (not a fraction).
@@ -453,6 +458,10 @@ func (c *Config) Validate() error {
 	}
 	if c.FilterToZeroEscalationLimit < 0 {
 		return fmt.Errorf("config: validate: filter_to_zero_escalation_limit must be >= 0, got %d", c.FilterToZeroEscalationLimit)
+	}
+	// Story 29-5 (E-2c) limit. Zero disables the feature.
+	if c.EnvFallbackCallLimit < 0 {
+		return fmt.Errorf("config: validate: env_fallback_call_limit must be >= 0, got %d", c.EnvFallbackCallLimit)
 	}
 	// Story 30-3 (R-1) limits. Threshold range [0, 200] because
 	// EstimateMaxContextFill is a percentage that may exceed 100% on edge

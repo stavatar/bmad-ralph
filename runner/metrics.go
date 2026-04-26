@@ -95,6 +95,15 @@ type TaskMetrics struct {
 	// fields, but TaskMetrics struct exposes them as PascalCase JSON keys).
 	HighFillPctReviewsForTask int `json:"high_fill_pct_reviews_for_task,omitempty"`
 	HighFillPctRetriesForTask int `json:"high_fill_pct_retries_for_task,omitempty"`
+
+	// Story 29-5 (E-2c) per-task field. Counts Haiku env-fallback diagnostic
+	// invocations regardless of result (issue detected vs NO_ENV_ISSUE).
+	EnvFallbackCallsForTask int `json:"env_fallback_calls_for_task,omitempty"`
+
+	// Story 30-2 (D-2c) per-task field. Counts retry-hint AppendSystemPrompt
+	// injections for type 1 (session crash) and type 3 (partial verdict) retries.
+	// Type 2 (malformed free-form text) uses formatter pipeline instead.
+	RetryHintsInjectedForTask int `json:"retry_hints_injected_for_task,omitempty"`
 }
 
 // RunMetrics holds accumulated metrics for an entire run.
@@ -146,6 +155,13 @@ type RunMetrics struct {
 	HighFillPctReviewsTotal    int `json:"high_fill_pct_reviews_total"`
 	HighFillPctRetriesTotal    int `json:"high_fill_pct_retries_total"`
 	HighFillPctEscalationHalts int `json:"high_fill_pct_escalation_halts"`
+
+	// Story 29-5 (E-2c) run-level metrics.
+	EnvFallbackCallsTotal int `json:"env_fallback_calls_total"`
+	EnvFallbackHalts      int `json:"env_fallback_halts"`
+
+	// Story 30-2 (D-2c) run-level metric. Aggregates RetryHintsInjectedForTask across tasks.
+	RetryHintInjectedTotal int `json:"retry_hint_injected_total"`
 }
 
 // taskAccumulator is internal mutable state for the current task.
@@ -183,6 +199,14 @@ type taskAccumulator struct {
 	highFillPctReviewsForTask int
 	highFillPctRetriesForTask int
 	highFillPctEscalationHalt bool // true when this task's R-1 escalation halted
+
+	// Story 29-5 (E-2c) per-task accumulator. Counts Haiku env-fallback diagnostic
+	// invocations regardless of result.
+	envFallbackCallsForTask int
+
+	// Story 30-2 (D-2c) per-task accumulator. Counts retry-hint AppendSystemPrompt
+	// injections for type 1 + type 3 retries.
+	retryHintsInjectedForTask int
 }
 
 // MetricsCollector accumulates session metrics across a run.
@@ -211,6 +235,10 @@ type MetricsCollector struct {
 	// by the Execute loop on a single task and recorded via a dedicated entry
 	// point — symmetric with reviewSessionFailedTotal pattern.
 	highFillPctEscalationHalts int
+
+	// Story 29-5 (E-2c) run-level halt counter. Incremented by
+	// RecordEnvFallbackHalt when the per-task call limit is reached.
+	envFallbackHalts int
 }
 
 // NewMetricsCollector creates a MetricsCollector for the given run.
@@ -318,6 +346,10 @@ func (mc *MetricsCollector) FinishTask(status, commitSHA string) {
 		// Story 30-3 (R-1) per-task copy.
 		HighFillPctReviewsForTask: mc.current.highFillPctReviewsForTask,
 		HighFillPctRetriesForTask: mc.current.highFillPctRetriesForTask,
+		// Story 29-5 (E-2c) per-task copy.
+		EnvFallbackCallsForTask: mc.current.envFallbackCallsForTask,
+		// Story 30-2 (D-2c) per-task copy.
+		RetryHintsInjectedForTask: mc.current.retryHintsInjectedForTask,
 	}
 	mc.tasks = append(mc.tasks, tm)
 
@@ -351,6 +383,10 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 	var reviewSessionFailedTotal, reviewFormatBrokenHalts int
 	// Story 30-3 (R-1) aggregators.
 	var highFillPctReviewsTotal, highFillPctRetriesTotal int
+	// Story 29-5 (E-2c) aggregator.
+	var envFallbackCallsTotal int
+	// Story 30-2 (D-2c) aggregator.
+	var retryHintInjectedTotal int
 	for _, t := range mc.tasks {
 		switch t.Status {
 		case "completed":
@@ -373,6 +409,10 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 		// Story 30-3 (R-1) aggregation across tasks.
 		highFillPctReviewsTotal += t.HighFillPctReviewsForTask
 		highFillPctRetriesTotal += t.HighFillPctRetriesForTask
+		// Story 29-5 (E-2c) aggregation.
+		envFallbackCallsTotal += t.EnvFallbackCallsForTask
+		// Story 30-2 (D-2c) aggregation.
+		retryHintInjectedTotal += t.RetryHintsInjectedForTask
 		if t.FormatterConsecutiveCount > formatterConsecutiveMax {
 			formatterConsecutiveMax = t.FormatterConsecutiveCount
 		}
@@ -422,6 +462,11 @@ func (mc *MetricsCollector) Finish() RunMetrics {
 		HighFillPctReviewsTotal:    highFillPctReviewsTotal,
 		HighFillPctRetriesTotal:    highFillPctRetriesTotal,
 		HighFillPctEscalationHalts: mc.highFillPctEscalationHalts,
+		// Story 29-5 (E-2c) run-level metrics.
+		EnvFallbackCallsTotal: envFallbackCallsTotal,
+		EnvFallbackHalts:      mc.envFallbackHalts,
+		// Story 30-2 (D-2c) run-level metric.
+		RetryHintInjectedTotal: retryHintInjectedTotal,
 	}
 }
 
@@ -645,6 +690,42 @@ func (mc *MetricsCollector) RecordHighFillPctEscalationHalt() {
 		return
 	}
 	mc.highFillPctEscalationHalts++
+}
+
+// RecordEnvFallbackCall records a Haiku env-fallback diagnostic invocation for
+// the current task (Story 29-5 / E-2c). Increments task-local
+// envFallbackCallsForTask regardless of result — counter tracks all invocations
+// so cost-budget can be observed per task. The success parameter is reserved
+// for future success/failure differentiation (envFallback emit'ed ENV_SETUP vs
+// NO_ENV_ISSUE). Nil receiver or no-current-task is a no-op.
+func (mc *MetricsCollector) RecordEnvFallbackCall(success bool) {
+	if mc == nil || mc.current == nil {
+		return
+	}
+	mc.current.envFallbackCallsForTask++
+	_ = success // reserved for future success/failure differentiation per Story 29-5
+}
+
+// RecordEnvFallbackHalt records that env-fallback was skipped due to call limit
+// reached (Story 29-5 / E-2c). Increments run-level envFallbackHalts (no
+// per-task counter — halt is a one-time event per task at most). Nil receiver
+// is a no-op.
+func (mc *MetricsCollector) RecordEnvFallbackHalt() {
+	if mc == nil {
+		return
+	}
+	mc.envFallbackHalts++
+}
+
+// RecordRetryHintInjected records a retry-hint AppendSystemPrompt injection for
+// the current task (Story 30-2 / D-2c). Increments task-local
+// retryHintsInjectedForTask. Run-level RetryHintInjectedTotal aggregates all
+// injections in Finish(). Nil receiver or no-current-task is a no-op.
+func (mc *MetricsCollector) RecordRetryHintInjected() {
+	if mc == nil || mc.current == nil {
+		return
+	}
+	mc.current.retryHintsInjectedForTask++
 }
 
 // CategorizeError classifies an error as transient, persistent, or unknown
