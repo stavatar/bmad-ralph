@@ -157,3 +157,15 @@ func RemoveFindings(findingsPath string, ids []int) ([]ReviewFinding, error) {
 
 	return findings, nil
 }
+
+// hasSeverityAboveLow returns true if any finding has Severity != "LOW".
+// Empty severity strings are treated as non-LOW for safety (Story 28.3 defense:
+// if severity didn't parse correctly, prefer escalation over silent-accept).
+func hasSeverityAboveLow(findings []ReviewFinding) bool {
+	for _, f := range findings {
+		if f.Severity != "LOW" {
+			return true
+		}
+	}
+	return false
+}

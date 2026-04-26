@@ -616,7 +616,7 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 //  1. callDiagnosticRouter invokes Haiku (RunDiagnostic) to classify the failure.
 //  2. Route on DiagnosticResult.Action — symmetric with handleExhausted (AC-D3.1):
 //     - "continue":     increment DiagnosticContinueCount, return escalationRetry
-//                       (M-1: max 1 continue per task; at limit fall through to handleDecompose).
+//     (M-1: max 1 continue per task; at limit fall through to handleDecompose).
 //     - "rewrite":      delegate to handleRewrite.
 //     - "prerequisite": delegate to handleEpicRegen.
 //     - "decompose":    delegate to handleDecompose (AC-D2.5).
@@ -666,6 +666,71 @@ func (r *Runner) handleSpinning(ctx context.Context, taskEsc *TaskEscalation) (e
 	default:
 		log.Warn("[escalation] unknown diagnostic verdict, defaulting to decompose", "verdict", diag.Action, "reason", diag.Reason)
 		return r.handleDecompose(ctx, taskEsc)
+	}
+}
+
+// handleFilterToZero routes a filter-to-zero escalation (Story 28.3): the
+// progressive review filter dropped every finding, but at least one of the
+// dropped findings had severity above LOW (so we cannot safely accept the
+// task as clean). It owns its own diagnostic-router call and EscalationHistory
+// channel ("FILTER_TO_ZERO") — separate from handleSpinning ("SPINNING") to
+// keep telemetry channels distinct (HIGH #4 v2.16-review) and to avoid the
+// infinite-loop class of bugs that motivated the v2.17 redesign.
+//
+// Routing mirrors handleSpinning's enum-switch-completeness invariant:
+//   - "continue":    return escalationRetry — caller (Execute loop) will
+//     ClearFindingsFile and continue the review cycle.
+//     NOTE: filter-to-zero does NOT impose its own per-task
+//     DiagnosticContinueCount limit because the outer
+//     `filterToZeroEscalationsForTask >= cfg.FilterToZeroEscalationLimit`
+//     guard already bounds the loop.
+//   - "rewrite":     delegate to handleRewrite.
+//   - "prerequisite":delegate to handleEpicRegen (symmetric with handleSpinning).
+//   - "decompose":   delegate to handleDecompose.
+//   - "epic_regen":  delegate to handleEpicRegen.
+//   - "smoke_test":  delegate to handleSmokeTest.
+//   - default / router-error: log + return escalationHalt so the caller halts
+//     with ErrFilterToZeroLimitReached (the unknown-verdict guard mandated by AC-9).
+//
+// EscalationStep with StepName="FILTER_TO_ZERO" is appended by the caller after
+// this method returns — keeping the append at the call site mirrors the
+// handleSpinning pattern (see runner.go SPINNING block) and lets the caller
+// record the chosen escalationAction in the Action field.
+func (r *Runner) handleFilterToZero(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, *DiagnosticResult, error) {
+	log := r.logger()
+
+	diag, err := r.callDiagnosticRouter(ctx, taskEsc)
+	if err != nil {
+		log.Warn("[escalation] filter-to-zero diagnostic router failed, halting", "error", err.Error())
+		return escalationHalt, nil, nil
+	}
+
+	log.Info("[escalation] filter-to-zero diagnostic", "action", diag.Action, "reason", diag.Reason)
+
+	switch diag.Action {
+	case "continue":
+		return escalationRetry, diag, nil
+	case "rewrite":
+		act, hErr := r.handleRewrite(ctx, taskEsc)
+		return act, diag, hErr
+	case "prerequisite":
+		act, hErr := r.handleEpicRegen(ctx, taskEsc)
+		return act, diag, hErr
+	case "decompose":
+		act, hErr := r.handleDecompose(ctx, taskEsc)
+		return act, diag, hErr
+	case "epic_regen":
+		act, hErr := r.handleEpicRegen(ctx, taskEsc)
+		return act, diag, hErr
+	case "smoke_test":
+		act, hErr := r.handleSmokeTest(ctx, taskEsc)
+		return act, diag, hErr
+	default:
+		log.Warn("[escalation] unknown diagnostic verdict in filter-to-zero, halting",
+			"verdict", diag.Action,
+			"reason", diag.Reason,
+		)
+		return escalationHalt, diag, nil
 	}
 }
 

@@ -1293,16 +1293,17 @@ func (r *Runner) execute(ctx context.Context) error {
 
 		// Review cycle loop: per-task counter, resets when clean (AC3, AC4)
 		reviewCycles := 0
-		reviewFailedCount := 0            // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
-		prevFindingsText := ""            // Story 9.3: previous cycle findings for incremental review context
-		prevFindingsHash := ""            // Story 27.2: P3 hallucination detection — hash of previous cycle findings
-		hallucCount := 0                  // Story 27.2: P3 consecutive identical-findings counter
-		wasSkipped := false               // Story 5.5: emergency skip exits without completedTasks++ or gate check
-		reviewExhausted := false          // BUG-2: review exhaust continues to next task instead of aborting
-		lastKnownSHA := ""                // Track last HEAD SHA for FinishTask on error paths (MINOR-2)
-		var lastDiffStats *DiffStats      // DESIGN-4: last execute diff stats for review model selection
-		skipExecutePhase := preFlightSkip // true when commit already exists → skip execute, go to review
-		var rr ReviewResult               // Story 27.3: declared before loop so P1 in execute phase can update rr.Findings
+		reviewFailedCount := 0              // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
+		filterToZeroEscalationsForTask := 0 // Story 28.3: per-task filter-to-zero escalation counter (incremented BEFORE diag.Action switch per CRITICAL #1 v2.26)
+		prevFindingsText := ""              // Story 9.3: previous cycle findings for incremental review context
+		prevFindingsHash := ""              // Story 27.2: P3 hallucination detection — hash of previous cycle findings
+		hallucCount := 0                    // Story 27.2: P3 consecutive identical-findings counter
+		wasSkipped := false                 // Story 5.5: emergency skip exits without completedTasks++ or gate check
+		reviewExhausted := false            // BUG-2: review exhaust continues to next task instead of aborting
+		lastKnownSHA := ""                  // Track last HEAD SHA for FinishTask on error paths (MINOR-2)
+		var lastDiffStats *DiffStats        // DESIGN-4: last execute diff stats for review model selection
+		skipExecutePhase := preFlightSkip   // true when commit already exists → skip execute, go to review
+		var rr ReviewResult                 // Story 27.3: declared before loop so P1 in execute phase can update rr.Findings
 		for {
 			cycleStart := time.Now() // MINOR-7: track full cycle duration
 
@@ -2160,6 +2161,10 @@ func (r *Runner) execute(ctx context.Context) error {
 					params = ApplyMinSeverityFloor(params, effectiveCycle, ParseSeverity(r.Cfg.ReviewMinSeverity))
 				}
 				beforeCount := len(rr.Findings)
+				// Story 28.3 AC-5: snapshot pre-filter findings for filter-to-zero severity check.
+				// Used by hasSeverityAboveLow below to distinguish anti-cycling LOW-only branch
+				// from the escalation branch (any non-LOW finding was dropped).
+				beforeFilter := append([]ReviewFinding(nil), rr.Findings...)
 				filtered := FilterBySeverity(rr.Findings, params.MinSeverity)
 				truncated := TruncateFindings(filtered, params.MaxFindings)
 
@@ -2209,19 +2214,115 @@ func (r *Runner) execute(ctx context.Context) error {
 					log.Warn("failed to number findings after filter", "error", numErr.Error())
 				}
 
-				// If filtering reduced findings to zero, treat as implicitly clean.
-				// Mark the task done so the outer loop advances; no execute needed.
+				// Story 28.3: filter-to-zero (Findings empty after FilterBySeverity+Truncate).
+				// Two branches per design v2.27:
+				//   Branch A (anti-cycling): all dropped findings were LOW — accept the task as clean,
+				//     do NOT increment filterToZeroEscalationsForTask. Symmetric with the legacy behaviour.
+				//   Branch B (escalation): at least one dropped finding had severity above LOW — escalate
+				//     via callDiagnosticRouter on a dedicated channel ("FILTER_TO_ZERO" StepName), bound
+				//     by cfg.FilterToZeroEscalationLimit, with halt via ErrFilterToZeroLimitReached.
+				// CRITICAL #1 v2.26: increment happens BEFORE the verdict switch — every verdict equally
+				// counts toward the limit, otherwise "continue" could loop forever.
 				if len(rr.Findings) == 0 {
-					log.Info("review accepted: all findings filtered below threshold",
-						"task", taskText,
-					)
-					_ = ClearFindingsFile(r.Cfg.ProjectRoot)
-					commitOrphanedFixes(ctx, r.Git, TaskHash(taskText), log)
-					taskDescFilter := taskDescription(taskText)
-					if skipErr := SkipTask(r.TasksFile, taskDescFilter); skipErr != nil {
-						// "task not found" means executor already marked it done — fine.
-						log.Warn("review accepted: skip task warning", "err", skipErr.Error())
+					if !hasSeverityAboveLow(beforeFilter) {
+						// === Branch A: anti-cycling (all dropped were LOW) ===
+						log.Info("review accepted: all findings were LOW",
+							"task", taskText,
+						)
+						_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+						commitOrphanedFixes(ctx, r.Git, TaskHash(taskText), log)
+						taskDescFilter := taskDescription(taskText)
+						if skipErr := SkipTask(r.TasksFile, taskDescFilter); skipErr != nil {
+							// "task not found" means executor already marked it done — fine.
+							log.Warn("review accepted: skip task warning", "err", skipErr.Error())
+						}
+						break
 					}
+
+					// === Branch B: at least one dropped finding had severity above LOW ===
+					filterToZeroEscalationsForTask++ // CRITICAL #1 v2.26: increment BEFORE limit check and BEFORE switch.
+
+					if filterToZeroEscalationsForTask >= r.Cfg.FilterToZeroEscalationLimit {
+						log.Error("filter-to-zero limit reached",
+							"task", taskText,
+							"limit", fmt.Sprintf("%d", r.Cfg.FilterToZeroEscalationLimit),
+							"escalations", fmt.Sprintf("%d", filterToZeroEscalationsForTask),
+						)
+						if r.Metrics != nil {
+							r.Metrics.RecordError("filter_to_zero_limit_reached",
+								fmt.Sprintf("filter-to-zero escalation limit %d reached for %q",
+									r.Cfg.FilterToZeroEscalationLimit, taskText))
+							r.Metrics.FinishTask("error", lastKnownSHA)
+						}
+						reviewExhausted = true
+						anyReviewExhausted = true
+						return fmt.Errorf("runner: execute: %w", config.ErrFilterToZeroLimitReached)
+					}
+
+					if r.Metrics != nil {
+						r.Metrics.RecordFilterToZeroEscalation()
+					}
+					log.Warn("filter-to-zero with non-LOW findings, escalating to diagnostic",
+						"task", taskText,
+						"escalations", fmt.Sprintf("%d", filterToZeroEscalationsForTask),
+					)
+
+					ftzAction, ftzDiag, ftzErr := r.handleFilterToZero(ctx, &taskEsc)
+					if ftzErr != nil {
+						return fmt.Errorf("runner: handle filter-to-zero: %w", ftzErr)
+					}
+					r.persistEscalation(TaskHash(taskText), &taskEsc)
+
+					verdict := ""
+					reason := ""
+					if ftzDiag != nil {
+						verdict = ftzDiag.Action
+						reason = ftzDiag.Reason
+					}
+					taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+						StepName: "FILTER_TO_ZERO",
+						Action:   verdict,
+						Result:   reason,
+					})
+
+					switch ftzAction {
+					case escalationRetry:
+						// Diagnostic verdict was "continue" — clear findings file (HIGH #2 v2.26 symmetry
+						// with Failed-branch v2.20) and retry the review cycle.
+						_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+						log.Info("filter-to-zero diagnostic: continue, retrying review cycle",
+							"task", taskText,
+						)
+						continue
+					case escalationRewrite:
+						reviewCycles = 0
+						consecutiveNoCommit = 0
+						prevFindingsHash = ""
+						hallucCount = 0
+						continue
+					case escalationEpicRegen:
+						reviewCycles = 0
+						consecutiveNoCommit = 0
+						prevFindingsHash = ""
+						hallucCount = 0
+						continue
+					case escalationSkipFindings:
+						// Smoke-test disagreed with reviewer — accept as clean (cf. handleSpinning case).
+						r.acceptAsClean(ctx, taskText, "FILTER_TO_ZERO", &taskEsc, log)
+						break
+					case escalationHalt:
+						// Unknown verdict, router error, or explicit halt verdict — halt with sentinel.
+						log.Error("filter-to-zero halt", "task", taskText, "verdict", verdict)
+						if r.Metrics != nil {
+							r.Metrics.RecordError("filter_to_zero_limit_reached",
+								fmt.Sprintf("filter-to-zero halted on verdict %q for %q", verdict, taskText))
+							r.Metrics.FinishTask("error", lastKnownSHA)
+						}
+						reviewExhausted = true
+						anyReviewExhausted = true
+						return fmt.Errorf("runner: execute: %w", config.ErrFilterToZeroLimitReached)
+					}
+					// escalationSkipFindings fallthrough: break out of the review cycle loop.
 					break
 				}
 			}
