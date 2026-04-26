@@ -10,6 +10,11 @@ var (
 	ErrNoTasks       = errors.New("no tasks found")
 	ErrMaxRetries    = errors.New("max retries exceeded")
 	ErrIncompleteRun = errors.New("incomplete run: some tasks exhausted review retries")
+	// C-2 review-capitulation fix sentinels (Story 28.7).
+	// ErrReviewFormatBroken — types 2/3 (malformed/partial verdict) retries exhausted (design v2.6/v2.11).
+	// ErrFilterToZeroLimitReached — filter-to-zero escalation limit reached (design v2.17).
+	ErrReviewFormatBroken       = errors.New("review format broken: malformed retry limit reached")
+	ErrFilterToZeroLimitReached = errors.New("filter-to-zero escalation limit reached")
 )
 
 // ExitCodeError represents a Claude CLI exit with a specific code.

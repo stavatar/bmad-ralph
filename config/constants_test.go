@@ -130,6 +130,32 @@ func TestActionQuit_Value(t *testing.T) {
 	}
 }
 
+// Story 28.7: value-tests for C-2 fix default limits.
+
+func TestDefaultReviewSessionFailedRetryLimit_Value(t *testing.T) {
+	if DefaultReviewSessionFailedRetryLimit != 3 {
+		t.Errorf("DefaultReviewSessionFailedRetryLimit = %d, want 3", DefaultReviewSessionFailedRetryLimit)
+	}
+}
+
+func TestDefaultReviewMalformedRetryLimit_Value(t *testing.T) {
+	if DefaultReviewMalformedRetryLimit != 2 {
+		t.Errorf("DefaultReviewMalformedRetryLimit = %d, want 2", DefaultReviewMalformedRetryLimit)
+	}
+}
+
+func TestDefaultFormatterCallLimit_Value(t *testing.T) {
+	if DefaultFormatterCallLimit != 1 {
+		t.Errorf("DefaultFormatterCallLimit = %d, want 1", DefaultFormatterCallLimit)
+	}
+}
+
+func TestDefaultFilterToZeroEscalationLimit_Value(t *testing.T) {
+	if DefaultFilterToZeroEscalationLimit != 2 {
+		t.Errorf("DefaultFilterToZeroEscalationLimit = %d, want 2", DefaultFilterToZeroEscalationLimit)
+	}
+}
+
 func TestSourceFieldRegex(t *testing.T) {
 	tests := []struct {
 		name  string

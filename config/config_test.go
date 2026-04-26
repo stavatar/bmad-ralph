@@ -2302,6 +2302,89 @@ func TestConfig_Validate_ValidEscalationFields(t *testing.T) {
 	}
 }
 
+// =============================================================================
+// Story 28.7: C-2 review-capitulation fix limits — Validate + Defaults round-trip
+// =============================================================================
+
+// TestConfig_Validate_C2Limits verifies the four new limits introduced in
+// Story 28.7 (ReviewSessionFailedRetryLimit, ReviewMalformedRetryLimit,
+// FormatterCallLimit, FilterToZeroEscalationLimit). For each field: =0 is
+// accepted (semantically "do not perform this operation at all"), negative is
+// rejected with substring of the YAML name in the error message, and large
+// values (1000) are accepted (no upper cap per design v2.12).
+func TestConfig_Validate_C2Limits(t *testing.T) {
+	tests := []struct {
+		name       string
+		mutate     func(*Config)
+		wantErr    bool
+		wantSubstr string
+	}{
+		{"ReviewSessionFailedRetryLimit=0 accepted", func(c *Config) { c.ReviewSessionFailedRetryLimit = 0 }, false, ""},
+		{"ReviewSessionFailedRetryLimit=-1 rejected", func(c *Config) { c.ReviewSessionFailedRetryLimit = -1 }, true, "review_session_failed_retry_limit"},
+		{"ReviewSessionFailedRetryLimit=1000 accepted", func(c *Config) { c.ReviewSessionFailedRetryLimit = 1000 }, false, ""},
+		{"ReviewMalformedRetryLimit=0 accepted", func(c *Config) { c.ReviewMalformedRetryLimit = 0 }, false, ""},
+		{"ReviewMalformedRetryLimit=-1 rejected", func(c *Config) { c.ReviewMalformedRetryLimit = -1 }, true, "review_malformed_retry_limit"},
+		{"ReviewMalformedRetryLimit=1000 accepted", func(c *Config) { c.ReviewMalformedRetryLimit = 1000 }, false, ""},
+		{"FormatterCallLimit=0 accepted", func(c *Config) { c.FormatterCallLimit = 0 }, false, ""},
+		{"FormatterCallLimit=-1 rejected", func(c *Config) { c.FormatterCallLimit = -1 }, true, "formatter_call_limit"},
+		{"FormatterCallLimit=1000 accepted", func(c *Config) { c.FormatterCallLimit = 1000 }, false, ""},
+		{"FilterToZeroEscalationLimit=0 accepted", func(c *Config) { c.FilterToZeroEscalationLimit = 0 }, false, ""},
+		{"FilterToZeroEscalationLimit=-1 rejected", func(c *Config) { c.FilterToZeroEscalationLimit = -1 }, true, "filter_to_zero_escalation_limit"},
+		{"FilterToZeroEscalationLimit=1000 accepted", func(c *Config) { c.FilterToZeroEscalationLimit = 1000 }, false, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultConfig() // base fixture from defaults.yaml
+			applyPlanDefaults(cfg) // fill plan_context_budget etc. (matches Load() flow)
+			applyEscalationDefaults(cfg)
+			tt.mutate(cfg)
+			err := cfg.Validate()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Validate: expected error, got nil")
+				}
+				if !strings.Contains(err.Error(), tt.wantSubstr) {
+					t.Errorf("error = %q, want containing %q", err.Error(), tt.wantSubstr)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("Validate: unexpected error: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// TestConfig_Defaults_C2Limits verifies that Load() (with no .ralph/config.yaml)
+// populates the four C-2 limits from defaults.yaml matching the exported
+// Default* constants. Regression guard against drift between defaults.yaml and
+// the Default* constants.
+func TestConfig_Defaults_C2Limits(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".ralph"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	cfg, err := Load(CLIFlags{})
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+
+	if cfg.ReviewSessionFailedRetryLimit != DefaultReviewSessionFailedRetryLimit {
+		t.Errorf("ReviewSessionFailedRetryLimit = %d, want DefaultReviewSessionFailedRetryLimit (%d)", cfg.ReviewSessionFailedRetryLimit, DefaultReviewSessionFailedRetryLimit)
+	}
+	if cfg.ReviewMalformedRetryLimit != DefaultReviewMalformedRetryLimit {
+		t.Errorf("ReviewMalformedRetryLimit = %d, want DefaultReviewMalformedRetryLimit (%d)", cfg.ReviewMalformedRetryLimit, DefaultReviewMalformedRetryLimit)
+	}
+	if cfg.FormatterCallLimit != DefaultFormatterCallLimit {
+		t.Errorf("FormatterCallLimit = %d, want DefaultFormatterCallLimit (%d)", cfg.FormatterCallLimit, DefaultFormatterCallLimit)
+	}
+	if cfg.FilterToZeroEscalationLimit != DefaultFilterToZeroEscalationLimit {
+		t.Errorf("FilterToZeroEscalationLimit = %d, want DefaultFilterToZeroEscalationLimit (%d)", cfg.FilterToZeroEscalationLimit, DefaultFilterToZeroEscalationLimit)
+	}
+}
+
 // TestConfig_Load_EscalationYAMLRoundtrip verifies YAML roundtrip for escalation fields (AC-1, AC-5).
 func TestConfig_Load_EscalationYAMLRoundtrip(t *testing.T) {
 	dir := t.TempDir()

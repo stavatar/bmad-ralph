@@ -77,13 +77,23 @@ type Config struct {
 	RegenModel                 string             `yaml:"regen_model"`
 	TailReplanMax              int                `yaml:"tail_replan_max"`
 	EscalationBudgetUSD        float64            `yaml:"escalation_budget_usd"`
-	FindingsChunkSize          int                `yaml:"findings_chunk_size"`
-	MaxDecomposeDepth          int                `yaml:"max_decompose_depth"`
-	DecomposeBranchFactor      int                `yaml:"decompose_branch_factor"`
-	LogDir                     string             `yaml:"log_dir"`
-	StoriesDir                 string             `yaml:"stories_dir"`
-	ProjectRoot                string             `yaml:"-"`
-	RunID                      string             `yaml:"-"` // Runtime-only: UUID v4 set by cmd/ralph, not from config file
+	// C-2 review-capitulation fix limits (Story 28.7). Semantics: =0 means
+	// "do not perform this operation at all" (halt on first failure of the
+	// corresponding kind). Negative values are rejected by Validate.
+	// Implementation contract: `if count >= limit { halt }`, where count is
+	// 0-initialized and incremented AFTER each failure. Stories 28.3/28.4/28.5
+	// consume these fields; 28.7 only adds them as a stable foundation.
+	ReviewSessionFailedRetryLimit int    `yaml:"review_session_failed_retry_limit"` // default 3
+	ReviewMalformedRetryLimit     int    `yaml:"review_malformed_retry_limit"`      // default 2
+	FormatterCallLimit            int    `yaml:"formatter_call_limit"`              // default 1
+	FilterToZeroEscalationLimit   int    `yaml:"filter_to_zero_escalation_limit"`   // default 2
+	FindingsChunkSize             int    `yaml:"findings_chunk_size"`
+	MaxDecomposeDepth             int    `yaml:"max_decompose_depth"`
+	DecomposeBranchFactor         int    `yaml:"decompose_branch_factor"`
+	LogDir                        string `yaml:"log_dir"`
+	StoriesDir                    string `yaml:"stories_dir"`
+	ProjectRoot                   string `yaml:"-"`
+	RunID                         string `yaml:"-"` // Runtime-only: UUID v4 set by cmd/ralph, not from config file
 }
 
 // CLIFlags holds command-line flag values for the three-level cascade:
@@ -125,6 +135,13 @@ const (
 	// Recursive-decomposition defaults (Story D.1 / Epic: escalation-decomposition).
 	DefaultMaxDecomposeDepth     = 3
 	DefaultDecomposeBranchFactor = 4
+
+	// C-2 review-capitulation fix limits (Story 28.7). Untyped int literals
+	// (per code-quality-patterns: "Typed constant in untyped const block").
+	DefaultReviewSessionFailedRetryLimit = 3 // 3 retries on review session crash without output (type 1)
+	DefaultReviewMalformedRetryLimit     = 2 // 2 retries on malformed/partial-verdict review output (types 2/3)
+	DefaultFormatterCallLimit            = 1 // 1 formatter session per task (Haiku reformat of malformed review-findings.md)
+	DefaultFilterToZeroEscalationLimit   = 2 // 2 filter-to-zero escalations before halt
 )
 
 func defaultConfig() *Config {
@@ -408,6 +425,21 @@ func (c *Config) Validate() error {
 	}
 	if c.FindingsChunkSize < 0 {
 		return fmt.Errorf("config: validate: findings_chunk_size must be >= 0, got %d", c.FindingsChunkSize)
+	}
+	// C-2 review-capitulation fix limits (Story 28.7). Negative values rejected;
+	// =0 accepted (semantically "do not perform this operation at all"); no upper
+	// cap (per design v2.12 — natural limits like overall budget contain misuse).
+	if c.ReviewSessionFailedRetryLimit < 0 {
+		return fmt.Errorf("config: validate: review_session_failed_retry_limit must be >= 0, got %d", c.ReviewSessionFailedRetryLimit)
+	}
+	if c.ReviewMalformedRetryLimit < 0 {
+		return fmt.Errorf("config: validate: review_malformed_retry_limit must be >= 0, got %d", c.ReviewMalformedRetryLimit)
+	}
+	if c.FormatterCallLimit < 0 {
+		return fmt.Errorf("config: validate: formatter_call_limit must be >= 0, got %d", c.FormatterCallLimit)
+	}
+	if c.FilterToZeroEscalationLimit < 0 {
+		return fmt.Errorf("config: validate: filter_to_zero_escalation_limit must be >= 0, got %d", c.FilterToZeroEscalationLimit)
 	}
 	// Decomposition depth/branching (Story D.1 AC-D1.7). Validate rejects explicit
 	// out-of-range user values (< 0, > 5). Zero is treated as "not set" and survives

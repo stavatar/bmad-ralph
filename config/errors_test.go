@@ -25,6 +25,13 @@ func TestErrNoTasks_Is_WrappedUnwraps(t *testing.T) {
 		{"ErrNoTasks double-wrapped", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ErrNoTasks)), ErrNoTasks, true},
 		{"ErrMaxRetries double-wrapped", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ErrMaxRetries)), ErrMaxRetries, true},
 		{"ErrIncompleteRun double-wrapped", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ErrIncompleteRun)), ErrIncompleteRun, true},
+		// Story 28.7: C-2 review-capitulation fix sentinels.
+		{"ErrReviewFormatBroken unwraps", fmt.Errorf("runner: review: %w", ErrReviewFormatBroken), ErrReviewFormatBroken, true},
+		{"ErrReviewFormatBroken double-wrapped", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ErrReviewFormatBroken)), ErrReviewFormatBroken, true},
+		{"ErrReviewFormatBroken is not ErrFilterToZeroLimitReached", ErrReviewFormatBroken, ErrFilterToZeroLimitReached, false},
+		{"ErrFilterToZeroLimitReached unwraps", fmt.Errorf("runner: review: %w", ErrFilterToZeroLimitReached), ErrFilterToZeroLimitReached, true},
+		{"ErrFilterToZeroLimitReached double-wrapped", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", ErrFilterToZeroLimitReached)), ErrFilterToZeroLimitReached, true},
+		{"ErrFilterToZeroLimitReached is not ErrReviewFormatBroken", ErrFilterToZeroLimitReached, ErrReviewFormatBroken, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
