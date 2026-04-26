@@ -198,12 +198,16 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	if reviewKnowledgeErr != nil {
 		return ReviewResult{}, fmt.Errorf("runner: review: build knowledge: %w", reviewKnowledgeErr)
 	}
-	reviewKnowledge["__LEARNINGS_CONTENT__"] = "" // H7: no self-review of own writes
+	// Story 30-1 (D-2a): __LEARNINGS_CONTENT__ placeholder removed from review.md;
+	// the assignment below is a defensive no-op (template engine ignores missing
+	// placeholders) — preserved to keep the H7 self-review-loop guard intent
+	// explicit for callers who may re-introduce the placeholder.
+	reviewKnowledge["__LEARNINGS_CONTENT__"] = "" // H7: no self-review of own writes (defensive — placeholder removed in 30-1)
 
 	reviewReplacements := map[string]string{
 		"__TASK_CONTENT__":       currentTaskText,
 		"__SERENA_HINT__":        rc.SerenaHint,
-		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(rc.AgentDir),
 		"__TASKS_FILE_PATH__":    rc.TasksFile,
 		"__TASK_BASE_SHA__":      rc.TaskBaseSHA,
 		"__FINDINGS_FILE_PATH__": filepath.Join(rc.Cfg.ProjectRoot, "review-findings.md"),
@@ -546,30 +550,97 @@ func truncateFindingsFile(path string) error {
 	return os.WriteFile(path, []byte{}, 0644)
 }
 
-// BuildAgentPromptsContent assembles the inline sub-agent prompt block for injection
-// into the review prompt. Agent prompts are embedded in the ralph binary and injected
-// at runtime — the target project does NOT need to contain any agent prompt files.
-func BuildAgentPromptsContent() string {
-	type agentDef struct {
-		name   string
-		prompt string
-	}
-	agents := []agentDef{
-		{"quality", agentQualityPrompt},
-		{"implementation", agentImplementationPrompt},
-		{"simplification", agentSimplificationPrompt},
-		{"design-principles", agentDesignPrinciplesPrompt},
-		{"test-coverage", agentTestCoveragePrompt},
-	}
+// subAgentNames lists the 5 sub-agent prompt file basenames (without `.md`)
+// in the order Claude reads them in the review session. Order is stable and
+// matches the historical inline injection order (quality → implementation →
+// simplification → design-principles → test-coverage).
+var subAgentNames = []string{
+	"quality",
+	"implementation",
+	"simplification",
+	"design-principles",
+	"test-coverage",
+}
+
+// subAgentPromptByName maps a basename to the embedded prompt content.
+// Used by SetupSubAgentFiles to write each prompt to disk.
+var subAgentPromptByName = map[string]string{
+	"quality":           agentQualityPrompt,
+	"implementation":    agentImplementationPrompt,
+	"simplification":    agentSimplificationPrompt,
+	"design-principles": agentDesignPrinciplesPrompt,
+	"test-coverage":     agentTestCoveragePrompt,
+}
+
+// BuildAgentPromptsContent returns a compact reference block listing the 5
+// sub-agent prompt file paths under agentDir. Sub-agents are launched via the
+// Task tool with their prompt loaded via Read from <agentDir>/<name>.md.
+//
+// Story 30-1 (D-2a) reduced inline ~17 KB injection to a ~1-2 KB reference
+// block to avoid review-session truncation on large diffs. Sub-agent prompt
+// files are deployed to .ralph/agents/ at run start by SetupSubAgentFiles.
+//
+// Caller MUST invoke SetupSubAgentFiles first so file paths are valid when
+// Claude reads them. Pass the absolute path returned by SetupSubAgentFiles
+// as the agentDir argument.
+func BuildAgentPromptsContent(agentDir string) string {
 	var sb strings.Builder
-	for i, a := range agents {
+	for i, name := range subAgentNames {
 		if i > 0 {
-			sb.WriteString("\n\n---\n\n")
+			sb.WriteString("\n\n")
 		}
-		fmt.Fprintf(&sb, "#### Agent %d: %s\n\n", i+1, a.name)
-		sb.WriteString(a.prompt)
+		fmt.Fprintf(&sb,
+			"#### Agent %d: %s\n\nPrompt file: %s/%s.md\n(Read via Read tool, then invoke this agent via Task tool with that prompt as system instruction.)\n",
+			i+1, name, agentDir, name)
 	}
 	return sb.String()
+}
+
+// SetupSubAgentFiles writes the 5 embedded sub-agent prompts to
+// <projectRoot>/.ralph/agents/<name>.md at run start. The directory
+// .ralph/agents is created if absent. Files are overwritten on every run
+// (immutable from the project's perspective; ralph owns this directory).
+//
+// Caller (typically Run() before r.Execute) MUST invoke this before
+// BuildAgentPromptsContent so file paths are valid when Claude reads them
+// via the Task tool.
+//
+// Returns the absolute path of the agent directory (.../.ralph/agents) for
+// passing to BuildAgentPromptsContent. Errors are wrapped with
+// "runner: setup sub-agent files: %w" prefix.
+//
+// Defensive: refuses to overwrite a non-regular file (symlink, device, …)
+// to mitigate the symlink-attack vector — see Edge case #5 in Story 30-1.
+//
+// Story 30-1 (D-2a).
+func SetupSubAgentFiles(projectRoot string) (string, error) {
+	absRoot, err := filepath.Abs(projectRoot)
+	if err != nil {
+		return "", fmt.Errorf("runner: setup sub-agent files: abs: %w", err)
+	}
+	agentDir := filepath.Join(absRoot, ".ralph", "agents")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		return "", fmt.Errorf("runner: setup sub-agent files: mkdir: %w", err)
+	}
+	for _, name := range subAgentNames {
+		path := filepath.Join(agentDir, name+".md")
+		// Defensive symlink check: refuse to overwrite anything that exists
+		// at the target path but is not a regular file. Prevents an attacker-
+		// or accident-planted symlink from being overwritten via os.WriteFile.
+		if info, lstatErr := os.Lstat(path); lstatErr == nil {
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("runner: setup sub-agent files: refusing to overwrite non-regular file %s (mode=%v)", path, info.Mode())
+			}
+		}
+		content, ok := subAgentPromptByName[name]
+		if !ok {
+			return "", fmt.Errorf("runner: setup sub-agent files: missing embed for %s", name)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			return "", fmt.Errorf("runner: setup sub-agent files: write %s: %w", name, err)
+		}
+	}
+	return agentDir, nil
 }
 
 // taskDescription extracts the description from a task line, stripping the
@@ -1052,6 +1123,7 @@ type RunConfig struct {
 	PrevFindings    string            // previous cycle findings text for incremental review context
 	Env             map[string]string // environment variables passed to review session (e.g., RALPH_COMPACT_COUNTER)
 	TaskBaseSHA     string            // SHA before first commit of current task — review diffs from here
+	AgentDir        string            // absolute path to deployed sub-agent prompts directory; used by BuildAgentPromptsContent (Story 30-1 / D-2a)
 }
 
 // Runner orchestrates the execute-review loop with injectable dependencies.
@@ -1089,6 +1161,7 @@ type Runner struct {
 	CrossModelSmokeTestFn func(ctx context.Context, cfg *config.Config, params SmokeTestParams) (*SmokeTestResult, error)   // injectable for testing; nil = CrossModelSmokeTest (AC-D4.5)
 	lastVerifyOutput      string                                                                                            // output from last RunVerifyCommand after commit (Story 22.5)
 	nextAppendSysPrompt   string                                                                                            // one-shot injection for next session.Execute (Story 23.1)
+	AgentDir              string                                                                                            // absolute path to deployed sub-agent prompts directory; set by Run() via SetupSubAgentFiles (Story 30-1 / D-2a)
 }
 
 // logger returns the Runner's logger, falling back to NopLogger when Logger is nil.
@@ -1242,6 +1315,7 @@ func (r *Runner) execute(ctx context.Context) error {
 		SerenaHint: serenaHint,
 		Knowledge:  r.Knowledge,
 		Logger:     r.Logger,
+		AgentDir:   r.AgentDir,
 	}
 
 	// Story 6.1: snapshot LEARNINGS.md before task execution for post-validation diff
@@ -3064,6 +3138,15 @@ func Run(ctx context.Context, cfg *config.Config) (*RunMetrics, error) {
 		mc = NewMetricsCollector(cfg.RunID, pricing)
 	}
 
+	// Story 30-1 / D-2a: deploy sub-agent prompts to .ralph/agents/ at run start.
+	// Failure here is non-fatal — log and continue with empty AgentDir; review
+	// path will degrade gracefully (Claude's Read tool will report missing
+	// agent prompt files instead of the entire run halting on a setup error).
+	agentDir, agentSetupErr := SetupSubAgentFiles(cfg.ProjectRoot)
+	if agentSetupErr != nil {
+		runLog.Warn("setup sub-agent files failed", "error", agentSetupErr.Error())
+	}
+
 	r := &Runner{
 		Cfg:              cfg,
 		Git:              &ExecGitClient{Dir: cfg.ProjectRoot},
@@ -3075,6 +3158,7 @@ func Run(ctx context.Context, cfg *config.Config) (*RunMetrics, error) {
 		CodeIndexer:      indexer,
 		Logger:           runLog,
 		Metrics:          mc,
+		AgentDir:         agentDir,
 	}
 	if cfg.SimilarityWindow > 0 {
 		r.Similarity = NewSimilarityDetector(cfg.SimilarityWindow, cfg.SimilarityWarn, cfg.SimilarityHard)
@@ -3112,7 +3196,7 @@ func RunReview(ctx context.Context, rc RunConfig) error {
 			"__RALPH_KNOWLEDGE__":    "",
 			"__LEARNINGS_CONTENT__":  "",
 			"__SERENA_HINT__":        "",
-			"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+			"__AGENT_PROMPTS__":      BuildAgentPromptsContent(rc.AgentDir),
 			"__TASKS_FILE_PATH__":    rc.TasksFile,
 			"__TASK_BASE_SHA__":      rc.TaskBaseSHA,
 			"__FINDINGS_FILE_PATH__": filepath.Join(rc.Cfg.ProjectRoot, "review-findings.md"),

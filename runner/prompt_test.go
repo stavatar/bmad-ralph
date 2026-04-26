@@ -29,13 +29,17 @@ func executeReplacements() map[string]string {
 
 // reviewReplacements returns a base replacements map with all review template
 // placeholders set to empty. Callers override specific keys as needed.
+//
+// Story 30-1 (D-2a): __LEARNINGS_CONTENT__ key retained as defensive no-op
+// — review.md no longer contains the placeholder, but other template paths
+// may reuse this map.
 func reviewReplacements() map[string]string {
 	return map[string]string{
 		"__TASK_CONTENT__":       "",
 		"__RALPH_KNOWLEDGE__":    "",
 		"__LEARNINGS_CONTENT__":  "",
 		"__SERENA_HINT__":        "",
-		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent("/test/.ralph/agents"),
 		"__TASKS_FILE_PATH__":    "sprint-tasks.md",
 		"__TASK_BASE_SHA__":      "abc123",
 		"__FINDINGS_FILE_PATH__": "review-findings.md",
@@ -823,14 +827,19 @@ func TestPrompt_Execute_NoKnowledge(t *testing.T) {
 	}
 }
 
-// Task 9.12: Review prompt with knowledge sections
+// Task 9.12: Review prompt with knowledge sections.
+// Story 30-1 (D-2a) update: __LEARNINGS_CONTENT__ placeholder removed from
+// review.md (replaced by static "Consult LEARNINGS.md" reference). The
+// `learnings content "Recent review learning"` substring is no longer
+// expected in the rendered prompt — semantics now match
+// TestReviewPrompt_LearningsReplaced (added in Story 30-1).
 func TestPrompt_Review_KnowledgeSections(t *testing.T) {
 	data := config.TemplateData{}
 	replacements := map[string]string{
 		"__TASK_CONTENT__":       "Implement feature X",
 		"__RALPH_KNOWLEDGE__":    "Distilled review patterns",
-		"__LEARNINGS_CONTENT__":  "Recent review learning",
-		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__LEARNINGS_CONTENT__":  "Recent review learning", // no-op after 30-1: placeholder absent in review.md
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent("/test/.ralph/agents"),
 		"__TASKS_FILE_PATH__":    "sprint-tasks.md",
 		"__TASK_BASE_SHA__":      "abc123",
 		"__FINDINGS_FILE_PATH__": "review-findings.md",
@@ -849,9 +858,10 @@ func TestPrompt_Review_KnowledgeSections(t *testing.T) {
 		{"distilled section", "Distilled Knowledge", true},
 		{"distilled content", "Distilled review patterns", true},
 		{"learnings section", "Recent Learnings", true},
-		{"learnings content", "Recent review learning", true},
+		{"learnings reference (30-1)", "Consult `LEARNINGS.md`", true},
 		{"no knowledge placeholder", "__RALPH_KNOWLEDGE__", false},
 		{"no learnings placeholder", "__LEARNINGS_CONTENT__", false},
+		{"no inline learnings content (30-1)", "Recent review learning", false},
 	}
 	for _, c := range checks {
 		t.Run(c.name, func(t *testing.T) {
@@ -868,14 +878,16 @@ func TestPrompt_Review_KnowledgeSections(t *testing.T) {
 	goldenTest(t, "TestPrompt_Review_KnowledgeSections", got)
 }
 
-// Task 9.13: Review prompt — __LEARNINGS_CONTENT__ empty for review
+// Task 9.13: Review prompt — __LEARNINGS_CONTENT__ empty for review.
+// Story 30-1 (D-2a) update: section now contains a static reference to
+// LEARNINGS.md instead of an empty placeholder substitution.
 func TestPrompt_Review_NoLearningsContent(t *testing.T) {
 	data := config.TemplateData{}
 	replacements := map[string]string{
 		"__TASK_CONTENT__":       "Review task",
 		"__RALPH_KNOWLEDGE__":    "Some rules",
-		"__LEARNINGS_CONTENT__":  "", // H7: review overrides to empty
-		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__LEARNINGS_CONTENT__":  "", // H7: review overrides to empty (defensive after 30-1; placeholder absent)
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent("/test/.ralph/agents"),
 		"__TASKS_FILE_PATH__":    "sprint-tasks.md",
 		"__TASK_BASE_SHA__":      "abc123",
 		"__FINDINGS_FILE_PATH__": "review-findings.md",
@@ -886,9 +898,12 @@ func TestPrompt_Review_NoLearningsContent(t *testing.T) {
 		t.Fatalf("AssemblePrompt error: %v", err)
 	}
 
-	// Section header exists but content is empty (placeholder replaced with "")
+	// Section header exists with a static LEARNINGS.md reference (Story 30-1).
 	if !strings.Contains(got, "Recent Learnings") {
 		t.Errorf("expected 'Recent Learnings' section header to be present")
+	}
+	if !strings.Contains(got, "Consult `LEARNINGS.md`") {
+		t.Errorf("expected 'Consult `LEARNINGS.md`' static reference (Story 30-1)")
 	}
 	// No actual learnings content between section header and next section
 	// The content should effectively be empty after the header
@@ -904,7 +919,7 @@ func TestPrompt_Review_InvariantUpdated(t *testing.T) {
 		"__TASK_CONTENT__":       "Review task",
 		"__RALPH_KNOWLEDGE__":    "",
 		"__LEARNINGS_CONTENT__":  "",
-		"__AGENT_PROMPTS__":      BuildAgentPromptsContent(),
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent("/test/.ralph/agents"),
 		"__TASKS_FILE_PATH__":    "sprint-tasks.md",
 		"__TASK_BASE_SHA__":      "abc123",
 		"__FINDINGS_FILE_PATH__": "review-findings.md",
@@ -922,6 +937,50 @@ func TestPrompt_Review_InvariantUpdated(t *testing.T) {
 	// New invariant: "MAY write to LEARNINGS.md"
 	if !strings.Contains(got, "MAY write to LEARNINGS.md") {
 		t.Errorf("review prompt should contain new invariant 'MAY write to LEARNINGS.md'")
+	}
+}
+
+// --- Story 30-1 / D-2a: review prompt size + LEARNINGS reference tests ---
+
+// TestReviewPrompt_SizeUnderLimit verifies the assembled review prompt is
+// under 20 KB (AC-9 — D-2a closes truncation root cause). Sanity floor of
+// 5 KB protects against template-engine collapse regressions.
+func TestReviewPrompt_SizeUnderLimit(t *testing.T) {
+	data := config.TemplateData{}
+	replacements := map[string]string{
+		"__TASK_CONTENT__":       "Implement feature X with realistic 200-char description that approximates a real BMad task line wording",
+		"__RALPH_KNOWLEDGE__":    strings.Repeat("Distilled rule line\n", 30), // ~600 bytes — typical projectRoot
+		"__LEARNINGS_CONTENT__":  "",                                          // Story 30-1: placeholder absent in review.md, no-op here
+		"__SERENA_HINT__":        "",
+		"__AGENT_PROMPTS__":      BuildAgentPromptsContent("/realistic/.ralph/agents"),
+		"__TASKS_FILE_PATH__":    "/realistic/sprint-tasks.md",
+		"__TASK_BASE_SHA__":      "abcdef1234567890abcdef1234567890abcdef12",
+		"__FINDINGS_FILE_PATH__": "/realistic/review-findings.md",
+	}
+	got, err := config.AssemblePrompt(reviewTemplate, data, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt: %v", err)
+	}
+	const limit = 20 * 1024
+	if len(got) > limit {
+		t.Errorf("review prompt size = %d bytes, want ≤ %d (Story 30-1 / D-2a)", len(got), limit)
+	}
+	// Sanity: protect against accidental template collapse to a tiny string.
+	const floor = 5 * 1024
+	if len(got) < floor {
+		t.Errorf("review prompt size = %d bytes, want ≥ %d (sanity floor)", len(got), floor)
+	}
+}
+
+// TestReviewPrompt_LearningsReplaced verifies the review template no longer
+// contains the __LEARNINGS_CONTENT__ placeholder and instead emits the
+// static "Consult LEARNINGS.md" reference (AC-12).
+func TestReviewPrompt_LearningsReplaced(t *testing.T) {
+	if strings.Contains(reviewTemplate, "__LEARNINGS_CONTENT__") {
+		t.Errorf("review.md must not contain __LEARNINGS_CONTENT__ placeholder (Story 30-1 / D-2a removed it)")
+	}
+	if !strings.Contains(reviewTemplate, "Consult `LEARNINGS.md`") {
+		t.Errorf("review.md must contain 'Consult `LEARNINGS.md`' static reference (Story 30-1)")
 	}
 }
 

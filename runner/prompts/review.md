@@ -191,7 +191,7 @@ __RALPH_KNOWLEDGE__
 
 ## Recent Learnings
 
-__LEARNINGS_CONTENT__
+Consult `LEARNINGS.md` (project root) via Read tool for accumulated patterns and constraints relevant to this task.
 {{- if .SerenaEnabled}}
 
 ## Code Navigation

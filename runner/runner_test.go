@@ -2480,18 +2480,204 @@ func TestDetermineReviewOutcome_Scenarios(t *testing.T) {
 	}
 }
 
-// TestBuildAgentPromptsContent_AllAgentsPresent verifies all 5 agent prompts are injected.
-func TestBuildAgentPromptsContent_AllAgentsPresent(t *testing.T) {
+// TestBuildAgentPromptsContent_ReferencesAllAgents verifies all 5 agent
+// prompts are referenced as file paths under the supplied agentDir.
+//
+// Story 30-1 (D-2a): semantics inverted from Story 28-6's
+// _AllAgentsPresent test — the function now returns FILE REFERENCES, not
+// inline prompt content. The pre-30-1 anti-disk-path assertion is
+// deliberately removed and replaced with a positive disk-path expectation.
+func TestBuildAgentPromptsContent_ReferencesAllAgents(t *testing.T) {
 	t.Parallel()
-	got := runner.BuildAgentPromptsContent()
+	const agentDir = "/test/.ralph/agents"
+	got := runner.BuildAgentPromptsContent(agentDir)
 	for i, name := range []string{"quality", "implementation", "simplification", "design-principles", "test-coverage"} {
 		label := fmt.Sprintf("Agent %d: %s", i+1, name)
 		if !strings.Contains(got, label) {
 			t.Errorf("agent prompts missing %q", label)
 		}
+		wantRef := fmt.Sprintf("%s/%s.md", agentDir, name)
+		if !strings.Contains(got, wantRef) {
+			t.Errorf("agent prompts missing disk reference %q", wantRef)
+		}
 	}
-	if strings.Contains(got, "runner/prompts/agents/") {
-		t.Errorf("agent prompts must not reference disk paths, got: %q", got[:min(200, len(got))])
+	if !strings.Contains(got, agentDir) {
+		t.Errorf("agent prompts must reference agentDir %q (Story 30-1), got: %q", agentDir, got[:min(200, len(got))])
+	}
+}
+
+// --- Story 30-1 / D-2a: BuildAgentPromptsContent + SetupSubAgentFiles tests ---
+
+// TestBuildAgentPromptsContent_ReturnsReferences verifies the function emits
+// 5 file references, exactly one "Prompt file:" marker per agent, and total
+// output size is ≤ 2 KB (AC-10).
+func TestBuildAgentPromptsContent_ReturnsReferences(t *testing.T) {
+	t.Parallel()
+	const agentDir = "/test/agentdir"
+	got := runner.BuildAgentPromptsContent(agentDir)
+	for _, name := range []string{"quality", "implementation", "simplification", "design-principles", "test-coverage"} {
+		ref := fmt.Sprintf("%s/%s.md", agentDir, name)
+		if !strings.Contains(got, ref) {
+			t.Errorf("missing reference %q in output", ref)
+		}
+	}
+	if n := strings.Count(got, "Prompt file:"); n != 5 {
+		t.Errorf("expected 5 'Prompt file:' markers, got %d", n)
+	}
+	if len(got) > 2*1024 {
+		t.Errorf("BuildAgentPromptsContent output = %d bytes, want ≤ 2 KB", len(got))
+	}
+}
+
+// TestBuildAgentPromptsContent_NoInlinePromptText verifies the function NO
+// LONGER returns inline sub-agent prompt content — protects against an
+// accidental revert to Story 28-6 inline injection (AC-11).
+func TestBuildAgentPromptsContent_NoInlinePromptText(t *testing.T) {
+	t.Parallel()
+	got := runner.BuildAgentPromptsContent("/test")
+	for _, marker := range []string{"## SCOPE", "## OUT-OF-SCOPE", "## Constraints", "You are responsible for"} {
+		if strings.Count(got, marker) != 0 {
+			t.Errorf("unexpected inline section marker %q in output (Story 30-1 should emit only references)", marker)
+		}
+	}
+}
+
+// TestSetupSubAgentFiles_WritesAllFiles verifies the helper deploys all 5
+// sub-agent prompts under <projectRoot>/.ralph/agents/ (AC-14).
+func TestSetupSubAgentFiles_WritesAllFiles(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	dir, err := runner.SetupSubAgentFiles(tmpDir)
+	if err != nil {
+		t.Fatalf("SetupSubAgentFiles: %v", err)
+	}
+	wantDir := filepath.Join(tmpDir, ".ralph", "agents")
+	// Compare via os.SameFile to handle Windows 8.3 short names.
+	gotInfo, gotErr := os.Stat(dir)
+	wantInfo, wantErr := os.Stat(wantDir)
+	if gotErr != nil {
+		t.Fatalf("stat returned dir %q: %v", dir, gotErr)
+	}
+	if wantErr != nil {
+		t.Fatalf("stat expected dir %q: %v", wantDir, wantErr)
+	}
+	if !os.SameFile(gotInfo, wantInfo) {
+		t.Errorf("returned dir %q != expected %q", dir, wantDir)
+	}
+	for _, name := range []string{"quality.md", "implementation.md", "simplification.md", "design-principles.md", "test-coverage.md"} {
+		path := filepath.Join(dir, name)
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Errorf("missing %q: %v", name, statErr)
+			continue
+		}
+		if info.Size() < 1024 {
+			t.Errorf("%q size = %d, want ≥ 1024 bytes", name, info.Size())
+		}
+		// Verify content matches embed (best-effort: check first ~80 chars contain "# <Name> Agent").
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Errorf("read %q: %v", name, readErr)
+			continue
+		}
+		if !bytes.Contains(data, []byte("Agent")) {
+			t.Errorf("%q content missing 'Agent' marker", name)
+		}
+	}
+}
+
+// TestSetupSubAgentFiles_IdempotentReruns verifies repeated invocation on the
+// same projectRoot succeeds, returns the same dir, and the deployed file
+// content is byte-identical (AC-15).
+func TestSetupSubAgentFiles_IdempotentReruns(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	dir1, err := runner.SetupSubAgentFiles(tmpDir)
+	if err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	first, err := os.ReadFile(filepath.Join(dir1, "quality.md"))
+	if err != nil {
+		t.Fatalf("read first: %v", err)
+	}
+	dir2, err := runner.SetupSubAgentFiles(tmpDir)
+	if err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	if dir1 != dir2 {
+		t.Errorf("idempotency: dir mismatch: %q vs %q", dir1, dir2)
+	}
+	second, err := os.ReadFile(filepath.Join(dir2, "quality.md"))
+	if err != nil {
+		t.Fatalf("read second: %v", err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Errorf("idempotency: content drift between runs (len %d vs %d)", len(first), len(second))
+	}
+}
+
+// TestSetupSubAgentFiles_ErrorOnNonWritableDir verifies that a non-writable
+// parent (file-as-directory trick) yields a wrapped error (AC-16).
+func TestSetupSubAgentFiles_ErrorOnNonWritableDir(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	// Create a regular file at tmpDir/blocker, then ask SetupSubAgentFiles to
+	// treat tmpDir/blocker/sub as projectRoot. os.MkdirAll on
+	// .ralph/agents under a regular-file ancestor must fail.
+	blocker := filepath.Join(tmpDir, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	badRoot := filepath.Join(blocker, "sub")
+	_, err := runner.SetupSubAgentFiles(badRoot)
+	if err == nil {
+		t.Fatal("expected error when projectRoot ancestor is a regular file, got nil")
+	}
+	if !strings.Contains(err.Error(), "runner: setup sub-agent files:") {
+		t.Errorf("error %q missing wrapping prefix", err.Error())
+	}
+}
+
+// TestSubAgentPrompts_HaveFullRoleContent verifies that each of the 5
+// embedded sub-agent prompts (deployed by SetupSubAgentFiles) contains the
+// 5 required role sections — protects against accidental content loss
+// when Story 28-6 sub-agent files are edited (AC-13).
+func TestSubAgentPrompts_HaveFullRoleContent(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	dir, err := runner.SetupSubAgentFiles(tmpDir)
+	if err != nil {
+		t.Fatalf("SetupSubAgentFiles: %v", err)
+	}
+	cases := []struct {
+		file   string
+		header string
+	}{
+		{"quality.md", "# Quality Agent"},
+		{"implementation.md", "# Implementation Agent"},
+		{"simplification.md", "# Simplification Agent"},
+		{"design-principles.md", "# Design Principles Agent"},
+		{"test-coverage.md", "# Test Coverage Agent"},
+	}
+	for _, c := range cases {
+		t.Run(c.file, func(t *testing.T) {
+			data, readErr := os.ReadFile(filepath.Join(dir, c.file))
+			if readErr != nil {
+				t.Fatalf("read %s: %v", c.file, readErr)
+			}
+			content := string(data)
+			// Floor 3 KB minus 200B fudge — quality.md is the smallest at 3063B.
+			// Future content edits must keep all 5 files ≥ ~3 KB to preserve
+			// each agent's full SCOPE/Instructions/Constraints semantics.
+			if len(content) < 3000 {
+				t.Errorf("%s size = %d, want ≥ 3000 bytes", c.file, len(content))
+			}
+			for _, section := range []string{c.header, "## SCOPE", "## OUT-OF-SCOPE", "## Instructions", "## Constraints"} {
+				if !strings.Contains(content, section) {
+					t.Errorf("%s missing section %q", c.file, section)
+				}
+			}
+		})
 	}
 }
 

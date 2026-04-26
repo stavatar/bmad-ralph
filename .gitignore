@@ -1,8 +1,8 @@
 # Binary (anchored to root — without / would match cmd/ralph/ too)
 /ralph
 
-# Runtime directory (user project)
-.ralph/
+# Runtime directory (user project; Story 30-1: also holds deployed sub-agent prompts under .ralph/agents/)
+/.ralph/
 
 # Logs
 *.log
