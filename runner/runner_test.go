@@ -2350,82 +2350,60 @@ func TestRunner_Execute_FindingsReadError(t *testing.T) {
 // =============================================================================
 
 // TestDetermineReviewOutcome_Scenarios verifies file-state-based review outcome logic.
-// Clean = taskMarkedDone AND (findingsAbsent OR findingsEmpty).
+// Story 28.1: rewrote — marker is checked first, Clean only true with the canonical
+// "# No findings" marker (cells 1, 5 of design v2.27 4-state table). The four
+// "clean review *" cases that used to assert Clean=true on missing/empty/whitespace
+// findings have been moved into TestDetermineReviewOutcome_AllCells (cells 3 and 7).
+// This function retains severity-block-related and error-path cases.
 func TestDetermineReviewOutcome_Scenarios(t *testing.T) {
-	emptyFindings := ""
-	whitespaceFindings := "  \n  \n"
 	realFindings := "## Finding 1\nSome issue found\n"
 
 	tests := []struct {
-		name            string
-		tasksContent    string
-		currentTaskText string
-		findingsContent *string // nil = no findings file
-		findingsIsDir   bool    // true = create directory instead of file (triggers non-NotExist error)
-		wantClean       bool
-		wantFailed      bool // true = expect Failed (neither [x] nor findings)
-		wantFindingsNil bool // true = expect Findings == nil
-		wantErr         bool
-		wantErrContains string
+		name               string
+		tasksContent       string
+		currentTaskText    string
+		findingsContent    *string // nil = no findings file
+		findingsIsDir      bool    // true = create directory instead of file (triggers non-NotExist error)
+		wantClean          bool
+		wantFailed         bool
+		wantHasCleanMarker bool
+		wantTaskMarkedDone bool
+		wantFindingsNil    bool
+		wantErr            bool
+		wantErrContains    string
 	}{
 		{
-			name:            "clean review - task done no findings",
-			tasksContent:    "# Sprint Tasks\n\n- [x] Task one\n- [ ] Task two\n",
-			currentTaskText: "- [ ] Task one",
-			findingsContent: nil,
-			wantClean:       true,
-			wantFindingsNil: true,
+			name:               "with findings - task not done (cell 6 freeform-ish)",
+			tasksContent:       "# Sprint Tasks\n\n- [ ] Task one\n",
+			currentTaskText:    "- [ ] Task one",
+			findingsContent:    &realFindings,
+			wantClean:          false,
+			wantFailed:         false,
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: false,
+			wantFindingsNil:    true, // realFindings has ## not ### — no severity headers match
 		},
 		{
-			name:            "clean review - empty findings file",
-			tasksContent:    "# Sprint Tasks\n\n- [x] Task one\n",
-			currentTaskText: "- [ ] Task one",
-			findingsContent: &emptyFindings,
-			wantClean:       true,
-			wantFindingsNil: true,
+			name:               "task done but findings non-empty",
+			tasksContent:       "# Sprint Tasks\n\n- [x] Task one\n",
+			currentTaskText:    "- [ ] Task one",
+			findingsContent:    &realFindings,
+			wantClean:          false,
+			wantFailed:         false,
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: true,
+			wantFindingsNil:    true, // realFindings has ## not ### — no severity headers match
 		},
 		{
-			name:            "clean review - whitespace-only findings",
-			tasksContent:    "# Sprint Tasks\n\n- [x] Task one\n",
-			currentTaskText: "- [ ] Task one",
-			findingsContent: &whitespaceFindings,
-			wantClean:       true,
-			wantFindingsNil: true,
-		},
-		{
-			name:            "with findings - task not done",
-			tasksContent:    "# Sprint Tasks\n\n- [ ] Task one\n",
-			currentTaskText: "- [ ] Task one",
-			findingsContent: &realFindings,
-			wantClean:       false,
-			wantFailed:      false,
-			wantFindingsNil: true, // realFindings has ## not ### — no severity headers match
-		},
-		{
-			name:            "task done but findings non-empty",
-			tasksContent:    "# Sprint Tasks\n\n- [x] Task one\n",
-			currentTaskText: "- [ ] Task one",
-			findingsContent: &realFindings,
-			wantClean:       false,
-			wantFailed:      false,
-			wantFindingsNil: true, // realFindings has ## not ### — no severity headers match
-		},
-		{
-			name:            "no change no findings - session failed silently",
-			tasksContent:    "# Sprint Tasks\n\n- [ ] Task one\n",
-			currentTaskText: "- [ ] Task one",
-			findingsContent: nil,
-			wantClean:       false,
-			wantFailed:      true, // neither [x] nor findings → Failed
-			wantFindingsNil: true,
-		},
-		{
-			name:            "bare task text without checkbox prefix",
-			tasksContent:    "# Sprint Tasks\n\n- [x] Task one\n",
-			currentTaskText: "Task one",
-			findingsContent: nil,
-			wantClean:       true,
-			wantFindingsNil: true,
+			name:               "no change no findings - session failed silently (cell 7)",
+			tasksContent:       "# Sprint Tasks\n\n- [ ] Task one\n",
+			currentTaskText:    "- [ ] Task one",
+			findingsContent:    nil,
+			wantClean:          false,
+			wantFailed:         true, // neither [x] nor findings → Failed
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: false,
+			wantFindingsNil:    true,
 		},
 		{
 			name:            "read error - tasks file missing",
@@ -2486,6 +2464,12 @@ func TestDetermineReviewOutcome_Scenarios(t *testing.T) {
 			}
 			if rr.Failed != tt.wantFailed {
 				t.Errorf("Failed = %v, want %v", rr.Failed, tt.wantFailed)
+			}
+			if rr.HasCleanMarker != tt.wantHasCleanMarker {
+				t.Errorf("HasCleanMarker = %v, want %v", rr.HasCleanMarker, tt.wantHasCleanMarker)
+			}
+			if rr.TaskMarkedDone != tt.wantTaskMarkedDone {
+				t.Errorf("TaskMarkedDone = %v, want %v", rr.TaskMarkedDone, tt.wantTaskMarkedDone)
 			}
 			if tt.wantFindingsNil && rr.Findings != nil {
 				t.Errorf("Findings = %v, want nil", rr.Findings)
@@ -2603,12 +2587,25 @@ func TestDetermineReviewOutcome_FindingsParsing(t *testing.T) {
 	if rr.Findings[0].Line != 0 {
 		t.Errorf("Findings[0].Line = %d, want 0", rr.Findings[0].Line)
 	}
+
+	// Story 28.1 AC-7: severity blocks are NOT the canonical clean marker.
+	if rr.HasCleanMarker {
+		t.Errorf("HasCleanMarker = true, want false (severity blocks are not the marker)")
+	}
 }
 
-// TestDetermineReviewOutcome_CleanNoFindings verifies clean review has nil Findings.
-func TestDetermineReviewOutcome_CleanNoFindings(t *testing.T) {
+// TestDetermineReviewOutcome_CleanWithMarker verifies cell 1 of the 4-state table
+// (Story 28.1): [x] task + canonical "# No findings" marker → Clean=true. Renamed
+// from TestDetermineReviewOutcome_CleanNoFindings — the previous behaviour (Clean
+// without a marker file) was the C-2 reproduce path and is no longer accepted.
+func TestDetermineReviewOutcome_CleanWithMarker(t *testing.T) {
 	tmpDir := t.TempDir()
 	tasksFile := writeTasksFile(t, tmpDir, "# Sprint Tasks\n\n- [x] Task one\n")
+
+	findingsPath := filepath.Join(tmpDir, "review-findings.md")
+	if err := os.WriteFile(findingsPath, []byte("# No findings"), 0644); err != nil {
+		t.Fatalf("write findings: %v", err)
+	}
 
 	rr, err := runner.DetermineReviewOutcome(tasksFile, "- [ ] Task one", tmpDir)
 	if err != nil {
@@ -2616,6 +2613,18 @@ func TestDetermineReviewOutcome_CleanNoFindings(t *testing.T) {
 	}
 	if !rr.Clean {
 		t.Errorf("Clean = false, want true")
+	}
+	if rr.Failed {
+		t.Errorf("Failed = true, want false")
+	}
+	if !rr.HasCleanMarker {
+		t.Errorf("HasCleanMarker = false, want true")
+	}
+	if !rr.TaskMarkedDone {
+		t.Errorf("TaskMarkedDone = false, want true")
+	}
+	if rr.HasUnparsedContent {
+		t.Errorf("HasUnparsedContent = true, want false (marker is not unparsed)")
 	}
 	if rr.Findings != nil {
 		t.Errorf("Findings = %v, want nil", rr.Findings)
@@ -2644,6 +2653,12 @@ func TestDetermineReviewOutcome_MalformedFindings(t *testing.T) {
 	}
 	if rr.Findings != nil {
 		t.Errorf("Findings = %v, want nil (no parseable severity headers)", rr.Findings)
+	}
+	if !rr.HasUnparsedContent {
+		t.Errorf("HasUnparsedContent = false, want true (free-form text without severity blocks)")
+	}
+	if rr.HasCleanMarker {
+		t.Errorf("HasCleanMarker = true, want false (no '# No findings' marker)")
 	}
 }
 
@@ -2685,6 +2700,11 @@ func TestDetermineReviewOutcome_AgentParsing(t *testing.T) {
 			t.Errorf("Findings[%d].Severity = %q, want %q", i, rr.Findings[i].Severity, wantSeverities[i])
 		}
 	}
+
+	// Story 28.1 AC-7: severity blocks with agent fields are NOT the canonical clean marker.
+	if rr.HasCleanMarker {
+		t.Errorf("HasCleanMarker = true, want false (severity blocks are not the marker)")
+	}
 }
 
 // TestDetermineReviewOutcome_AgentBackwardCompat verifies Agent="" for old format (AC#5).
@@ -2713,6 +2733,278 @@ func TestDetermineReviewOutcome_AgentBackwardCompat(t *testing.T) {
 		if f.Agent != "" {
 			t.Errorf("Findings[%d].Agent = %q, want empty (backward compat)", i, f.Agent)
 		}
+	}
+}
+
+// =============================================================================
+// Story 28.1: DetermineReviewOutcome rewrite — 8 cells, BOM, edge-case (AC: #4, #8-#11)
+// =============================================================================
+
+// TestDetermineReviewOutcome_AllCells exhaustively covers all 8 cells of the
+// 4-state table (design v2.27 «Полная таблица 4 состояний»). Every case asserts
+// all 6 fields of ReviewResult — Clean, Failed, HasCleanMarker, TaskMarkedDone,
+// HasUnparsedContent, len(Findings).
+func TestDetermineReviewOutcome_AllCells(t *testing.T) {
+	severityBlock := "### [HIGH] Some issue\n\nDescription here.\n"
+	freeformText := "Some review content\nwithout severity headers\n"
+
+	tests := []struct {
+		name               string
+		sprintTasks        string
+		findingsContent    string // "" = file not created
+		findingsAbsent     bool   // true = no findings file
+		wantClean          bool
+		wantFailed         bool
+		wantHasCleanMarker bool
+		wantTaskMarkedDone bool
+		wantHasUnparsed    bool
+		wantFindingsCount  int
+	}{
+		{
+			name:               "cell_1_marker_with_done",
+			sprintTasks:        "# Sprint Tasks\n\n- [x] Task one\n",
+			findingsContent:    "# No findings",
+			wantClean:          true,
+			wantFailed:         false,
+			wantHasCleanMarker: true,
+			wantTaskMarkedDone: true,
+			wantHasUnparsed:    false,
+			wantFindingsCount:  0,
+		},
+		{
+			name:               "cell_2_findings_with_done",
+			sprintTasks:        "# Sprint Tasks\n\n- [x] Task one\n",
+			findingsContent:    severityBlock,
+			wantClean:          false,
+			wantFailed:         false,
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: true,
+			wantHasUnparsed:    false,
+			wantFindingsCount:  1,
+		},
+		{
+			name:               "cell_3_empty_with_done_C2_repro",
+			sprintTasks:        "# Sprint Tasks\n\n- [x] Task one\n",
+			findingsAbsent:     true,
+			wantClean:          false,
+			wantFailed:         true, // v2.26 CRITICAL #1 fix: !Clean && !findingsNonEmpty
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: true,
+			wantHasUnparsed:    false,
+			wantFindingsCount:  0,
+		},
+		{
+			name:               "cell_4_freeform_with_done",
+			sprintTasks:        "# Sprint Tasks\n\n- [x] Task one\n",
+			findingsContent:    freeformText,
+			wantClean:          false,
+			wantFailed:         false,
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: true,
+			wantHasUnparsed:    true,
+			wantFindingsCount:  0,
+		},
+		{
+			name:               "cell_5_marker_without_done",
+			sprintTasks:        "# Sprint Tasks\n\n- [ ] Task one\n",
+			findingsContent:    "# No findings",
+			wantClean:          false,
+			wantFailed:         true, // marker without [x] = atomicity violation → retry
+			wantHasCleanMarker: true,
+			wantTaskMarkedDone: false,
+			wantHasUnparsed:    false,
+			wantFindingsCount:  0,
+		},
+		{
+			name:               "cell_6_findings_without_done",
+			sprintTasks:        "# Sprint Tasks\n\n- [ ] Task one\n",
+			findingsContent:    severityBlock,
+			wantClean:          false,
+			wantFailed:         false,
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: false,
+			wantHasUnparsed:    false,
+			wantFindingsCount:  1,
+		},
+		{
+			name:               "cell_7_empty_without_done",
+			sprintTasks:        "# Sprint Tasks\n\n- [ ] Task one\n",
+			findingsAbsent:     true,
+			wantClean:          false,
+			wantFailed:         true,
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: false,
+			wantHasUnparsed:    false,
+			wantFindingsCount:  0,
+		},
+		{
+			name:               "cell_8_freeform_without_done",
+			sprintTasks:        "# Sprint Tasks\n\n- [ ] Task one\n",
+			findingsContent:    freeformText,
+			wantClean:          false,
+			wantFailed:         false,
+			wantHasCleanMarker: false,
+			wantTaskMarkedDone: false,
+			wantHasUnparsed:    true,
+			wantFindingsCount:  0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tasksFile := writeTasksFile(t, tmpDir, tt.sprintTasks)
+			if !tt.findingsAbsent {
+				findingsPath := filepath.Join(tmpDir, "review-findings.md")
+				if err := os.WriteFile(findingsPath, []byte(tt.findingsContent), 0644); err != nil {
+					t.Fatalf("write findings: %v", err)
+				}
+			}
+
+			rr, err := runner.DetermineReviewOutcome(tasksFile, "- [ ] Task one", tmpDir)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if rr.Clean != tt.wantClean {
+				t.Errorf("Clean = %v, want %v", rr.Clean, tt.wantClean)
+			}
+			if rr.Failed != tt.wantFailed {
+				t.Errorf("Failed = %v, want %v", rr.Failed, tt.wantFailed)
+			}
+			if rr.HasCleanMarker != tt.wantHasCleanMarker {
+				t.Errorf("HasCleanMarker = %v, want %v", rr.HasCleanMarker, tt.wantHasCleanMarker)
+			}
+			if rr.TaskMarkedDone != tt.wantTaskMarkedDone {
+				t.Errorf("TaskMarkedDone = %v, want %v", rr.TaskMarkedDone, tt.wantTaskMarkedDone)
+			}
+			if rr.HasUnparsedContent != tt.wantHasUnparsed {
+				t.Errorf("HasUnparsedContent = %v, want %v", rr.HasUnparsedContent, tt.wantHasUnparsed)
+			}
+			if got := len(rr.Findings); got != tt.wantFindingsCount {
+				t.Errorf("len(Findings) = %d, want %d", got, tt.wantFindingsCount)
+			}
+		})
+	}
+}
+
+// TestDetermineReviewOutcome_FileWithBOM_MarkerParsedCorrectly verifies that a
+// review-findings.md starting with UTF-8 BOM followed by "# No findings" is
+// correctly recognised as the clean marker (NFR-C2-1, design v2.23).
+func TestDetermineReviewOutcome_FileWithBOM_MarkerParsedCorrectly(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := writeTasksFile(t, tmpDir, "# Sprint Tasks\n\n- [x] Task one\n")
+	findingsPath := filepath.Join(tmpDir, "review-findings.md")
+	if err := os.WriteFile(findingsPath, []byte("\xEF\xBB\xBF# No findings"), 0644); err != nil {
+		t.Fatalf("write findings: %v", err)
+	}
+
+	rr, err := runner.DetermineReviewOutcome(tasksFile, "- [ ] Task one", tmpDir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !rr.Clean {
+		t.Errorf("Clean = false, want true (BOM should be stripped before marker check)")
+	}
+	if !rr.HasCleanMarker {
+		t.Errorf("HasCleanMarker = false, want true")
+	}
+	if rr.Failed {
+		t.Errorf("Failed = true, want false")
+	}
+}
+
+// TestDetermineReviewOutcome_FileWithBOM_SeverityBlocksParsed verifies that BOM
+// at the start of review-findings.md does not interfere with severity-block
+// regex parsing (defense-in-depth across BOM normalisation in DetermineReviewOutcome
+// and IsMarkerClean, design v2.23).
+func TestDetermineReviewOutcome_FileWithBOM_SeverityBlocksParsed(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := writeTasksFile(t, tmpDir, "# Sprint Tasks\n\n- [x] Task one\n")
+	findingsPath := filepath.Join(tmpDir, "review-findings.md")
+	bomFindings := []byte("\xEF\xBB\xBF### [HIGH] BOM-prefixed finding\n\nDescription.\n")
+	if err := os.WriteFile(findingsPath, bomFindings, 0644); err != nil {
+		t.Fatalf("write findings: %v", err)
+	}
+
+	rr, err := runner.DetermineReviewOutcome(tasksFile, "- [ ] Task one", tmpDir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(rr.Findings) < 1 {
+		t.Fatalf("len(Findings) = %d, want >= 1", len(rr.Findings))
+	}
+	if rr.Findings[0].Severity != "HIGH" {
+		t.Errorf("Findings[0].Severity = %q, want %q", rr.Findings[0].Severity, "HIGH")
+	}
+	if rr.Clean {
+		t.Errorf("Clean = true, want false")
+	}
+	if rr.HasCleanMarker {
+		t.Errorf("HasCleanMarker = true, want false")
+	}
+	if rr.HasUnparsedContent {
+		t.Errorf("HasUnparsedContent = true, want false (severity blocks parsed)")
+	}
+}
+
+// TestDetermineReviewOutcome_MarkerWithExtraText_NotEarlyReturn verifies that
+// the marker check is strict — `# No findings\nadditional text` does NOT match
+// IsMarkerClean and therefore falls through to the regular path (no early return).
+// Guards against a regression where a greedy marker check would swallow a
+// severity block following the marker substring.
+func TestDetermineReviewOutcome_MarkerWithExtraText_NotEarlyReturn(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := writeTasksFile(t, tmpDir, "# Sprint Tasks\n\n- [x] Task one\n")
+	findingsPath := filepath.Join(tmpDir, "review-findings.md")
+	if err := os.WriteFile(findingsPath, []byte("# No findings\nadditional text"), 0644); err != nil {
+		t.Fatalf("write findings: %v", err)
+	}
+
+	rr, err := runner.DetermineReviewOutcome(tasksFile, "- [ ] Task one", tmpDir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rr.HasCleanMarker {
+		t.Errorf("HasCleanMarker = true, want false (extra text disqualifies marker)")
+	}
+	if rr.Clean {
+		t.Errorf("Clean = true, want false")
+	}
+	if rr.Failed {
+		t.Errorf("Failed = true, want false (findings file is non-empty, formula yields false)")
+	}
+	if !rr.HasUnparsedContent {
+		t.Errorf("HasUnparsedContent = false, want true (text without severity blocks)")
+	}
+}
+
+// TestDetermineReviewOutcome_Cell3_TaskMarkedDoneEmptyFile_C2RegressionGuard
+// is a dedicated grep-friendly regression guard for the v2.26 CRITICAL #1 fix.
+// The previous formula `Failed = !taskMarkedDone && !findingsNonEmpty` left
+// cell 3 ([x] task with empty/missing findings file) silently classified as
+// Clean=false/Failed=false, which then fell through to filter-to-zero LOW-only
+// accept — the original C-2 reproduce path. The new formula
+// `Failed = !Clean && !findingsNonEmpty` correctly flags cell 3 as Failed → retry.
+func TestDetermineReviewOutcome_Cell3_TaskMarkedDoneEmptyFile_C2RegressionGuard(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := writeTasksFile(t, tmpDir, "# Sprint Tasks\n\n- [x] Task one\n")
+	// review-findings.md intentionally absent — this is exactly cell 3.
+
+	rr, err := runner.DetermineReviewOutcome(tasksFile, "- [ ] Task one", tmpDir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !rr.Failed {
+		t.Errorf("Failed = false, want true (v2.26 CRITICAL #1 fix: cell 3 must be Failed, not silent-clean — original C-2 reproduce path)")
+	}
+	if rr.Clean {
+		t.Errorf("Clean = true, want false (no marker = no Clean)")
+	}
+	if rr.HasCleanMarker {
+		t.Errorf("HasCleanMarker = true, want false")
+	}
+	if !rr.TaskMarkedDone {
+		t.Errorf("TaskMarkedDone = false, want true ([x] is in tasks file)")
 	}
 }
 
@@ -4543,8 +4835,10 @@ func TestRealReview_FindingsWriteLessons(t *testing.T) {
 }
 
 // TestRealReview_CleanNoLessons verifies ValidateNewLessons is NOT called
-// on a clean review (no findings, task marked [x]).
+// on a clean review (canonical "# No findings" marker, task marked [x]).
 // AC: #3 — Clean review does NOT write lessons.
+// Story 28.1: clean review now requires the canonical marker (cell 1 of 4-state table);
+// the previous fixture (no marker file) maps to cell 3 (Failed) post-rewrite.
 func TestRealReview_CleanNoLessons(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -4555,11 +4849,10 @@ func TestRealReview_CleanNoLessons(t *testing.T) {
 		Name: "clean-review",
 		Steps: []testutil.ScenarioStep{
 			{
-				Type:        "review",
-				ExitCode:    0,
-				SessionID:   "rev-1",
-				WriteFiles:  map[string]string{"sprint-tasks.md": markedTask},
-				DeleteFiles: []string{"review-findings.md"},
+				Type:       "review",
+				ExitCode:   0,
+				SessionID:  "rev-1",
+				WriteFiles: map[string]string{"sprint-tasks.md": markedTask, "review-findings.md": "# No findings"},
 			},
 		},
 	}

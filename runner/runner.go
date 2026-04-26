@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -78,11 +79,6 @@ var ErrNoCommit = errors.New("no commit detected")
 // reviewCycles and do NOT consume MaxReviewIterations budget.
 const maxReviewFailedRetries = 3
 
-// maxUnparsedRetries is the maximum number of resume retries when review writes
-// findings in wrong format (has content but no parseable ### [SEVERITY] headers).
-// After exhausting retries, the task is accepted as clean and marked done.
-const maxUnparsedRetries = 2
-
 // headCheckRetries and headCheckDelay control the retry loop for post-session HEAD check.
 // On Windows/NTFS, the git commit subprocess started by Claude may complete after the
 // session process exits, causing a false "no commit" reading. Retrying up to 3 times
@@ -110,7 +106,7 @@ type ReviewResult struct {
 	HasUnparsedContent bool                    // true when review-findings.md has content but no parseable ### [SEVERITY] headers
 	Findings           []ReviewFinding         // parsed severity findings from review-findings.md
 	SessionMetrics     *session.SessionMetrics // token usage from review session (nil if parse failed or ExitError)
-	SessionID          string                  // session ID for resume (empty if unavailable)
+	SessionID          string                  // SessionID is for logging/metrics only; MUST NOT be used for resume routing or any control-flow decision (review-resume removed in Story 28.1; only execute-resume via ResumeExtractFn remains).
 	Model              string                  // model used for review session (for cost tracking)
 }
 
@@ -249,16 +245,6 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 		DangerouslySkipPermissions: true,
 		AppendSystemPrompt:         reviewAppendSys,
 	}
-	// Resume review session when findings had unparseable format.
-	if rc.ResumeSessionID != "" {
-		opts.Resume = rc.ResumeSessionID
-		opts.Prompt = "Your previous review-findings.md was not in the required format. " +
-			"Rewrite review-findings.md using ONLY this format for each finding:\n\n" +
-			"### [SEVERITY] Finding title\n\n" +
-			"Description of the issue.\n\n" +
-			"Where SEVERITY is one of: CRITICAL, HIGH, MEDIUM, LOW.\n" +
-			"If there are no real issues, mark the task as [x] in sprint-tasks.md instead."
-	}
 	// Story 10.6 AC6: pass environment variables from RunConfig to session.
 	for k, v := range rc.Env {
 		if opts.Env == nil {
@@ -292,10 +278,7 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 			return ReviewResult{}, fmt.Errorf("runner: review: execute: %w", execErr)
 		}
 		// ExitError: proceed to file-state check — review may have partially written.
-		// Try to extract sessionID even on error for potential resume.
-		if sr, parseErr := session.ParseResult(raw, elapsed); parseErr == nil {
-			reviewSessionID = sr.SessionID
-		}
+		// Story 28.1: review-resume removed — do NOT extract sessionID on error path.
 	} else {
 		// Parse for session metrics + model (cost tracking, AC5).
 		// Error intentionally ignored: review outcome is determined by file state,
@@ -331,19 +314,33 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 }
 
 // DetermineReviewOutcome computes ReviewResult from file state after a review session.
-// Three mutually exclusive outcomes:
-//   - Clean  = task marked [x] AND no findings file (or empty) — review approved the task.
-//   - Dirty  = findings file has content — review found issues that need fixing.
-//   - Failed = task NOT marked [x] AND no findings — review session exited without output.
+// Story 28.1 rewrote the order-of-checks: the canonical clean marker "# No findings"
+// is recognised FIRST (before parsing severity blocks), and the Failed formula was
+// fixed to `Failed = !Clean && !findingsNonEmpty` (v2.26 fix — the previous formula
+// `!taskMarkedDone && !findingsNonEmpty` left cell 3 of the 4-state table silent-clean,
+// which was the C-2 reproduce path).
 //
-// Failed indicates the session crashed or exhausted max_turns before writing anything.
-// The runner retries the review session on Failed without consuming MaxReviewIterations.
+// The eight cells across the [x]×content matrix (design v2.27 «Полная таблица 4 состояний»):
 //
-// When findings file has content, parses severity headers via findingSeverityRe
-// (### [SEVERITY] Description) and agent fields via findingAgentRe
-// (- **Агент**: <name>) into ReviewResult.Findings. Returns nil Findings
-// when clean or when content has no parseable severity headers.
+//	# | [x]  | content                | Clean | Failed | HasCleanMarker | HasUnparsed | len(Findings)
+//	1 | Yes  | "# No findings"        | true  | false  | true           | false       | 0
+//	2 | Yes  | "### [HIGH] ..."       | false | false  | false          | false       | >=1
+//	3 | Yes  | empty/missing/ws       | false | true*  | false          | false       | 0   *v2.26 fix
+//	4 | Yes  | freeform text          | false | false  | false          | true        | 0
+//	5 | No   | "# No findings"        | false | true   | true           | false       | 0
+//	6 | No   | "### [HIGH] ..."       | false | false  | false          | false       | >=1
+//	7 | No   | empty/missing/ws       | false | true   | false          | false       | 0
+//	8 | No   | freeform text          | false | false  | false          | true        | 0
+//
+// When findings file has parseable severity headers, parses them via findingSeverityRe
+// (### [SEVERITY] Description) and agent fields via findingAgentRe (- **Агент**: <name>)
+// into ReviewResult.Findings. Returns nil Findings when the marker matched (early return)
+// or when content has no parseable severity headers.
 // Findings without an agent field get Agent="" (backward compatible).
+//
+// UTF-8 BOM normalisation is applied via bytes.TrimPrefix on the raw findings bytes
+// (defense-in-depth — IsMarkerClean does an analogous strings.TrimPrefix on the string
+// path, design v2.23).
 func DetermineReviewOutcome(tasksFile, currentTaskText, projectRoot string) (ReviewResult, error) {
 	content, err := os.ReadFile(tasksFile)
 	if err != nil {
@@ -365,12 +362,33 @@ func DetermineReviewOutcome(tasksFile, currentTaskText, projectRoot string) (Rev
 	if findingsErr != nil && !errors.Is(findingsErr, os.ErrNotExist) {
 		return ReviewResult{}, fmt.Errorf("runner: determine review outcome: %w", findingsErr)
 	}
+	// Story 28.1 / design v2.23: strip UTF-8 BOM before any downstream parsing.
+	// IsMarkerClean does an analogous strings.TrimPrefix on the string path —
+	// intentional defense-in-depth across []byte and string layers.
+	findingsData = bytes.TrimPrefix(findingsData, []byte("\xEF\xBB\xBF"))
+
+	// FIRST check — canonical clean marker. When the marker matches, early-return:
+	// no severity-block parsing, no findings list. Cells 1 and 5 of the 4-state table.
+	if IsMarkerClean(string(findingsData)) {
+		return ReviewResult{
+			Clean:              taskMarkedDone,  // cell 1: [x] + marker = clean
+			Failed:             !taskMarkedDone, // cell 5: marker without [x] = retry
+			HasCleanMarker:     true,
+			TaskMarkedDone:     taskMarkedDone,
+			HasUnparsedContent: false,
+			Findings:           nil,
+		}, nil
+	}
+
 	findingsNonEmpty := findingsErr == nil && len(strings.TrimSpace(string(findingsData))) > 0
 
-	clean := taskMarkedDone && !findingsNonEmpty
-	failed := !taskMarkedDone && !findingsNonEmpty
+	// Without the marker, Clean is impossible. v2.26 CRITICAL #1 fix: Failed must
+	// derive from Clean, not from taskMarkedDone — otherwise cell 3 ([x] with empty
+	// findings file) silently fell through to filter-to-zero LOW-only accept (C-2 reproduce).
+	clean := false
+	failed := !clean && !findingsNonEmpty
 
-	// Parse severity findings when findings file has content and review is not clean.
+	// Parse severity findings when findings file has content.
 	// For each finding, extract agent name from the block between ### headers.
 	var findings []ReviewFinding
 	if findingsNonEmpty {
@@ -403,9 +421,9 @@ func DetermineReviewOutcome(tasksFile, currentTaskText, projectRoot string) (Rev
 	hasUnparsed := findingsNonEmpty && len(findings) == 0
 
 	return ReviewResult{
-		Clean:              clean,
-		Failed:             failed,
-		HasCleanMarker:     false, // TODO(28.1): wire to IsMarkerClean(findingsContent) per design v2.5/v2.20
+		Clean:              clean,  // always false on this path (marker would have early-returned)
+		Failed:             failed, // v2.26: !Clean && !findingsNonEmpty
+		HasCleanMarker:     false,
 		TaskMarkedDone:     taskMarkedDone,
 		HasUnparsedContent: hasUnparsed,
 		Findings:           findings,
@@ -940,7 +958,6 @@ type RunConfig struct {
 	HighEffort      bool              // true when extended thinking should be used (cycle 3+)
 	PrevFindings    string            // previous cycle findings text for incremental review context
 	Env             map[string]string // environment variables passed to review session (e.g., RALPH_COMPACT_COUNTER)
-	ResumeSessionID string            // when set, resume this review session instead of starting new one
 	TaskBaseSHA     string            // SHA before first commit of current task — review diffs from here
 }
 
@@ -1277,7 +1294,6 @@ func (r *Runner) execute(ctx context.Context) error {
 		// Review cycle loop: per-task counter, resets when clean (AC3, AC4)
 		reviewCycles := 0
 		reviewFailedCount := 0            // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
-		unparsedRetries := 0              // count of resume retries for unparseable findings format
 		prevFindingsText := ""            // Story 9.3: previous cycle findings for incremental review context
 		prevFindingsHash := ""            // Story 27.2: P3 hallucination detection — hash of previous cycle findings
 		hallucCount := 0                  // Story 27.2: P3 consecutive identical-findings counter
@@ -1974,7 +1990,6 @@ func (r *Runner) execute(ctx context.Context) error {
 			reviewStart := time.Now()
 			var reviewErr error
 			rr, reviewErr = r.ReviewFn(ctx, rc)
-			rc.ResumeSessionID = "" // clear after use — next review cycle starts fresh
 			reviewElapsed := time.Since(reviewStart)
 
 			// Read compactions before cleanup.
@@ -2111,21 +2126,12 @@ func (r *Runner) execute(ctx context.Context) error {
 
 			// Zero parsed findings: distinguish empty file vs unparseable content.
 			if len(rr.Findings) == 0 {
-				if rr.HasUnparsedContent && rr.SessionID != "" && unparsedRetries < maxUnparsedRetries {
-					// Findings file has text but wrong format — resume review session
-					// to rewrite in correct format.
-					unparsedRetries++
-					log.Warn("review findings unparseable, resuming session to rewrite",
-						"task", taskText,
-						"session_id", rr.SessionID,
-						"retry", fmt.Sprintf("%d/%d", unparsedRetries, maxUnparsedRetries),
-					)
-					_ = ClearFindingsFile(r.Cfg.ProjectRoot)
-					rc.ResumeSessionID = rr.SessionID
-					skipExecutePhase = true
-					continue // retry review with resume
-				}
-				// Empty findings file or max retries exhausted — accept as clean.
+				// TODO(28.4-28.5): formatter pipeline + malformed retry will be wired here per design v2.4 + v2.20.
+				// Story 28.1 removed the review-resume + capitulation prompt path; the replacement
+				// (formatter session via Haiku, then halt with ErrReviewFormatBroken on retry exhaustion)
+				// lands in Stories 28.4 (malformedRetryCount + halt) and 28.5 (formatter call).
+				// Until then HasUnparsedContent (cells 4/8) falls through to "accept as clean" below.
+				// Empty findings file or unparsed content — accept as clean (legacy behaviour pending 28.4/28.5).
 				log.Info("review returned zero parseable findings, accepting as clean",
 					"task", taskText,
 					"had_unparsed", fmt.Sprintf("%v", rr.HasUnparsedContent),
