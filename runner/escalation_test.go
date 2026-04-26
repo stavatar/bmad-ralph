@@ -4236,3 +4236,298 @@ func TestRunner_checkEnvRecovery_ThirdEnvFixReturnsLimit(t *testing.T) {
 		t.Errorf("GenerateEnvFixFn call count = %d, want 2 (3rd attempt rejected before generation)", genCount)
 	}
 }
+
+// --- Story 29-1 / E-1a: env-fix triggered on dirty worktree ---
+//
+// These 5 tests guard the E-1a contract: checkEnvRecovery returns the correct
+// envHandled bool regardless of worktree state. The Execute-loop wiring
+// (runner/runner.go) calls checkEnvRecovery unconditionally and then branches
+// on `envHandled` BEFORE the worktreeChanged decision tree (Story 29-1 AC-1/AC-2).
+// Because checkEnvRecovery itself does not observe worktreeChanged, these tests
+// also serve as a structural regression: any future regression that re-introduces
+// the `!worktreeChanged` gate in Execute (or in checkEnvRecovery) would fail
+// integration tests that depend on this contract.
+//
+// Single-call invariant verified by grep in Dev Notes:
+//   grep -c "envHandled := r.checkEnvRecovery" runner/runner.go == 1.
+
+// TestRunner_EnvRecovery_DirtyWorktree_ENV_BLOCKED is the primary E-1a regression
+// test (AC-5): when ENV_BLOCKED is emitted, env-recovery must trigger regardless
+// of worktree dirty state. Previously gated by !worktreeChanged in runner.go.
+func TestRunner_EnvRecovery_DirtyWorktree_ENV_BLOCKED(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Simulate dirty worktree: write 3+ M files to project root. checkEnvRecovery
+	// itself does not read worktree state, but the file presence makes intent clear
+	// and matches the E-1a scenario (Claude touched files between cycles).
+	for i, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte(fmt.Sprintf("dirty-%d", i)), 0o644); err != nil {
+			t.Fatalf("write dirty file: %v", err)
+		}
+	}
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:  tmpDir,
+			GatesEnabled: false,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_BLOCKED: PostgreSQL service is not running]"),
+	}
+	taskEsc := TaskEscalation{CurrentTaskText: "run migrations"}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-29-1-blocked", &taskEsc, "run migrations", log)
+
+	if !handled {
+		t.Fatal("E-1a regression: checkEnvRecovery must return true for ENV_BLOCKED on dirty worktree")
+	}
+	if len(taskEsc.EscalationHistory) != 1 {
+		t.Fatalf("EscalationHistory len = %d, want 1", len(taskEsc.EscalationHistory))
+	}
+	if taskEsc.EscalationHistory[0].StepName != "ENV_BLOCKED" {
+		t.Errorf("step name = %q, want %q", taskEsc.EscalationHistory[0].StepName, "ENV_BLOCKED")
+	}
+	if !strings.Contains(taskEsc.EscalationHistory[0].Result, "PostgreSQL") {
+		t.Errorf("result should contain env description, got %q", taskEsc.EscalationHistory[0].Result)
+	}
+}
+
+// TestRunner_EnvRecovery_DirtyWorktree_ENV_SETUP verifies AC-6: ENV_SETUP signal
+// on dirty worktree triggers fix-task generation (was blocked pre-fix by
+// !worktreeChanged condition in Execute loop).
+func TestRunner_EnvRecovery_DirtyWorktree_ENV_SETUP(t *testing.T) {
+	tmpDir := t.TempDir()
+	taskText := "build app"
+	tasksPath := writeTestTasksFile(t, tmpDir, "- [ ] "+taskText+"\n")
+
+	// Simulate dirty worktree.
+	for i, name := range []string{"src1.go", "src2.go", "src3.go"} {
+		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte(fmt.Sprintf("dirty-%d", i)), 0o644); err != nil {
+			t.Fatalf("write dirty file: %v", err)
+		}
+	}
+
+	var genCalled bool
+	var genIssue EnvIssue
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: tasksPath,
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, issue EnvIssue, _ string) (string, error) {
+			genCalled = true
+			genIssue = issue
+			return "Install pnpm globally [skip-review]", nil
+		},
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_SETUP: pnpm missing | npm install -g pnpm]"),
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-29-1-setup", &taskEsc, taskText, log)
+
+	if !handled {
+		t.Fatal("E-1a regression: checkEnvRecovery must return true for ENV_SETUP on dirty worktree")
+	}
+	if !genCalled {
+		t.Fatal("GenerateEnvFixFn was not called")
+	}
+	if genIssue.Category != "env_setup_signal" {
+		t.Errorf("issue.Category = %q, want %q", genIssue.Category, "env_setup_signal")
+	}
+	if genIssue.Detail != "pnpm missing" {
+		t.Errorf("issue.Detail = %q, want %q", genIssue.Detail, "pnpm missing")
+	}
+	if genIssue.FixCmd != "npm install -g pnpm" {
+		t.Errorf("issue.FixCmd = %q, want %q", genIssue.FixCmd, "npm install -g pnpm")
+	}
+	if taskEsc.EnvFixCount != 1 {
+		t.Errorf("EnvFixCount = %d, want 1", taskEsc.EnvFixCount)
+	}
+	if len(taskEsc.EscalationHistory) != 1 {
+		t.Fatalf("EscalationHistory len = %d, want 1", len(taskEsc.EscalationHistory))
+	}
+	if taskEsc.EscalationHistory[0].StepName != "ENV_RECOVERY" {
+		t.Errorf("step name = %q, want %q", taskEsc.EscalationHistory[0].StepName, "ENV_RECOVERY")
+	}
+	// Verify fix-task inserted before original task in tasks file.
+	data, err := os.ReadFile(tasksPath)
+	if err != nil {
+		t.Fatalf("read tasks file: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "Install pnpm globally") {
+		t.Errorf("tasks file should contain fix-task, got:\n%s", content)
+	}
+	fixIdx := strings.Index(content, "Install pnpm globally")
+	origIdx := strings.Index(content, taskText)
+	if fixIdx < 0 || origIdx < 0 || fixIdx >= origIdx {
+		t.Errorf("fix-task should appear BEFORE original task; fixIdx=%d origIdx=%d, content:\n%s", fixIdx, origIdx, content)
+	}
+}
+
+// TestRunner_EnvRecovery_DirtyWorktree_JSONLPattern verifies AC-7: Priority 3
+// (JSONL detection) triggers env-fix on dirty worktree when no inline ENV_*
+// signal is present in stdout.
+func TestRunner_EnvRecovery_DirtyWorktree_JSONLPattern(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+
+	taskText := "compile project"
+	tasksPath := writeTestTasksFile(t, tmpDir, "- [ ] "+taskText+"\n")
+
+	// Simulate dirty worktree.
+	for i, name := range []string{"x.go", "y.go", "z.go"} {
+		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte(fmt.Sprintf("dirty-%d", i)), 0o644); err != nil {
+			t.Fatalf("write dirty file: %v", err)
+		}
+	}
+
+	// Pre-create JSONL file at the path checkEnvRecovery will compute.
+	sessionID := "sess-29-1-jsonl"
+	jsonlPath, err := BuildJSONLPath(tmpDir, sessionID)
+	if err != nil {
+		t.Fatalf("BuildJSONLPath: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(jsonlPath), 0o755); err != nil {
+		t.Fatalf("mkdir jsonl: %v", err)
+	}
+	jsonlLine := `{"sessionId":"` + sessionID + `","message":{"role":"assistant","content":[{"type":"tool_result","is_error":true,"content":"bash: pnpm: command not found"}]}}`
+	if err := os.WriteFile(jsonlPath, []byte(jsonlLine+"\n"), 0o644); err != nil {
+		t.Fatalf("write jsonl: %v", err)
+	}
+
+	var genCalled bool
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: tasksPath,
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			genCalled = true
+			return "Install pnpm via apt [skip-review]", nil
+		},
+	}
+
+	// Stdout has NO ENV_BLOCKED / ENV_SETUP signal — Priority 3 must catch via JSONL.
+	raw := &session.RawResult{
+		Stdout: []byte("Build failed with exit code 1"),
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, sessionID, &taskEsc, taskText, log)
+
+	if !handled {
+		t.Fatal("E-1a regression: checkEnvRecovery must return true for JSONL pattern on dirty worktree")
+	}
+	if !genCalled {
+		t.Fatal("GenerateEnvFixFn should be called for Priority 3 (JSONL detection)")
+	}
+	if taskEsc.EnvFixCount != 1 {
+		t.Errorf("EnvFixCount = %d, want 1", taskEsc.EnvFixCount)
+	}
+	if len(taskEsc.EscalationHistory) != 1 {
+		t.Fatalf("EscalationHistory len = %d, want 1", len(taskEsc.EscalationHistory))
+	}
+}
+
+// TestRunner_EnvRecovery_CleanWorktree_StillWorks is the regression guard for AC-8:
+// pre-fix behavior (env-recovery on clean worktree) must continue working.
+func TestRunner_EnvRecovery_CleanWorktree_StillWorks(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Clean worktree: NO files written (nothing for filesChanged to detect as progress).
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:  tmpDir,
+			GatesEnabled: false,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+	}
+
+	raw := &session.RawResult{
+		Stdout: []byte("[ENV_BLOCKED: missing infrastructure service]"),
+	}
+	taskEsc := TaskEscalation{CurrentTaskText: "deploy stack"}
+	log := NopLogger()
+
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-29-1-clean", &taskEsc, "deploy stack", log)
+
+	if !handled {
+		t.Fatal("regression: checkEnvRecovery must still work on clean worktree (AC-8)")
+	}
+	if len(taskEsc.EscalationHistory) != 1 {
+		t.Fatalf("EscalationHistory len = %d, want 1", len(taskEsc.EscalationHistory))
+	}
+	if taskEsc.EscalationHistory[0].StepName != "ENV_BLOCKED" {
+		t.Errorf("step name = %q, want %q", taskEsc.EscalationHistory[0].StepName, "ENV_BLOCKED")
+	}
+}
+
+// TestRunner_EnvRecovery_NoEnvIssue_NoFalsePositive verifies AC-9: dirty
+// worktree with NO env signal must yield envHandled=false. In Execute loop
+// this means runner falls through to the `else if worktreeChanged` branch
+// (progress detected) — stuck detection does NOT activate.
+func TestRunner_EnvRecovery_NoEnvIssue_NoFalsePositive(t *testing.T) {
+	tmpDir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+
+	// Simulate dirty worktree.
+	for i, name := range []string{"f1.go", "f2.go", "f3.go"} {
+		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte(fmt.Sprintf("code-%d", i)), 0o644); err != nil {
+			t.Fatalf("write dirty file: %v", err)
+		}
+	}
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot: tmpDir,
+		},
+		TasksFile: filepath.Join(tmpDir, "sprint-tasks.md"),
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			t.Fatal("GenerateEnvFixFn must not be called for non-env compile errors")
+			return "", nil
+		},
+	}
+
+	// Compile error — NOT an env issue.
+	raw := &session.RawResult{
+		Stdout: []byte("compilation failed: undefined variable foo"),
+	}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	// Note: JSONL detection will fail (no JSONL file at the computed path under
+	// HOME=tmp) — Priority 3 logs a warning and returns false. Combined with no
+	// inline ENV_* signal, expect envHandled=false.
+	handled := r.checkEnvRecovery(context.Background(), raw, "sess-29-1-nofalse", &taskEsc, "fix bug", log)
+
+	if handled {
+		t.Fatal("AC-9: checkEnvRecovery must return false on non-env compile errors (no false positive)")
+	}
+	if taskEsc.EnvFixCount != 0 {
+		t.Errorf("EnvFixCount = %d, want 0", taskEsc.EnvFixCount)
+	}
+	if len(taskEsc.EscalationHistory) != 0 {
+		t.Errorf("EscalationHistory len = %d, want 0 (no env triggered)", len(taskEsc.EscalationHistory))
+	}
+}

@@ -1760,7 +1760,20 @@ func (r *Runner) execute(ctx context.Context) error {
 								prevProgressSnapshot = currentFiles
 							}
 
-							if worktreeChanged {
+							// Story 29-1 / E-1a: env recovery is checked unconditionally on
+							// exit=0+no-commit, before worktreeChanged decision. Previously
+							// gated by !worktreeChanged, blocking env-fix when Claude touched
+							// files between cycles.
+							envHandled := r.checkEnvRecovery(ctx, raw, sessionID, &taskEsc, taskText, log)
+
+							if envHandled {
+								log.Info("commit check",
+									"before", cycleStartSHA,
+									"after", headAfter,
+									"changed", "false",
+									"reason", "env recovery triggered",
+								)
+							} else if worktreeChanged {
 								log.Info("commit check",
 									"before", cycleStartSHA,
 									"after", headAfter,
@@ -1775,52 +1788,47 @@ func (r *Runner) execute(ctx context.Context) error {
 									"reason", "no progress detected",
 								)
 
-								// Story 26.7: env recovery check BEFORE stuck detection.
-								envHandled := r.checkEnvRecovery(ctx, raw, sessionID, &taskEsc, taskText, log)
-
-								if !envHandled {
-									// If the task-hash commit already exists and executor made no new
-									// changes, the reviewer is re-finding already-fixed issues
-									// (hallucination loop). Accept the task as done to break the cycle.
-									if taskHashCommitted(ctx, r.Git, taskText) {
-										log.Warn("no_commit but task already committed — accepting as done",
-											"task", taskText,
-										)
-										_ = ClearFindingsFile(r.Cfg.ProjectRoot)
-										taskDescFB := taskDescription(taskText)
-										if skipErr := SkipTask(r.TasksFile, taskDescFB); skipErr != nil {
-											log.Warn("mark done warning", "err", skipErr.Error())
-										}
-										skipTask = true
-										// wasSkipped stays false: task is genuinely done, normal completion applies.
-										break
+								// If the task-hash commit already exists and executor made no new
+								// changes, the reviewer is re-finding already-fixed issues
+								// (hallucination loop). Accept the task as done to break the cycle.
+								if taskHashCommitted(ctx, r.Git, taskText) {
+									log.Warn("no_commit but task already committed — accepting as done",
+										"task", taskText,
+									)
+									_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+									taskDescFB := taskDescription(taskText)
+									if skipErr := SkipTask(r.TasksFile, taskDescFB); skipErr != nil {
+										log.Warn("mark done warning", "err", skipErr.Error())
 									}
-									consecutiveNoCommit++
-									if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
-										stuckThisIteration = true
-										log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
-										// Story 23.1: delegate to handleStuck for escalation ladder.
-										taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
-											StepName: "STUCK", Action: fmt.Sprintf("error injection x%d", consecutiveNoCommit), Result: "no progress",
-										})
-										action, stuckErr := r.handleStuck(ctx, &taskEsc)
-										if stuckErr != nil {
-											return fmt.Errorf("runner: handle stuck: %w", stuckErr)
-										}
-										r.persistEscalation(TaskHash(taskText), &taskEsc)
-										if action == escalationHalt {
-											if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
-												return haltErr
-											}
-										}
-										consecutiveNoCommit = 0 // AC-2: reset after handleStuck
-										prevFindingsHash = ""   // Story 27.2: reset P3 state
-										hallucCount = 0
-										if r.Metrics != nil {
-											r.Metrics.RecordRetry("stuck")
+									skipTask = true
+									// wasSkipped stays false: task is genuinely done, normal completion applies.
+									break
+								}
+								consecutiveNoCommit++
+								if r.Cfg.StuckThreshold > 0 && consecutiveNoCommit >= r.Cfg.StuckThreshold {
+									stuckThisIteration = true
+									log.Warn("stuck detected", "task", taskText, "no_commit_count", fmt.Sprintf("%d", consecutiveNoCommit))
+									// Story 23.1: delegate to handleStuck for escalation ladder.
+									taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+										StepName: "STUCK", Action: fmt.Sprintf("error injection x%d", consecutiveNoCommit), Result: "no progress",
+									})
+									action, stuckErr := r.handleStuck(ctx, &taskEsc)
+									if stuckErr != nil {
+										return fmt.Errorf("runner: handle stuck: %w", stuckErr)
+									}
+									r.persistEscalation(TaskHash(taskText), &taskEsc)
+									if action == escalationHalt {
+										if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
+											return haltErr
 										}
 									}
-								} // end if !envHandled
+									consecutiveNoCommit = 0 // AC-2: reset after handleStuck
+									prevFindingsHash = ""   // Story 27.2: reset P3 state
+									hallucCount = 0
+									if r.Metrics != nil {
+										r.Metrics.RecordRetry("stuck")
+									}
+								}
 							}
 							needsRetry = true // AC1: no commit
 						} else {

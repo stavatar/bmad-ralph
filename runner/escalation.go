@@ -1776,7 +1776,11 @@ func LoadEscalationState(projectRoot string) (map[string]*TaskEscalation, error)
 }
 
 // checkEnvRecovery checks for environment issues in session output or JSONL logs.
-// Returns true if env recovery was triggered (caller should skip stuck detection).
+// Works for any worktree state — clean or dirty (Story 29-1 / E-1a).
+// Caller MUST invoke unconditionally on exit=0+no-commit, before stuck detection
+// and before worktreeChanged decision tree.
+// Returns true if env recovery was triggered (caller must skip BOTH
+// worktreeChanged-progress-log AND stuck-detection branches).
 // Priority: ENV_BLOCKED (halt) > ENV_SETUP (fix-task) > JSONL detection (fix-task).
 // Returns false if no env issue found or env-fix limit exceeded.
 func (r *Runner) checkEnvRecovery(ctx context.Context, raw *session.RawResult, sessionID string, taskEsc *TaskEscalation, taskText string, log *RunLogger) bool {
