@@ -1667,6 +1667,60 @@ func TestEnvFallbackPrompt_StructuralAnchors(t *testing.T) {
 	}
 }
 
+// TestRetryHintPrompt_StructuralAnchors verifies that buildRetryHint produces
+// output containing all expected anchor phrases (Story 30-2 / D-2c AC-15).
+func TestRetryHintPrompt_StructuralAnchors(t *testing.T) {
+	hint := buildRetryHint(2, 3)
+
+	checks := []struct {
+		name   string
+		substr string
+	}{
+		{"NOTE retry-attempt header", "NOTE (retry attempt 2/3)"},
+		{"Possible reasons phrase", "Possible reasons"},
+		{"# No findings marker reference", "# No findings"},
+		{"### [SEVERITY] format reference", "### [SEVERITY]"},
+		{"Do NOT delete instruction", "Do NOT delete"},
+		{"atomically marker-+-checkbox phrase", "atomically"},
+	}
+	for _, c := range checks {
+		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(hint, c.substr) {
+				t.Errorf("hint missing %q (Story 30-2)", c.substr)
+			}
+		})
+	}
+}
+
+// TestRetryHintPrompt_PlaceholderSubstitution verifies that buildRetryHint
+// substitutes both placeholders and that the raw template still contains them
+// (Story 30-2 / D-2c AC-15).
+func TestRetryHintPrompt_PlaceholderSubstitution(t *testing.T) {
+	hint := buildRetryHint(2, 3)
+	if strings.Contains(hint, "{{.Attempt}}") {
+		t.Error("hint still contains unsubstituted {{.Attempt}} placeholder")
+	}
+	if strings.Contains(hint, "{{.Limit}}") {
+		t.Error("hint still contains unsubstituted {{.Limit}} placeholder")
+	}
+	// Raw template (before substitution) must contain both placeholders.
+	if !strings.Contains(retryHintTemplate, "{{.Attempt}}") {
+		t.Error("retryHintTemplate raw must contain {{.Attempt}} placeholder")
+	}
+	if !strings.Contains(retryHintTemplate, "{{.Limit}}") {
+		t.Error("retryHintTemplate raw must contain {{.Limit}} placeholder")
+	}
+}
+
+// TestRetryHintPrompt_LimitSanityFloor verifies that buildRetryHint guards
+// against zero limit (avoids misleading "N/0" output on zero-value Config).
+func TestRetryHintPrompt_LimitSanityFloor(t *testing.T) {
+	hint := buildRetryHint(1, 0)
+	if !strings.Contains(hint, "1/1") {
+		t.Errorf("buildRetryHint(1, 0) should clamp limit to 1, got hint without '1/1':\n%s", hint)
+	}
+}
+
 // TestPrompt_Execute_EnvSizeGuard protects against template-size drift
 // (Story 29-2 / E-2a AC-12). Upper bound 15 KB protects against runaway
 // drift; lower 2 KB sanity floor protects against accidental embed-collapse.

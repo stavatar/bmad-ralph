@@ -2370,6 +2370,13 @@ func (r *Runner) execute(ctx context.Context) error {
 			}
 			rc.Env = reviewEnv
 
+			// Story 30-2 (D-2c) — Option A: pass-through retry hint to RealReview.
+			// Local variable `reviewRetryHint` was set on type 1/3 retry below;
+			// rc.ReviewRetryHint is consumed inside RealReview merge logic.
+			// Reset local var here so subsequent iterations don't re-inject the same hint.
+			rc.ReviewRetryHint = reviewRetryHint
+			reviewRetryHint = ""
+
 			log.Info("review session started", "task", taskText, "isGate", fmt.Sprintf("%v", rc.IsGate), "hydra", fmt.Sprintf("%v", hydraDetected))
 			reviewStart := time.Now()
 			var reviewErr error
@@ -2595,6 +2602,17 @@ func (r *Runner) execute(ctx context.Context) error {
 						anyReviewExhausted = true
 						return fmt.Errorf("runner: execute: %w", config.ErrReviewFormatBroken)
 					}
+					// Story 30-2 (D-2c) — Option A: type 3 hint setup. Hint goes via
+					// rc.ReviewRetryHint to RealReview (NOT r.nextAppendSysPrompt).
+					reviewRetryHint = buildRetryHint(malformedRetryCount+1, r.Cfg.ReviewMalformedRetryLimit)
+					if r.Metrics != nil {
+						r.Metrics.RecordRetryHintInjected()
+					}
+					log.Info("review retry hint injected",
+						"type", "3",
+						"attempt", fmt.Sprintf("%d/%d", malformedRetryCount+1, r.Cfg.ReviewMalformedRetryLimit),
+						"task", taskText,
+					)
 				} else {
 					// === Type 1 (cell 7): crash without output. ===
 					reviewSessionFailedCount++
@@ -2617,6 +2635,16 @@ func (r *Runner) execute(ctx context.Context) error {
 						anyReviewExhausted = true
 						break
 					}
+					// Story 30-2 (D-2c) — Option A: type 1 hint setup.
+					reviewRetryHint = buildRetryHint(reviewSessionFailedCount+1, r.Cfg.ReviewSessionFailedRetryLimit)
+					if r.Metrics != nil {
+						r.Metrics.RecordRetryHintInjected()
+					}
+					log.Info("review retry hint injected",
+						"type", "1",
+						"attempt", fmt.Sprintf("%d/%d", reviewSessionFailedCount+1, r.Cfg.ReviewSessionFailedRetryLimit),
+						"task", taskText,
+					)
 				}
 
 				skipExecutePhase = true

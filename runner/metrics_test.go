@@ -1801,6 +1801,51 @@ func TestMetricsCollector_RecordEnvFallback_NilReceiver(t *testing.T) {
 	mc.RecordEnvFallbackHalt()
 }
 
+// --- Story 30-2 (D-2c) metrics tests ---
+
+// TestMetricsCollector_RecordRetryHintInjected_Increments verifies that
+// RecordRetryHintInjected increments per-task counter and aggregates into
+// run-level RetryHintInjectedTotal (Story 30-2 / D-2c).
+func TestMetricsCollector_RecordRetryHintInjected_Increments(t *testing.T) {
+	mc := NewMetricsCollector("run-30-2", nil)
+	mc.StartTask("task-30-2")
+
+	mc.RecordRetryHintInjected()
+	mc.RecordRetryHintInjected()
+
+	mc.FinishTask("completed", "sha-30-2")
+	rm := mc.Finish()
+
+	if got := rm.Tasks[0].RetryHintsInjectedForTask; got != 2 {
+		t.Errorf("Tasks[0].RetryHintsInjectedForTask = %d, want 2", got)
+	}
+	if rm.RetryHintInjectedTotal != 2 {
+		t.Errorf("RetryHintInjectedTotal = %d, want 2", rm.RetryHintInjectedTotal)
+	}
+}
+
+// TestMetricsCollector_RecordRetryHintInjected_NilReceiver verifies nil-safety
+// for the Story 30-2 entry point.
+func TestMetricsCollector_RecordRetryHintInjected_NilReceiver(t *testing.T) {
+	t.Parallel()
+	var mc *MetricsCollector
+	mc.RecordRetryHintInjected() // must not panic
+}
+
+// TestMetricsCollector_RecordRetryHintInjected_NoCurrentTask verifies that
+// calling RecordRetryHintInjected without an active task is a no-op (counter
+// not incremented).
+func TestMetricsCollector_RecordRetryHintInjected_NoCurrentTask(t *testing.T) {
+	t.Parallel()
+	mc := NewMetricsCollector("run-30-2-no-task", nil)
+	// No StartTask — current is nil.
+	mc.RecordRetryHintInjected()
+	rm := mc.Finish()
+	if rm.RetryHintInjectedTotal != 0 {
+		t.Errorf("RetryHintInjectedTotal = %d, want 0 (no current task)", rm.RetryHintInjectedTotal)
+	}
+}
+
 // TestMetricsCollector_Finish_AggregatesC2Metrics_AcrossTasks verifies that
 // Finish correctly aggregates C-2 fix run-level metrics across multiple tasks:
 // FormatterCallsTotal sums per-task values; FormatterConsecutiveMax is the max
