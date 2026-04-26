@@ -24,64 +24,66 @@ type PlanInputConfig struct {
 // Parsed once at startup, passed by pointer, NEVER mutated at runtime.
 // Exception: RunID is set once by cmd/ralph before entering the runner (pre-run initialization).
 type Config struct {
-	ClaudeCommand       string             `yaml:"claude_command"`
-	MaxTurns            int                `yaml:"max_turns"`
-	MaxIterations       int                `yaml:"max_iterations"`
-	MaxReviewIterations int                `yaml:"max_review_iterations"`
-	GatesEnabled        bool               `yaml:"gates_enabled"`
-	GatesCheckpoint     int                `yaml:"gates_checkpoint"`
-	ReviewEvery         int                `yaml:"review_every"`
-	ModelExecute        string             `yaml:"model_execute"`
-	ModelReview         string             `yaml:"model_review"`
-	ModelReviewLight    string             `yaml:"model_review_light"`
-	ReviewLightMaxFiles int                `yaml:"review_light_max_files"`
-	ReviewLightMaxLines int                `yaml:"review_light_max_lines"`
-	ReviewMinSeverity   string             `yaml:"review_min_severity"`
-	AlwaysExtract       bool               `yaml:"always_extract"`
-	SerenaEnabled       bool               `yaml:"serena_enabled"`
-	SerenaSyncEnabled   bool               `yaml:"serena_sync_enabled"`
-	SerenaSyncMaxTurns  int                `yaml:"serena_sync_max_turns"`
-	SerenaSyncTrigger   string             `yaml:"serena_sync_trigger"`
-	LearningsBudget     int                `yaml:"learnings_budget"`
-	DistillCooldown     int                `yaml:"distill_cooldown"`
-	DistillTimeout      int                `yaml:"distill_timeout"`
-	StuckThreshold      int                `yaml:"stuck_threshold"`
-	SimilarityWindow    int                `yaml:"similarity_window"`
-	SimilarityWarn      float64            `yaml:"similarity_warn"`
-	SimilarityHard      float64            `yaml:"similarity_hard"`
-	BudgetMaxUSD        float64            `yaml:"budget_max_usd"`
-	BudgetWarnPct       int                `yaml:"budget_warn_pct"`
-	TaskBudgetMaxUSD    float64            `yaml:"task_budget_max_usd"`
-	ContextWarnPct      int                `yaml:"context_warn_pct"`
-	ContextCriticalPct  int                `yaml:"context_critical_pct"`
-	ModelPricing        map[string]Pricing `yaml:"model_pricing"`
-	PlanInputs          []PlanInputConfig  `yaml:"plan_inputs"`
-	PlanOutputPath      string             `yaml:"plan_output_path"`
-	PlanMaxRetries      int                `yaml:"plan_max_retries"`
-	PlanMerge              bool               `yaml:"plan_merge"`
-	PlanMode               string             `yaml:"plan_mode"`
-	PlanStack              string             `yaml:"plan_stack"`
-	PlanValidationEnabled  bool               `yaml:"plan_validation_enabled"`
-	PlanReasoningGenerate  string             `yaml:"plan_reasoning_generate"`
-	PlanReasoningReview    string             `yaml:"plan_reasoning_review"`
-	PlanInterleaved        bool               `yaml:"plan_interleaved"`
-	PlanContextBudget      int                `yaml:"plan_context_budget"`
-	PlanMetricsOutput      string             `yaml:"plan_metrics_output"`
-	PlanKnowledgeBridgeEnabled bool            `yaml:"plan_knowledge_bridge_enabled"`
-	PlanNoInteractive      bool               `yaml:"plan_no_interactive"`
-	PlanMaxWaves           int                `yaml:"plan_max_waves"`
-	VerifyCommand          string             `yaml:"verify_command"`
-	MinProgressTurns       int                `yaml:"min_progress_turns"`
-	DiagnosticModel        string             `yaml:"diagnostic_model"`
-	RewriteModel           string             `yaml:"rewrite_model"`
-	RegenModel             string             `yaml:"regen_model"`
-	TailReplanMax          int                `yaml:"tail_replan_max"`
-	EscalationBudgetUSD    float64            `yaml:"escalation_budget_usd"`
-	FindingsChunkSize      int                `yaml:"findings_chunk_size"`
-	LogDir              string             `yaml:"log_dir"`
-	StoriesDir          string             `yaml:"stories_dir"`
-	ProjectRoot         string             `yaml:"-"`
-	RunID               string             `yaml:"-"` // Runtime-only: UUID v4 set by cmd/ralph, not from config file
+	ClaudeCommand              string             `yaml:"claude_command"`
+	MaxTurns                   int                `yaml:"max_turns"`
+	MaxIterations              int                `yaml:"max_iterations"`
+	MaxReviewIterations        int                `yaml:"max_review_iterations"`
+	GatesEnabled               bool               `yaml:"gates_enabled"`
+	GatesCheckpoint            int                `yaml:"gates_checkpoint"`
+	ReviewEvery                int                `yaml:"review_every"`
+	ModelExecute               string             `yaml:"model_execute"`
+	ModelReview                string             `yaml:"model_review"`
+	ModelReviewLight           string             `yaml:"model_review_light"`
+	ReviewLightMaxFiles        int                `yaml:"review_light_max_files"`
+	ReviewLightMaxLines        int                `yaml:"review_light_max_lines"`
+	ReviewMinSeverity          string             `yaml:"review_min_severity"`
+	AlwaysExtract              bool               `yaml:"always_extract"`
+	SerenaEnabled              bool               `yaml:"serena_enabled"`
+	SerenaSyncEnabled          bool               `yaml:"serena_sync_enabled"`
+	SerenaSyncMaxTurns         int                `yaml:"serena_sync_max_turns"`
+	SerenaSyncTrigger          string             `yaml:"serena_sync_trigger"`
+	LearningsBudget            int                `yaml:"learnings_budget"`
+	DistillCooldown            int                `yaml:"distill_cooldown"`
+	DistillTimeout             int                `yaml:"distill_timeout"`
+	StuckThreshold             int                `yaml:"stuck_threshold"`
+	SimilarityWindow           int                `yaml:"similarity_window"`
+	SimilarityWarn             float64            `yaml:"similarity_warn"`
+	SimilarityHard             float64            `yaml:"similarity_hard"`
+	BudgetMaxUSD               float64            `yaml:"budget_max_usd"`
+	BudgetWarnPct              int                `yaml:"budget_warn_pct"`
+	TaskBudgetMaxUSD           float64            `yaml:"task_budget_max_usd"`
+	ContextWarnPct             int                `yaml:"context_warn_pct"`
+	ContextCriticalPct         int                `yaml:"context_critical_pct"`
+	ModelPricing               map[string]Pricing `yaml:"model_pricing"`
+	PlanInputs                 []PlanInputConfig  `yaml:"plan_inputs"`
+	PlanOutputPath             string             `yaml:"plan_output_path"`
+	PlanMaxRetries             int                `yaml:"plan_max_retries"`
+	PlanMerge                  bool               `yaml:"plan_merge"`
+	PlanMode                   string             `yaml:"plan_mode"`
+	PlanStack                  string             `yaml:"plan_stack"`
+	PlanValidationEnabled      bool               `yaml:"plan_validation_enabled"`
+	PlanReasoningGenerate      string             `yaml:"plan_reasoning_generate"`
+	PlanReasoningReview        string             `yaml:"plan_reasoning_review"`
+	PlanInterleaved            bool               `yaml:"plan_interleaved"`
+	PlanContextBudget          int                `yaml:"plan_context_budget"`
+	PlanMetricsOutput          string             `yaml:"plan_metrics_output"`
+	PlanKnowledgeBridgeEnabled bool               `yaml:"plan_knowledge_bridge_enabled"`
+	PlanNoInteractive          bool               `yaml:"plan_no_interactive"`
+	PlanMaxWaves               int                `yaml:"plan_max_waves"`
+	VerifyCommand              string             `yaml:"verify_command"`
+	MinProgressTurns           int                `yaml:"min_progress_turns"`
+	DiagnosticModel            string             `yaml:"diagnostic_model"`
+	RewriteModel               string             `yaml:"rewrite_model"`
+	RegenModel                 string             `yaml:"regen_model"`
+	TailReplanMax              int                `yaml:"tail_replan_max"`
+	EscalationBudgetUSD        float64            `yaml:"escalation_budget_usd"`
+	FindingsChunkSize          int                `yaml:"findings_chunk_size"`
+	MaxDecomposeDepth          int                `yaml:"max_decompose_depth"`
+	DecomposeBranchFactor      int                `yaml:"decompose_branch_factor"`
+	LogDir                     string             `yaml:"log_dir"`
+	StoriesDir                 string             `yaml:"stories_dir"`
+	ProjectRoot                string             `yaml:"-"`
+	RunID                      string             `yaml:"-"` // Runtime-only: UUID v4 set by cmd/ralph, not from config file
 }
 
 // CLIFlags holds command-line flag values for the three-level cascade:
@@ -112,13 +114,17 @@ const (
 	DefaultFindingsChunkSize     = 0 // 0 = disabled, >=2 = chunk size
 
 	// Escalation ladder defaults.
-	DefaultMinProgressTurns  = 3
-	DefaultDiagnosticModel   = "claude-haiku-4-5"
-	DefaultRewriteModel      = "claude-haiku-4-5"
-	DefaultRegenModel        = "claude-sonnet-4-6"
-	DefaultTailReplanMax     = 1
+	DefaultMinProgressTurns            = 3
+	DefaultDiagnosticModel             = "claude-haiku-4-5"
+	DefaultRewriteModel                = "claude-haiku-4-5"
+	DefaultRegenModel                  = "claude-sonnet-4-6"
+	DefaultTailReplanMax               = 1
 	DefaultEscalationBudgetUSD float64 = 2.0
-	DefaultVerifyOutputMax   = 2000
+	DefaultVerifyOutputMax             = 2000
+
+	// Recursive-decomposition defaults (Story D.1 / Epic: escalation-decomposition).
+	DefaultMaxDecomposeDepth     = 3
+	DefaultDecomposeBranchFactor = 4
 )
 
 func defaultConfig() *Config {
@@ -180,6 +186,12 @@ func applyEscalationDefaults(cfg *Config) {
 	}
 	if cfg.EscalationBudgetUSD == 0 {
 		cfg.EscalationBudgetUSD = DefaultEscalationBudgetUSD
+	}
+	if cfg.MaxDecomposeDepth == 0 {
+		cfg.MaxDecomposeDepth = DefaultMaxDecomposeDepth
+	}
+	if cfg.DecomposeBranchFactor == 0 {
+		cfg.DecomposeBranchFactor = DefaultDecomposeBranchFactor
 	}
 }
 
@@ -396,6 +408,17 @@ func (c *Config) Validate() error {
 	}
 	if c.FindingsChunkSize < 0 {
 		return fmt.Errorf("config: validate: findings_chunk_size must be >= 0, got %d", c.FindingsChunkSize)
+	}
+	// Decomposition depth/branching (Story D.1 AC-D1.7). Validate rejects explicit
+	// out-of-range user values (< 0, > 5). Zero is treated as "not set" and survives
+	// validation here — applyEscalationDefaults substitutes the default before
+	// production code (Load) calls Validate, so zero can only reach Validate in
+	// hand-built test Configs. Upper bound 5 mirrors the spec hardcoded limit.
+	if c.MaxDecomposeDepth < 0 || c.MaxDecomposeDepth > 5 {
+		return fmt.Errorf("config: validate: max_decompose_depth must be in [0, 5], got %d", c.MaxDecomposeDepth)
+	}
+	if c.DecomposeBranchFactor < 0 || c.DecomposeBranchFactor > 5 {
+		return fmt.Errorf("config: validate: decompose_branch_factor must be in [0, 5], got %d", c.DecomposeBranchFactor)
 	}
 	return nil
 }

@@ -612,6 +612,28 @@ func (r *Runner) removeEscalation(taskHash string) {
 	}
 }
 
+// acceptAsClean applies the smoke-test-disagreement cleanup pattern used when
+// CrossModelSmokeTest verdicts "disagree" (AC-D4.3): it clears review findings,
+// commits any orphaned fixes, marks the task as skipped in sprint-tasks.md, and
+// appends a symmetric EscalationHistory entry tagged with `stepName` (SPINNING
+// or EXHAUSTED) so telemetry is the same from either call site.
+//
+// All failures are logged as warnings and non-fatal — skip-task errors don't halt
+// the run. Callers must still set their own flow-control flags (skipTask for
+// execute retry loop, spinSkipTask for review cycle loop) before breaking.
+func (r *Runner) acceptAsClean(ctx context.Context, taskText, stepName string, taskEsc *TaskEscalation, log *RunLogger) {
+	_ = ClearFindingsFile(r.Cfg.ProjectRoot)
+	commitOrphanedFixes(ctx, r.Git, TaskHash(taskText), log)
+	if skipErr := SkipTask(r.TasksFile, taskDescription(taskText)); skipErr != nil {
+		log.Warn("smoke test accepted: skip task warning", "err", skipErr.Error())
+	}
+	taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+		StepName: stepName,
+		Action:   "smoke_test disagreed — findings treated as hallucination",
+		Result:   "accepted",
+	})
+}
+
 // handleHalt implements Step 5 of the escalation ladder.
 // In interactive mode (GatesEnabled): shows diagnostic gate with R/E/S options.
 // In non-interactive mode: saves diagnostic bundle to .ralph/escalation-halt.json and returns error.
@@ -926,11 +948,13 @@ type Runner struct {
 	Similarity            *SimilarityDetector                                                                               // detects repeating diff patterns; nil = disabled (Story 7.8)
 	RewriteTaskFn         func(ctx context.Context, cfg *config.Config, params RewriteParams) (string, error)               // injectable for testing; nil = RewriteTask
 	ReplaceTaskFn         func(tasksFile, oldText, newText string) error                                                    // injectable for testing; nil = ReplaceTask (DEPRECATED fallback for crash-recovery)
-	ReplaceTaskByLineFn   func(tasksFile string, lineNum int, newText string) error                                        // injectable for testing; nil = ReplaceTaskByLine (primary path)
+	ReplaceTaskByLineFn   func(tasksFile string, lineNum int, newText string) error                                         // injectable for testing; nil = ReplaceTaskByLine (primary path)
 	RegenEpicFn           func(ctx context.Context, cfg *config.Config, params RegenEpicParams) (string, error)             // injectable for testing; nil = RegenEpic
 	RunDiagnosticFn       func(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) // injectable for testing; nil = RunDiagnostic
 	GenerateEnvFixFn      func(ctx context.Context, cfg *config.Config, issue EnvIssue, failedTask string) (string, error)  // injectable for testing; nil = GenerateEnvFixTask
-	epicRegenCount        map[string]int                                                                                    // in-memory: max 1 regen per epic per run
+	DecomposeTaskFn       func(ctx context.Context, cfg *config.Config, params DecomposeParams) ([]Subtask, error)          // injectable for testing; nil = DecomposeTask (AC-D2.7)
+	InsertSubtasksFn      func(tasksFile string, parentLineNum int, parentDepth int, subtasks []Subtask) error              // injectable for testing; nil = InsertSubtasks (AC-D2.7)
+	CrossModelSmokeTestFn func(ctx context.Context, cfg *config.Config, params SmokeTestParams) (*SmokeTestResult, error)   // injectable for testing; nil = CrossModelSmokeTest (AC-D4.5)
 	lastVerifyOutput      string                                                                                            // output from last RunVerifyCommand after commit (Story 22.5)
 	nextAppendSysPrompt   string                                                                                            // one-shot injection for next session.Execute (Story 23.1)
 }
@@ -1152,6 +1176,8 @@ func (r *Runner) execute(ctx context.Context) error {
 			CurrentTaskText:    taskText,
 			CurrentTaskLineNum: result.OpenTasks[0].LineNum,
 			CurrentTaskEpicID:  result.OpenTasks[0].EpicID,
+			CurrentTaskDepth:   result.OpenTasks[0].Depth,
+			DecomposedFrom:     extractDecomposedFrom(result.OpenTasks[0].Text),
 		}
 
 		// AC-6: recover persisted escalation state after crash.
@@ -1781,7 +1807,22 @@ func (r *Runner) execute(ctx context.Context) error {
 									// handleHalt returned nil = retry (gate retry)
 									executeAttempts = 0
 									continue
-
+								case escalationSkipFindings:
+									// D.4 AC-D4.3: smoke test disagreed with reviewer — accept the task as clean.
+									// acceptAsClean handles ClearFindings+commitOrphaned+SkipTask + symmetric
+									// EscalationHistory append (shared with the SPINNING case ~line 2302).
+									// The skipTask guard just below breaks the execute retry loop, after which
+									// the review-cycle loop also breaks on skipTask (~line 1892) and the outer
+									// task loop re-reads sprint-tasks.md with the task marked `- [x]`.
+									r.acceptAsClean(ctx, taskText, "EXHAUSTED", &taskEsc, log)
+									skipTask = true
+									wasSkipped = true
+									// fallthrough to the skipTask guard below
+								}
+								// D.4 AC-D4.3: escalationSkipFindings set skipTask — exit execute retry loop now,
+								// bypassing the "execute attempts exhausted" error-log/emergency-gate path below.
+								if skipTask {
+									break
 								}
 							}
 
@@ -2241,6 +2282,7 @@ func (r *Runner) execute(ctx context.Context) error {
 					r.Metrics.RecordRetry("spinning")
 				}
 
+				spinSkipTask := false // D.4: set by escalationSkipFindings to break out of review cycle loop
 				switch spinAction {
 				case escalationRewrite:
 					// AC-3: reset counters — give rewritten task a fresh start.
@@ -2274,6 +2316,17 @@ func (r *Runner) execute(ctx context.Context) error {
 					// handleHalt returned nil = gate retry — reset review cycles.
 					reviewCycles = 0
 					continue // restart review cycle loop
+
+				case escalationSkipFindings:
+					// D.4 AC-D4.3: smoke test disagreed with reviewer — accept the task as clean.
+					// acceptAsClean handles ClearFindings+commitOrphaned+SkipTask + symmetric
+					// EscalationHistory append (shared with the EXHAUSTED case ~line 1789).
+					r.acceptAsClean(ctx, taskText, "SPINNING", &taskEsc, log)
+					// break from the switch, then the spinSkipTask guard below breaks the review-cycle for-loop.
+					spinSkipTask = true
+				}
+				if spinSkipTask {
+					break // exit review cycle loop
 				}
 			}
 		}

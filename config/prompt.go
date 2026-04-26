@@ -40,10 +40,16 @@ type TemplateData struct {
 	HasRawError       bool // true when raw JSONL error text is available (Story 26.4)
 
 	// Story 9.3: progressive review conditionals (FR72-FR76)
-	IncrementalDiff  bool // true for incremental review mode (cycle 3+)
-	Cycle            int  // current review cycle number (1-based)
+	IncrementalDiff  bool   // true for incremental review mode (cycle 3+)
+	Cycle            int    // current review cycle number (1-based)
 	MinSeverityLabel string // severity label for review instructions (e.g., "HIGH")
 	MaxFindings      int    // findings budget for review instructions
+
+	// Story D.1 (recursive decomposition): depth-specific prompt strategy + retry flags.
+	Depth             int  // current parent task depth (0=root, 1..MaxDecomposeDepth=child)
+	Strict            bool // true on invariant-violation retry — triggers STRICT block in decompose.md
+	HasRecentFindings bool // true when RecentFindings replacement is non-empty
+	HasArtifacts      bool // true when Artifacts replacement is non-empty
 
 	// Stage 2: string fields for caller convenience / type grouping.
 	// Injected via replacements map, NOT via {{.FieldName}} in templates.

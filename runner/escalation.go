@@ -31,11 +31,21 @@ var diagnosticTemplate string
 //go:embed prompts/env-fix.md
 var envFixTemplate string
 
-// actionRE matches "ACTION: continue|rewrite|prerequisite" (case-insensitive).
-var actionRE = regexp.MustCompile(`(?i)ACTION:\s*(continue|rewrite|prerequisite)`)
+//go:embed prompts/smoke-test.md
+var smokeTestTemplate string
+
+// actionRE matches the diagnostic-router verdict action
+// "ACTION: continue|rewrite|prerequisite|decompose|epic_regen|smoke_test" (case-insensitive).
+// Order matters: "prerequisite" before "rewrite" prevents partial matches on substrings.
+// AC-D3.1 extends the original three verdicts with decompose/epic_regen/smoke_test.
+var actionRE = regexp.MustCompile(`(?i)ACTION:\s*(continue|rewrite|prerequisite|decompose|epic_regen|smoke_test)`)
 
 // reasonRE matches "REASON: explanation" (case-insensitive, greedy to end of line).
 var reasonRE = regexp.MustCompile(`(?i)REASON:\s*(.+)`)
+
+// verdictRE matches "VERDICT: agree|disagree" in the CrossModelSmokeTest response
+// (AC-D4.1). Case-insensitive.
+var verdictRE = regexp.MustCompile(`(?i)VERDICT:\s*(agree|disagree)`)
 
 // blockerRE matches the BLOCKER signal in session output.
 // Format: [BLOCKER: reason description] — case-insensitive, lazy (first match).
@@ -96,10 +106,11 @@ const skipReviewMarker = "[skip-review]"
 type escalationAction int
 
 const (
-	escalationRetry     escalationAction = iota + 1 // retry current task
-	escalationRewrite                               // rewrite task description
-	escalationEpicRegen                             // regenerate the epic plan
-	escalationHalt                                  // halt run, call human (no skip allowed per R-2)
+	escalationRetry        escalationAction = iota + 1 // retry current task
+	escalationRewrite                                  // rewrite task description
+	escalationEpicRegen                                // regenerate the epic plan
+	escalationHalt                                     // halt run, call human (no skip allowed per R-2)
+	escalationSkipFindings                             // D.4: smoke test disagreed with reviewer — accept task as clean (AC-D4.3)
 )
 
 // EscalationStep records what happened at each escalation ladder step.
@@ -127,6 +138,8 @@ type TaskEscalation struct {
 	CurrentTaskText         string           `json:"-"` // current task text for RewriteParams (set when task starts)
 	CurrentTaskLineNum      int              `json:"-"` // 1-based line number of task in sprint-tasks.md; used by ReplaceTaskByLine to avoid double-prefix bug. 0 after crash-recovery unmarshal → handleRewrite falls back to legacy ReplaceTask.
 	CurrentTaskEpicID       string           `json:"-"` // BMAD epic filename stem parsed from nearby `source:` annotation (e.g., "epic-9-import"). Empty when not BMAD format or no source found. Used as hint in extractEpicID.
+	CurrentTaskDepth        int              `json:"-"` // Decomposition depth of the current task. 0 = root task (no DECOMPOSED marker), N>0 = subtask produced by N recursive DecomposeTask calls. Derived from TaskEntry.Depth at execute() loop start. json:"-" — crash-recovery loses this; restart re-parses marker via ScanTasks (AC-D2.2).
+	DecomposedFrom          string           `json:"-"` // sha256_hex_12 hash of the parent task text this task was decomposed from. Empty for root tasks. json:"-" — runtime-only telemetry, crash-recovery loses it (AC-D2.2).
 	EscalationHistory       []EscalationStep `json:"escalation_history,omitempty"`
 }
 
@@ -307,22 +320,28 @@ func RewriteTask(ctx context.Context, cfg *config.Config, params RewriteParams) 
 
 // DiagnosticParams holds parameters for the Haiku diagnostic session.
 type DiagnosticParams struct {
-	TaskText     string // task description
-	VerifyOutput string // verify command output (optional)
-	Learnings    string // accumulated learnings (optional)
-	FileTree     string // project file tree (optional)
-	DirtyFiles   string // uncommitted file list (optional)
+	TaskText       string // task description
+	VerifyOutput   string // verify command output (optional)
+	Learnings      string // accumulated learnings (optional)
+	FileTree       string // project file tree (optional)
+	DirtyFiles     string // uncommitted file list (optional)
+	RecentFindings string // review-findings.md content (optional, AC-D3.5)
 }
 
 // RunDiagnostic runs a Haiku diagnostic session to determine the best recovery action.
-// Returns DiagnosticResult with Action ("continue", "rewrite", or "prerequisite") and Reason.
-// On unparseable response, defaults to Action="rewrite" (conservative fallback).
+// Returns DiagnosticResult with Action (one of "continue", "rewrite", "prerequisite",
+// "decompose", "epic_regen", "smoke_test") and a one-line Reason.
+//
+// On unparseable response, defaults to Action="decompose" (AC-D3.3): decompose is the
+// only action with a convergence guarantee, so it is the safest fallback when the
+// router cannot classify the failure.
 func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) {
 	td := config.TemplateData{
-		HasVerifyOutput: params.VerifyOutput != "",
-		HasLearnings:    params.Learnings != "",
-		HasFileTree:     params.FileTree != "",
-		HasDirtyFiles:   params.DirtyFiles != "",
+		HasVerifyOutput:   params.VerifyOutput != "",
+		HasLearnings:      params.Learnings != "",
+		HasFileTree:       params.FileTree != "",
+		HasDirtyFiles:     params.DirtyFiles != "",
+		HasRecentFindings: params.RecentFindings != "",
 	}
 
 	replacements := map[string]string{
@@ -339,6 +358,9 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 	}
 	if params.DirtyFiles != "" {
 		replacements["__DIRTY_FILES__"] = params.DirtyFiles
+	}
+	if params.RecentFindings != "" {
+		replacements["__RECENT_FINDINGS__"] = params.RecentFindings
 	}
 
 	prompt, promptErr := config.AssemblePrompt(diagnosticTemplate, td, replacements)
@@ -372,8 +394,13 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 	// Parse action from response.
 	actionMatch := actionRE.FindStringSubmatch(output)
 	if actionMatch == nil {
+		// AC-D3.3: default fallback is "decompose" (was "rewrite" prior to D.3).
+		// Rationale: decompose is the only action with a convergence guarantee —
+		// the subtasks it produces are strictly smaller than the parent, so recursive
+		// application terminates. Defaulting to rewrite risked ping-ponging the router
+		// when its output format degraded.
 		return &DiagnosticResult{
-			Action: "rewrite",
+			Action: "decompose",
 			Reason: "unparseable diagnostic output",
 		}, nil
 	}
@@ -508,12 +535,19 @@ func (r *Runner) retryEscalationCall(ctx context.Context, stepName string, fn fu
 }
 
 // handleExhausted processes a task that exhausted all execute attempts (Step 0).
-// Calls RunDiagnostic to determine recovery action, then routes:
-//   - "continue": increment DiagnosticContinueCount, return escalationRetry (M-1: max 1 continue per task)
-//   - "rewrite": delegate to handleRewrite (Step 2)
-//   - "prerequisite": delegate to handleEpicRegen (Step 3)
+// Calls RunDiagnostic to determine recovery action, then routes per the 6-verdict
+// rubric introduced in D.3 (AC-D3.1):
+//   - "continue":     increment DiagnosticContinueCount, return escalationRetry
+//     (M-1: max 1 continue per task; at the limit fall through to handleDecompose).
+//   - "rewrite":      delegate to handleRewrite.
+//   - "prerequisite": delegate to handleEpicRegen.
+//   - "decompose":    delegate to handleDecompose (D.2).
+//   - "epic_regen":   delegate to handleEpicRegen.
+//   - "smoke_test":   delegate to handleSmokeTest (D.4 stub for now).
 //
-// On RunDiagnostic error or M-1 limit exceeded, falls back to handleRewrite (graceful degradation).
+// On RunDiagnostic error, M-1 limit exceeded, or unknown verdict: fall back to
+// handleDecompose (AC-D3.3: decompose is the only action with a convergence
+// guarantee, same default as RunDiagnostic's unparseable branch and handleSpinning).
 func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
 	log := r.logger()
 
@@ -545,8 +579,8 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 	}
 	result, diagErr := diagFn(ctx, r.Cfg, params)
 	if diagErr != nil {
-		log.Warn("[escalation] diagnostic failed", "error", diagErr.Error())
-		return r.handleRewrite(ctx, taskEsc)
+		log.Warn("[escalation] diagnostic failed, defaulting to decompose", "error", diagErr.Error())
+		return r.handleDecompose(ctx, taskEsc)
 	}
 
 	log.Info("[escalation] diagnostic", "action", result.Action, "reason", result.Reason)
@@ -554,8 +588,8 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 	switch result.Action {
 	case "continue":
 		if taskEsc.DiagnosticContinueCount >= 1 {
-			log.Warn("[escalation] continue limit reached, forcing rewrite")
-			return r.handleRewrite(ctx, taskEsc)
+			log.Warn("[escalation] continue limit reached, forcing decompose")
+			return r.handleDecompose(ctx, taskEsc)
 		}
 		taskEsc.DiagnosticContinueCount++
 		return escalationRetry, nil
@@ -563,20 +597,465 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 		return r.handleRewrite(ctx, taskEsc)
 	case "prerequisite":
 		return r.handleEpicRegen(ctx, taskEsc)
+	case "decompose":
+		return r.handleDecompose(ctx, taskEsc)
+	case "epic_regen":
+		return r.handleEpicRegen(ctx, taskEsc)
+	case "smoke_test":
+		return r.handleSmokeTest(ctx, taskEsc)
 	default:
-		log.Warn("[escalation] unknown diagnostic action, falling back to rewrite", "action", result.Action)
-		return r.handleRewrite(ctx, taskEsc)
+		log.Warn("[escalation] unknown diagnostic action, defaulting to decompose", "action", result.Action)
+		return r.handleDecompose(ctx, taskEsc)
 	}
 }
 
-// handleSpinning routes a spinning task (no meaningful progress despite activity).
-// If task was not yet rewritten, delegates to handleRewrite (Step 2).
-// If task was already rewritten, delegates to handleEpicRegen (Step 3).
+// handleSpinning routes a spinning task (no meaningful progress despite activity)
+// using diagnostic-driven routing (AC-D2.4, AC-D2.6).
+//
+// Flow:
+//  1. callDiagnosticRouter invokes Haiku (RunDiagnostic) to classify the failure.
+//  2. Route on DiagnosticResult.Action:
+//     - "rewrite"    → handleRewrite
+//     - "decompose"  → handleDecompose (AC-D2.5)
+//     - "epic_regen" → handleEpicRegen
+//     - "smoke_test" → handleSmokeTest (D.4 stub)
+//  3. Default (unknown or error) → log.Warn + handleDecompose.
+//
+// The default branch logs to expose misconfigured diagnostic.md rubric — silent
+// fallthrough would hide router bugs. decompose is the default fallback because it
+// is the only action with a convergence guarantee (AC-D3.3).
+//
+// WasRewritten (previously used for routing) is no longer read — kept on the struct
+// for EscalationHistory only (AC-D2.6).
 func (r *Runner) handleSpinning(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
-	if !taskEsc.WasRewritten {
-		return r.handleRewrite(ctx, taskEsc)
+	log := r.logger()
+
+	diag, err := r.callDiagnosticRouter(ctx, taskEsc)
+	if err != nil {
+		log.Warn("[escalation] diagnostic router failed, defaulting to decompose", "error", err.Error())
+		return r.handleDecompose(ctx, taskEsc)
 	}
-	return r.handleEpicRegen(ctx, taskEsc)
+
+	log.Info("[escalation] spinning diagnostic", "action", diag.Action, "reason", diag.Reason)
+
+	switch diag.Action {
+	case "rewrite":
+		return r.handleRewrite(ctx, taskEsc)
+	case "decompose":
+		return r.handleDecompose(ctx, taskEsc)
+	case "epic_regen":
+		return r.handleEpicRegen(ctx, taskEsc)
+	case "smoke_test":
+		return r.handleSmokeTest(ctx, taskEsc)
+	default:
+		log.Warn("[escalation] unknown diagnostic verdict, defaulting to decompose", "verdict", diag.Action, "reason", diag.Reason)
+		return r.handleDecompose(ctx, taskEsc)
+	}
+}
+
+// callDiagnosticRouter is a thin wrapper around RunDiagnostic that gathers context
+// (verify output, file tree, learnings, dirty files, recent review findings) and
+// returns the typed DiagnosticResult (AC-D3.5).
+//
+// Review findings are read from <ProjectRoot>/review-findings.md when present — this
+// gives the router the same evidence that triggered SPINNING. A missing file is
+// expected and produces an empty RecentFindings (no error); other read errors are
+// logged as warnings but do not abort the call (graceful degradation).
+//
+// Uses r.RunDiagnosticFn when set (test injection), otherwise the real RunDiagnostic.
+func (r *Runner) callDiagnosticRouter(ctx context.Context, taskEsc *TaskEscalation) (*DiagnosticResult, error) {
+	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+	if verifyErr != nil {
+		r.logger().Warn("[escalation] verify command error during diagnostic router", "error", verifyErr.Error())
+	}
+	fileTree := getFileTree(ctx, r.Cfg.ProjectRoot)
+	learnings := getLearningsContent(r.Cfg.ProjectRoot)
+
+	var dirtyFiles string
+	if dirty, dErr := r.Git.DirtyFiles(ctx); dErr == nil && len(dirty) > 0 {
+		dirtyFiles = strings.Join(dirty, "\n")
+	}
+
+	recentFindings := r.readRecentFindings()
+
+	params := DiagnosticParams{
+		TaskText:       taskEsc.CurrentTaskText,
+		VerifyOutput:   verifyOutput,
+		Learnings:      learnings,
+		FileTree:       fileTree,
+		DirtyFiles:     dirtyFiles,
+		RecentFindings: recentFindings,
+	}
+
+	diagFn := RunDiagnostic
+	if r.RunDiagnosticFn != nil {
+		diagFn = r.RunDiagnosticFn
+	}
+	return diagFn(ctx, r.Cfg, params)
+}
+
+// readRecentFindings returns the trimmed content of <ProjectRoot>/review-findings.md
+// or "" when the file is absent. Other read errors (permission, is-a-directory) are
+// logged via r.logger().Warn and degrade to "" — diagnostic routing must not fail
+// because of missing evidence, it just decides with less information.
+func (r *Runner) readRecentFindings() string {
+	path := filepath.Join(r.Cfg.ProjectRoot, "review-findings.md")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			r.logger().Warn("[escalation] read review-findings.md failed", "error", err.Error())
+		}
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// handleDecompose splits the current spinning task into atomic subtasks using
+// DecomposeTask + InsertSubtasks (AC-D2.5, AC-D2.7).
+//
+// Flow:
+//  1. Depth guard: if CurrentTaskDepth >= cfg.MaxDecomposeDepth → fallback to
+//     handleSmokeTest (decomposing further would exceed the convergence bound).
+//  2. Gather findings/artifacts context (minimal for D.2 — D.3 will enrich with
+//     findings from review-findings.md).
+//  3. Call DecomposeTask (injectable via r.DecomposeTaskFn). On error → fallback to
+//     handleEpicRegen.
+//  4. Call InsertSubtasks (injectable via r.InsertSubtasksFn). On error → return the
+//     wrapped error (subtasks were computed but couldn't be written — caller halts).
+//  5. Return escalationRetry so the outer wave picks up the first new subtask.
+//
+// Does NOT set WasRewritten — decomposition replaces the parent line entirely with
+// new child tasks, so there is no "rewritten" original to track.
+func (r *Runner) handleDecompose(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
+	log := r.logger()
+
+	if taskEsc.CurrentTaskDepth >= r.Cfg.MaxDecomposeDepth {
+		log.Warn("[escalation] decompose depth limit reached, falling back to smoke test",
+			"depth", fmt.Sprintf("%d", taskEsc.CurrentTaskDepth),
+			"max", fmt.Sprintf("%d", r.Cfg.MaxDecomposeDepth),
+		)
+		return r.handleSmokeTest(ctx, taskEsc)
+	}
+
+	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+	if verifyErr != nil {
+		log.Warn("[escalation] verify command error during decompose", "error", verifyErr.Error())
+	}
+	fileTree := getFileTree(ctx, r.Cfg.ProjectRoot)
+	learnings := getLearningsContent(r.Cfg.ProjectRoot)
+
+	params := DecomposeParams{
+		ParentTaskText: taskEsc.CurrentTaskText,
+		Depth:          taskEsc.CurrentTaskDepth,
+		VerifyOutput:   verifyOutput,
+		Learnings:      learnings,
+		FileTree:       fileTree,
+	}
+
+	decomposeFn := DecomposeTask
+	if r.DecomposeTaskFn != nil {
+		decomposeFn = r.DecomposeTaskFn
+	}
+	subs, decErr := decomposeFn(ctx, r.Cfg, params)
+	if decErr != nil {
+		log.Warn("[escalation] decompose failed, falling back to epic regen", "error", decErr.Error())
+		return r.handleEpicRegen(ctx, taskEsc)
+	}
+
+	insertFn := InsertSubtasks
+	if r.InsertSubtasksFn != nil {
+		insertFn = r.InsertSubtasksFn
+	}
+	if insErr := insertFn(r.TasksFile, taskEsc.CurrentTaskLineNum, taskEsc.CurrentTaskDepth, subs); insErr != nil {
+		return escalationHalt, fmt.Errorf("runner: decompose: insert subtasks: %w", insErr)
+	}
+
+	log.Info("[escalation] decomposed task", "parent_line", fmt.Sprintf("%d", taskEsc.CurrentTaskLineNum), "subtasks", fmt.Sprintf("%d", len(subs)), "new_depth", fmt.Sprintf("%d", taskEsc.CurrentTaskDepth+1))
+	return escalationRetry, nil
+}
+
+// SmokeTestParams holds parameters for CrossModelSmokeTest (AC-D4.2).
+// DiffOutput is the `git show <SHA>` output; it may be empty when gathering the diff
+// fails (the smoke test still runs with empty diff and typically verdicts "agree"
+// because there is no counter-evidence to clear the findings).
+type SmokeTestParams struct {
+	TaskText   string
+	CommitSHA  string
+	Findings   []ReviewFinding
+	DiffOutput string
+}
+
+// SmokeTestResult is the parsed outcome of a cross-model smoke test (AC-D4.2).
+// Verdict is one of "agree" or "disagree"; parsing falls back to Verdict="agree"
+// when the response does not match verdictRE — the safer default (findings treated
+// as real, so the caller keeps decomposing rather than silently accepting a bad task).
+type SmokeTestResult struct {
+	Verdict string
+	Reason  string
+}
+
+// CrossModelSmokeTest invokes cfg.ModelExecute (the same Opus that wrote the code)
+// to verify whether the reviewer findings against the latest commit are real or
+// hallucinations (AC-D4.1). The prompt (smoke-test.md) instructs the model to adopt
+// an adversarial mindset and prefer finding bugs.
+//
+// Returns (*SmokeTestResult, error). On unparseable response, Verdict defaults to
+// "agree" with a reason noting the parse miss — this is the safer default because
+// the caller falls back to handleDecompose on "agree", so findings are not silently
+// accepted. Reason is "no reason provided" when the REASON: line is missing.
+//
+// Errors returned are wrapped `runner: smoke test: %w`.
+func CrossModelSmokeTest(ctx context.Context, cfg *config.Config, params SmokeTestParams) (*SmokeTestResult, error) {
+	td := config.TemplateData{}
+	replacements := map[string]string{
+		"__TASK_TEXT__":   params.TaskText,
+		"__COMMIT_SHA__":  params.CommitSHA,
+		"__DIFF_OUTPUT__": params.DiffOutput,
+		"__FINDINGS__":    formatSmokeTestFindings(params.Findings),
+	}
+
+	prompt, promptErr := config.AssemblePrompt(smokeTestTemplate, td, replacements)
+	if promptErr != nil {
+		return nil, fmt.Errorf("runner: smoke test: assemble prompt: %w", promptErr)
+	}
+
+	opts := session.Options{
+		Command:                    cfg.ClaudeCommand,
+		Dir:                        cfg.ProjectRoot,
+		Prompt:                     prompt,
+		MaxTurns:                   3,
+		Model:                      cfg.ModelExecute,
+		OutputJSON:                 true,
+		DangerouslySkipPermissions: true,
+		AllowedTools:               "Read Glob Grep",
+	}
+
+	raw, execErr := session.Execute(ctx, opts)
+	if execErr != nil {
+		return nil, fmt.Errorf("runner: smoke test: %w", execErr)
+	}
+
+	result, parseErr := session.ParseResult(raw, 0)
+	if parseErr != nil {
+		return nil, fmt.Errorf("runner: smoke test: parse result: %w", parseErr)
+	}
+
+	output := result.Output
+	verdictMatch := verdictRE.FindStringSubmatch(output)
+	if verdictMatch == nil {
+		// Default to "agree" — on ambiguous verdict we keep findings as real, so the
+		// caller falls back to handleDecompose instead of silently accepting the task.
+		return &SmokeTestResult{Verdict: "agree", Reason: "unparseable smoke test output"}, nil
+	}
+
+	verdict := strings.ToLower(verdictMatch[1])
+	reason := "no reason provided"
+	if rm := reasonRE.FindStringSubmatch(output); rm != nil {
+		reason = strings.TrimSpace(rm[1])
+	}
+	return &SmokeTestResult{Verdict: verdict, Reason: reason}, nil
+}
+
+// formatSmokeTestFindings renders findings as a numbered bullet list for the prompt.
+// Empty slice → "(none)". Keeps the prompt section structurally stable so the
+// template never sees an empty replacement (which template rendering would treat as
+// a blank block, hurting prompt legibility).
+func formatSmokeTestFindings(findings []ReviewFinding) string {
+	if len(findings) == 0 {
+		return "(none)"
+	}
+	var sb strings.Builder
+	for i, f := range findings {
+		fmt.Fprintf(&sb, "%d. [%s] %s", i+1, f.Severity, f.Description)
+		if f.File != "" {
+			fmt.Fprintf(&sb, " (%s", f.File)
+			if f.Line > 0 {
+				fmt.Fprintf(&sb, ":%d", f.Line)
+			}
+			sb.WriteString(")")
+		}
+		sb.WriteString("\n")
+	}
+	return strings.TrimRight(sb.String(), "\n")
+}
+
+// gitShow returns the combined stdout+stderr of `git show <sha>` run in projectRoot,
+// truncated to DefaultVerifyOutputMax bytes. Returns ("", nil) when sha is empty.
+// Errors are wrapped `runner: smoke test: git show: %w`; callers typically tolerate
+// an empty result rather than aborting the smoke test.
+func gitShow(ctx context.Context, projectRoot, sha string) (string, error) {
+	if sha == "" {
+		return "", nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "show", sha)
+	cmd.Dir = projectRoot
+	out, err := cmd.CombinedOutput()
+	output := string(out)
+	if err != nil && len(out) == 0 {
+		return "", fmt.Errorf("runner: smoke test: git show: %w", err)
+	}
+	if len(output) > config.DefaultVerifyOutputMax {
+		output = output[:config.DefaultVerifyOutputMax] + "\n[TRUNCATED]"
+	}
+	return output, nil
+}
+
+// appendDisagreementLog appends an entry to <projectRoot>/.ralph/reviewer-disagreements.md
+// (AC-D4.4). Creates the .ralph directory when missing. Write failures are wrapped
+// `runner: disagreement log: %w`; the caller typically treats the error as a warning
+// so telemetry failure does not block task progression.
+func appendDisagreementLog(projectRoot, entry string) error {
+	dir := filepath.Join(projectRoot, ".ralph")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("runner: disagreement log: mkdir: %w", err)
+	}
+	path := filepath.Join(dir, "reviewer-disagreements.md")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("runner: disagreement log: open: %w", err)
+	}
+	defer f.Close()
+	if _, werr := f.WriteString(entry); werr != nil {
+		return fmt.Errorf("runner: disagreement log: write: %w", werr)
+	}
+	return nil
+}
+
+// formatDisagreementEntry renders one append-only entry (AC-D4.4) containing
+// timestamp, task hash, SHA, truncated task, finding count, verdict, and reason.
+// Pure function kept separate so tests can assert format deterministically.
+func formatDisagreementEntry(now time.Time, taskText, sha string, findings []ReviewFinding, res SmokeTestResult) string {
+	const maxTaskChars = 200
+	task := taskText
+	if len(task) > maxTaskChars {
+		task = task[:maxTaskChars] + "…"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "## %s — %s\n", now.UTC().Format(time.RFC3339), TaskHash(taskText))
+	fmt.Fprintf(&sb, "- SHA: %s\n", sha)
+	fmt.Fprintf(&sb, "- Task: %s\n", task)
+	fmt.Fprintf(&sb, "- Findings: %d\n", len(findings))
+	fmt.Fprintf(&sb, "- Verdict: %s\n", res.Verdict)
+	fmt.Fprintf(&sb, "- Reason: %s\n", res.Reason)
+	sb.WriteString("\n---\n\n")
+	return sb.String()
+}
+
+// handleSmokeTest verifies whether reviewer findings are real via a cross-model
+// smoke test (AC-D4.3). Uses r.CrossModelSmokeTestFn when set (test injection),
+// otherwise the real CrossModelSmokeTest.
+//
+// Routing:
+//   - "disagree": treat findings as hallucination — append an entry to
+//     .ralph/reviewer-disagreements.md (best effort) and return
+//     escalationSkipFindings so the caller accepts the task as clean.
+//   - "agree": findings are real — fall back to handleDecompose.
+//   - smoke test error: log a warning and fall back to handleDecompose
+//     (graceful degradation; see also AC-D3.3 for the same default).
+//
+// Recursion guard (AC-D2.5 + AC-D4.3 safety invariant): handleDecompose calls
+// handleSmokeTest when taskEsc.CurrentTaskDepth reaches cfg.MaxDecomposeDepth.
+// On the agree/error paths, handleSmokeTest would normally fall back to
+// handleDecompose — which would immediately re-enter handleSmokeTest via the
+// same depth check, looping forever. To prevent this, at depth-limit those two
+// paths return escalationHalt instead of calling handleDecompose. Both branches
+// are covered by TestHandleSmokeTest_AgreeAtDepthLimitHalts and
+// TestHandleSmokeTest_ErrorAtDepthLimitHalts.
+//
+// findings are read from review-findings.md via r.readRecentFindings (D.3); they
+// are parsed through the existing findings severity regex for the prompt.
+func (r *Runner) handleSmokeTest(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
+	log := r.logger()
+
+	sha, shaErr := r.Git.HeadCommit(ctx)
+	if shaErr != nil {
+		log.Warn("[escalation] smoke test: head commit failed", "error", shaErr.Error())
+		sha = ""
+	}
+
+	diff, diffErr := gitShow(ctx, r.Cfg.ProjectRoot, sha)
+	if diffErr != nil {
+		log.Warn("[escalation] smoke test: git show failed", "error", diffErr.Error())
+		diff = ""
+	}
+
+	findings := r.parseFindingsForSmokeTest()
+
+	params := SmokeTestParams{
+		TaskText:   taskEsc.CurrentTaskText,
+		CommitSHA:  sha,
+		Findings:   findings,
+		DiffOutput: diff,
+	}
+
+	smokeFn := CrossModelSmokeTest
+	if r.CrossModelSmokeTestFn != nil {
+		smokeFn = r.CrossModelSmokeTestFn
+	}
+	result, smokeErr := smokeFn(ctx, r.Cfg, params)
+	if smokeErr != nil {
+		log.Warn("[escalation] smoke test failed, defaulting to decompose", "error", smokeErr.Error())
+		// Recursion guard: same rationale as the "agree at depth limit" branch below.
+		if taskEsc.CurrentTaskDepth >= r.Cfg.MaxDecomposeDepth {
+			log.Warn("[escalation] smoke test error at depth limit, halting to avoid recursion")
+			return escalationHalt, nil
+		}
+		return r.handleDecompose(ctx, taskEsc)
+	}
+
+	log.Info("[escalation] smoke test", "verdict", result.Verdict, "reason", result.Reason)
+
+	entry := formatDisagreementEntry(time.Now(), taskEsc.CurrentTaskText, sha, findings, *result)
+	if logErr := appendDisagreementLog(r.Cfg.ProjectRoot, entry); logErr != nil {
+		log.Warn("[escalation] smoke test: disagreement log write failed", "error", logErr.Error())
+	}
+
+	if strings.ToLower(result.Verdict) == "disagree" {
+		return escalationSkipFindings, nil
+	}
+	// "agree" (or any other verdict) — treat findings as real, fall back to decompose.
+	// Recursion guard: when handleDecompose itself routed us here because of depth
+	// limit (CurrentTaskDepth >= MaxDecomposeDepth), bouncing back would loop
+	// forever. Halt instead — the human gate or retry logic decides what to do.
+	if taskEsc.CurrentTaskDepth >= r.Cfg.MaxDecomposeDepth {
+		log.Warn("[escalation] smoke test agreed at depth limit, halting to avoid recursion",
+			"depth", fmt.Sprintf("%d", taskEsc.CurrentTaskDepth),
+			"max", fmt.Sprintf("%d", r.Cfg.MaxDecomposeDepth),
+		)
+		return escalationHalt, nil
+	}
+	return r.handleDecompose(ctx, taskEsc)
+}
+
+// parseFindingsForSmokeTest reads <ProjectRoot>/review-findings.md and extracts
+// structured ReviewFinding entries using the existing severity/agent regexes from
+// determineReviewOutcome. Returns nil on missing/empty/malformed file — the smoke
+// test runs with no findings in that case (the prompt shows "(none)").
+func (r *Runner) parseFindingsForSmokeTest() []ReviewFinding {
+	raw := r.readRecentFindings()
+	if raw == "" {
+		return nil
+	}
+	indexes := findingSeverityRe.FindAllStringSubmatchIndex(raw, -1)
+	matches := findingSeverityRe.FindAllStringSubmatch(raw, -1)
+	var findings []ReviewFinding
+	for i, m := range matches {
+		blockStart := indexes[i][0]
+		blockEnd := len(raw)
+		if i+1 < len(indexes) {
+			blockEnd = indexes[i+1][0]
+		}
+		block := raw[blockStart:blockEnd]
+		f := ReviewFinding{
+			Severity:    m[1],
+			Description: strings.TrimSpace(m[2]),
+		}
+		if am := findingAgentRe.FindStringSubmatch(block); am != nil {
+			f.Agent = am[1]
+		}
+		findings = append(findings, f)
+	}
+	return findings
 }
 
 // handleRewrite rewrites a stuck task using Haiku (Step 2 of escalation ladder).
@@ -966,7 +1445,14 @@ func replaceEpicOpenTasksBMAD(content, epicID, newTasks string) string {
 
 // handleEpicRegen regenerates remaining tasks for the epic containing the failing task (Step 3).
 // Reads sprint-tasks.md, extracts epic section, calls RegenEpic, overwrites open tasks.
-// Max 1 regen per epic per run — returns escalationHalt if already regen'd.
+//
+// AC-D5.1: unlimited regens per epic per run. The old 1-regen-per-epic limit was
+// removed alongside diagnostic-driven routing — with the D.3 router, epic_regen is
+// chosen only when the diagnostic explicitly decides it is the right answer, and
+// rewrite/decompose are competing alternatives (AC-D3.2). A router that always
+// returned epic_regen would still converge: decompose is the default fallback
+// (AC-D3.3) so even a degenerate diagnostic eventually shrinks scope.
+//
 // On RegenEpic error, returns escalationHalt (cannot recover).
 func (r *Runner) handleEpicRegen(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
 	log := r.logger()
@@ -982,17 +1468,6 @@ func (r *Runner) handleEpicRegen(ctx context.Context, taskEsc *TaskEscalation) (
 	epicID, idErr := extractEpicID(content, taskEsc.CurrentTaskText, taskEsc.CurrentTaskEpicID)
 	if idErr != nil {
 		log.Warn("[escalation] cannot determine epic for regen", "error", idErr.Error())
-		return escalationHalt, nil
-	}
-
-	// Lazy init epicRegenCount.
-	if r.epicRegenCount == nil {
-		r.epicRegenCount = make(map[string]int)
-	}
-
-	// Max 1 regen per epic.
-	if r.epicRegenCount[epicID] >= 1 {
-		log.Warn("[escalation] epic already regen'd, halting", "epic", epicID)
 		return escalationHalt, nil
 	}
 
@@ -1071,7 +1546,6 @@ func (r *Runner) handleEpicRegen(ctx context.Context, taskEsc *TaskEscalation) (
 		return escalationHalt, fmt.Errorf("runner: epic regen: write tasks: %w", writeErr)
 	}
 
-	r.epicRegenCount[epicID]++
 	log.Info("[escalation] epic regen complete", "epic", epicID)
 
 	return escalationEpicRegen, nil

@@ -813,7 +813,11 @@ func TestRunDiagnostic_TemplateParses(t *testing.T) {
 	}
 }
 
-// TestRunDiagnostic_ActionParsing verifies regex parsing for all actions + case + unparseable (AC-3, AC-4, AC-7, AC-8).
+// TestRunDiagnostic_ActionParsing verifies regex parsing for all 6 verdicts + case
+// variations + unparseable fallback (AC-3, AC-4, AC-7, AC-8; AC-D3.1, AC-D3.3).
+//
+// AC-D3.1: table covers all six verdicts continue|rewrite|prerequisite|decompose|
+// epic_regen|smoke_test. AC-D3.3: unparseable default is "decompose" (was "rewrite").
 func TestRunDiagnostic_ActionParsing(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -840,6 +844,24 @@ func TestRunDiagnostic_ActionParsing(t *testing.T) {
 			"missing auth module dependency",
 		},
 		{
+			"action decompose",
+			"ACTION: decompose\nREASON: task covers 3 files, scope too large",
+			"decompose",
+			"task covers 3 files, scope too large",
+		},
+		{
+			"action epic_regen",
+			"ACTION: epic_regen\nREASON: expected file already modified by prior task",
+			"epic_regen",
+			"expected file already modified by prior task",
+		},
+		{
+			"action smoke_test",
+			"ACTION: smoke_test\nREASON: reviewer findings repeat textually across cycles",
+			"smoke_test",
+			"reviewer findings repeat textually across cycles",
+		},
+		{
 			"case insensitive uppercase",
 			"ACTION: CONTINUE\nREASON: task is progressing",
 			"continue",
@@ -852,15 +874,21 @@ func TestRunDiagnostic_ActionParsing(t *testing.T) {
 			"approach is wrong",
 		},
 		{
+			"case insensitive epic_regen uppercase",
+			"ACTION: EPIC_REGEN\nREASON: conflict",
+			"epic_regen",
+			"conflict",
+		},
+		{
 			"unparseable garbage",
 			"I think the task needs more work, maybe try again later",
-			"rewrite",
+			"decompose",
 			"unparseable diagnostic output",
 		},
 		{
 			"empty output",
 			"",
-			"rewrite",
+			"decompose",
 			"unparseable diagnostic output",
 		},
 		{
@@ -876,8 +904,9 @@ func TestRunDiagnostic_ActionParsing(t *testing.T) {
 			// Test regex parsing directly (same logic as RunDiagnostic output parsing).
 			actionMatch := actionRE.FindStringSubmatch(tt.output)
 			if actionMatch == nil {
-				if tt.wantAction != "rewrite" || tt.wantReason != "unparseable diagnostic output" {
-					t.Fatalf("expected action match for %q", tt.output)
+				// AC-D3.3: unparseable default is "decompose".
+				if tt.wantAction != "decompose" || tt.wantReason != "unparseable diagnostic output" {
+					t.Fatalf("expected action match for %q (wantAction=%q)", tt.output, tt.wantAction)
 				}
 				return // Default fallback case validated
 			}
@@ -985,8 +1014,10 @@ func TestRunDiagnostic_PromptContainsResponseFormat(t *testing.T) {
 		t.Fatalf("AssemblePrompt failed: %v", err)
 	}
 
-	if !strings.Contains(prompt, "ACTION: continue|rewrite|prerequisite") {
-		t.Error("prompt should contain response format specification")
+	// AC-D3.1 + AC-D3.2: response format must enumerate all 6 verdicts including the
+	// new decompose/epic_regen/smoke_test actions, not the old 3-verdict subset.
+	if !strings.Contains(prompt, "ACTION: continue|rewrite|prerequisite|decompose|epic_regen|smoke_test") {
+		t.Error("prompt should contain full 6-verdict response format specification")
 	}
 	if !strings.Contains(prompt, "REASON:") {
 		t.Error("prompt should contain REASON format specification")
@@ -1491,23 +1522,26 @@ func TestHandleRewrite_GathersContext(t *testing.T) {
 	}
 }
 
-// TestHandleSpinning_Routing verifies routing based on WasRewritten (AC-5, AC-6, AC-7).
-func TestHandleSpinning_Routing(t *testing.T) {
+// TestRunner_HandleSpinning_DiagnosticRouting verifies AC-D2.4: handleSpinning consults
+// RunDiagnostic and routes to the handler matching the verdict. "rewrite" → handleRewrite,
+// "decompose" → handleDecompose, "epic_regen" → handleEpicRegen, "smoke_test" →
+// handleSmokeTest (D.4 real impl; disagreeing verdict returns escalationSkipFindings),
+// unknown → log.Warn + handleDecompose.
+//
+// Uses DecomposeTaskFn / InsertSubtasksFn / CrossModelSmokeTestFn injection to stay off
+// real Haiku / Opus and file I/O. Also injects ReplaceTaskByLineFn + RewriteTaskFn for
+// the "rewrite" case and RegenEpicFn for the "epic_regen" case.
+func TestRunner_HandleSpinning_DiagnosticRouting(t *testing.T) {
 	tests := []struct {
-		name         string
-		wasRewritten bool
-		wantAction   escalationAction
+		name       string
+		verdict    string
+		wantAction escalationAction
 	}{
-		{
-			name:         "not rewritten routes to handleRewrite",
-			wasRewritten: false,
-			wantAction:   escalationRewrite, // handleRewrite succeeds → escalationRewrite
-		},
-		{
-			name:         "already rewritten routes to handleEpicRegen",
-			wasRewritten: true,
-			wantAction:   escalationEpicRegen, // handleEpicRegen returns escalationEpicRegen
-		},
+		{name: "decompose verdict routes to handleDecompose", verdict: "decompose", wantAction: escalationRetry},
+		{name: "rewrite verdict routes to handleRewrite", verdict: "rewrite", wantAction: escalationRewrite},
+		{name: "epic_regen verdict routes to handleEpicRegen", verdict: "epic_regen", wantAction: escalationEpicRegen},
+		{name: "smoke_test verdict routes to handleSmokeTest disagree", verdict: "smoke_test", wantAction: escalationSkipFindings},
+		{name: "unknown verdict defaults to handleDecompose", verdict: "mystery_verdict", wantAction: escalationRetry},
 	}
 
 	for _, tc := range tests {
@@ -1518,25 +1552,52 @@ func TestHandleSpinning_Routing(t *testing.T) {
 				t.Fatalf("write tasks file: %v", err)
 			}
 
+			var (
+				decomposeCalls int
+				insertCalls    int
+				rewriteCalls   int
+				regenCalls     int
+				smokeCalls     int
+			)
 			r := &Runner{
 				Cfg: &config.Config{
-					ProjectRoot: tmpDir,
+					ProjectRoot:           tmpDir,
+					MaxDecomposeDepth:     3,
+					DecomposeBranchFactor: 4,
 				},
 				TasksFile: tasksFile,
-				RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
-					return "- [ ] Regenerated task", nil
+				Git:       nopGitClient{},
+				RunDiagnosticFn: func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+					return &DiagnosticResult{Action: tc.verdict, Reason: "test"}, nil
+				},
+				DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+					decomposeCalls++
+					return []Subtask{{Text: "a", AC: []string{"x"}}, {Text: "b", AC: []string{"y"}}}, nil
+				},
+				InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error {
+					insertCalls++
+					return nil
 				},
 				RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
+					rewriteCalls++
 					return "new text", nil
 				},
-				ReplaceTaskFn: func(_, _, _ string) error {
-					return nil
+				ReplaceTaskByLineFn: func(_ string, _ int, _ string) error { return nil },
+				RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+					regenCalls++
+					return "- [ ] Regenerated task", nil
+				},
+				CrossModelSmokeTestFn: func(_ context.Context, _ *config.Config, _ SmokeTestParams) (*SmokeTestResult, error) {
+					smokeCalls++
+					// AC-D4.3: disagree → escalationSkipFindings.
+					return &SmokeTestResult{Verdict: "disagree", Reason: "findings look hallucinated"}, nil
 				},
 			}
 
 			te := &TaskEscalation{
-				WasRewritten:    tc.wasRewritten,
-				CurrentTaskText: "some task",
+				CurrentTaskText:    "some task",
+				CurrentTaskLineNum: 1,
+				CurrentTaskDepth:   0,
 			}
 			action, err := r.handleSpinning(context.Background(), te)
 			if err != nil {
@@ -1545,32 +1606,334 @@ func TestHandleSpinning_Routing(t *testing.T) {
 			if action != tc.wantAction {
 				t.Errorf("action = %d, want %d", action, tc.wantAction)
 			}
+
+			// Assert the RIGHT handler ran for each verdict.
+			switch tc.verdict {
+			case "decompose", "mystery_verdict":
+				if decomposeCalls != 1 {
+					t.Errorf("DecomposeTaskFn calls = %d, want 1 for verdict %q", decomposeCalls, tc.verdict)
+				}
+				if insertCalls != 1 {
+					t.Errorf("InsertSubtasksFn calls = %d, want 1 for verdict %q", insertCalls, tc.verdict)
+				}
+			case "rewrite":
+				if rewriteCalls != 1 {
+					t.Errorf("RewriteTaskFn calls = %d, want 1 for verdict %q", rewriteCalls, tc.verdict)
+				}
+			case "epic_regen":
+				if regenCalls != 1 {
+					t.Errorf("RegenEpicFn calls = %d, want 1 for verdict %q", regenCalls, tc.verdict)
+				}
+			case "smoke_test":
+				if smokeCalls != 1 {
+					t.Errorf("CrossModelSmokeTestFn calls = %d, want 1 for verdict %q", smokeCalls, tc.verdict)
+				}
+			}
 		})
 	}
 }
 
-// TestHandleSpinning_NotRewritten_SetsWasRewritten verifies that going through handleRewrite
-// via handleSpinning sets WasRewritten=true on success (AC-5).
-func TestHandleSpinning_NotRewritten_SetsWasRewritten(t *testing.T) {
+// TestRunner_HandleDecompose_HappyPath verifies AC-D2.5: handleDecompose calls
+// DecomposeTask then InsertSubtasks with the expected parameters, and returns
+// escalationRetry on success.
+func TestRunner_HandleDecompose_HappyPath(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] some parent task\n"), 0644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	wantSubs := []Subtask{
+		{Text: "first child", AC: []string{"x"}},
+		{Text: "second child", AC: []string{"y"}},
+	}
+
+	var (
+		decomposeCalls int
+		seenParentText string
+		seenDepth      int
+		insertCalls    int
+		seenTasksFile  string
+		seenLineNum    int
+		seenParentArg  int
+		seenSubs       []Subtask
+	)
 	r := &Runner{
 		Cfg: &config.Config{
-			ProjectRoot: t.TempDir(),
+			ProjectRoot:           tmpDir,
+			MaxDecomposeDepth:     3,
+			DecomposeBranchFactor: 4,
 		},
-		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
-			return "new", nil
+		TasksFile: tasksFile,
+		Git:       nopGitClient{},
+		DecomposeTaskFn: func(_ context.Context, _ *config.Config, params DecomposeParams) ([]Subtask, error) {
+			decomposeCalls++
+			seenParentText = params.ParentTaskText
+			seenDepth = params.Depth
+			return wantSubs, nil
 		},
-		ReplaceTaskFn: func(_, _, _ string) error {
+		InsertSubtasksFn: func(tf string, lineNum int, parentDepth int, subs []Subtask) error {
+			insertCalls++
+			seenTasksFile = tf
+			seenLineNum = lineNum
+			seenParentArg = parentDepth
+			seenSubs = subs
 			return nil
 		},
 	}
 
-	te := &TaskEscalation{CurrentTaskText: "task"}
-	_, err := r.handleSpinning(context.Background(), te)
+	te := &TaskEscalation{
+		CurrentTaskText:    "- [ ] some parent task",
+		CurrentTaskLineNum: 1,
+		CurrentTaskDepth:   0,
+	}
+	action, err := r.handleDecompose(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleDecompose: %v", err)
+	}
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (%d)", action, escalationRetry)
+	}
+	if decomposeCalls != 1 {
+		t.Errorf("DecomposeTaskFn calls = %d, want 1", decomposeCalls)
+	}
+	if insertCalls != 1 {
+		t.Errorf("InsertSubtasksFn calls = %d, want 1", insertCalls)
+	}
+	if seenParentText != "- [ ] some parent task" {
+		t.Errorf("params.ParentTaskText = %q, want %q", seenParentText, "- [ ] some parent task")
+	}
+	if seenDepth != 0 {
+		t.Errorf("params.Depth = %d, want 0", seenDepth)
+	}
+	if seenTasksFile != tasksFile {
+		t.Errorf("tasksFile = %q, want %q", seenTasksFile, tasksFile)
+	}
+	if seenLineNum != 1 {
+		t.Errorf("lineNum = %d, want 1", seenLineNum)
+	}
+	if seenParentArg != 0 {
+		t.Errorf("parentDepth = %d, want 0", seenParentArg)
+	}
+	if len(seenSubs) != 2 {
+		t.Fatalf("subs count = %d, want 2", len(seenSubs))
+	}
+	if seenSubs[0].Text != "first child" || seenSubs[1].Text != "second child" {
+		t.Errorf("subs texts = [%q, %q], want [first child, second child]", seenSubs[0].Text, seenSubs[1].Text)
+	}
+}
+
+// TestRunner_HandleDecompose_DepthLimitFallsBackToSmokeTest verifies AC-D2.5:
+// CurrentTaskDepth >= cfg.MaxDecomposeDepth → handleSmokeTest fallback. With the
+// D.4 real smoke-test handler, the mock returns "disagree" → escalationSkipFindings.
+// DecomposeTask / InsertSubtasks must NOT be called (depth guard short-circuits).
+func TestRunner_HandleDecompose_DepthLimitFallsBackToSmokeTest(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	var (
+		decomposeCalls int
+		insertCalls    int
+		smokeCalls     int
+	)
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:           tmpDir,
+			MaxDecomposeDepth:     3,
+			DecomposeBranchFactor: 4,
+		},
+		TasksFile: tasksFile,
+		Git:       nopGitClient{},
+		DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+			decomposeCalls++
+			return nil, nil
+		},
+		InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error {
+			insertCalls++
+			return nil
+		},
+		CrossModelSmokeTestFn: func(_ context.Context, _ *config.Config, _ SmokeTestParams) (*SmokeTestResult, error) {
+			smokeCalls++
+			return &SmokeTestResult{Verdict: "disagree", Reason: "depth-limit fallback test"}, nil
+		},
+	}
+
+	te := &TaskEscalation{
+		CurrentTaskText:    "parent",
+		CurrentTaskLineNum: 1,
+		CurrentTaskDepth:   3, // equals MaxDecomposeDepth
+	}
+	action, err := r.handleDecompose(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleDecompose: %v", err)
+	}
+	if action != escalationSkipFindings {
+		t.Errorf("action = %d, want escalationSkipFindings (%d) from smoke-test disagree path", action, escalationSkipFindings)
+	}
+	if smokeCalls != 1 {
+		t.Errorf("CrossModelSmokeTestFn calls = %d, want 1 (depth-limit must invoke smoke test)", smokeCalls)
+	}
+	if decomposeCalls != 0 {
+		t.Errorf("DecomposeTaskFn calls = %d, want 0 (depth guard must skip decompose)", decomposeCalls)
+	}
+	if insertCalls != 0 {
+		t.Errorf("InsertSubtasksFn calls = %d, want 0", insertCalls)
+	}
+}
+
+// TestRunner_HandleDecompose_DecomposeErrorFallsBackToEpicRegen verifies AC-D2.5:
+// when DecomposeTaskFn returns an error, handleDecompose falls back to handleEpicRegen.
+// InsertSubtasksFn must NOT be called.
+func TestRunner_HandleDecompose_DecomposeErrorFallsBackToEpicRegen(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	var (
+		decomposeCalls int
+		insertCalls    int
+		regenCalls     int
+	)
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:           tmpDir,
+			MaxDecomposeDepth:     3,
+			DecomposeBranchFactor: 4,
+		},
+		TasksFile: tasksFile,
+		Git:       nopGitClient{},
+		DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+			decomposeCalls++
+			return nil, errors.New("boom")
+		},
+		InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error {
+			insertCalls++
+			return nil
+		},
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+			regenCalls++
+			return "- [ ] Regenerated", nil
+		},
+	}
+
+	te := &TaskEscalation{
+		CurrentTaskText:    "parent",
+		CurrentTaskLineNum: 1,
+	}
+	action, err := r.handleDecompose(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleDecompose: %v", err)
+	}
+	if action != escalationEpicRegen {
+		t.Errorf("action = %d, want escalationEpicRegen (%d)", action, escalationEpicRegen)
+	}
+	if decomposeCalls != 1 {
+		t.Errorf("DecomposeTaskFn calls = %d, want 1", decomposeCalls)
+	}
+	if insertCalls != 0 {
+		t.Errorf("InsertSubtasksFn calls = %d, want 0 (must skip after decompose error)", insertCalls)
+	}
+	if regenCalls != 1 {
+		t.Errorf("RegenEpicFn calls = %d, want 1 (fallback target)", regenCalls)
+	}
+}
+
+// TestRunner_HandleDecompose_InsertErrorReturnsHalt verifies AC-D2.5: when subtasks
+// are produced but InsertSubtasks fails, handleDecompose returns escalationHalt with
+// the wrapped error — the caller cannot proceed since the file state is now unknown.
+func TestRunner_HandleDecompose_InsertErrorReturnsHalt(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:           tmpDir,
+			MaxDecomposeDepth:     3,
+			DecomposeBranchFactor: 4,
+		},
+		TasksFile: tasksFile,
+		Git:       nopGitClient{},
+		DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+			return []Subtask{{Text: "a", AC: []string{"x"}}, {Text: "b", AC: []string{"y"}}}, nil
+		},
+		InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error {
+			return errors.New("write failed")
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "parent", CurrentTaskLineNum: 1}
+	action, err := r.handleDecompose(context.Background(), te)
+	if err == nil {
+		t.Fatal("want error, got nil")
+	}
+	if action != escalationHalt {
+		t.Errorf("action = %d, want escalationHalt (%d)", action, escalationHalt)
+	}
+	if !strings.Contains(err.Error(), "runner: decompose: insert subtasks:") {
+		t.Errorf("err = %q, want contains %q", err.Error(), "runner: decompose: insert subtasks:")
+	}
+	if !strings.Contains(err.Error(), "write failed") {
+		t.Errorf("err = %q, want to contain inner %q", err.Error(), "write failed")
+	}
+}
+
+// TestRunner_HandleSpinning_DiagnosticErrorDefaultsToDecompose verifies that when
+// callDiagnosticRouter returns an error, handleSpinning logs a warning and falls back
+// to handleDecompose (AC-D2.4 default branch).
+func TestRunner_HandleSpinning_DiagnosticErrorDefaultsToDecompose(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] some task\n"), 0644); err != nil {
+		t.Fatalf("write tasks file: %v", err)
+	}
+
+	decomposeCalls := 0
+	insertCalls := 0
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:           tmpDir,
+			MaxDecomposeDepth:     3,
+			DecomposeBranchFactor: 4,
+		},
+		TasksFile: tasksFile,
+		Git:       nopGitClient{},
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+			return nil, errors.New("haiku unavailable")
+		},
+		DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+			decomposeCalls++
+			return []Subtask{{Text: "a", AC: []string{"x"}}, {Text: "b", AC: []string{"y"}}}, nil
+		},
+		InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error {
+			insertCalls++
+			return nil
+		},
+	}
+
+	te := &TaskEscalation{
+		CurrentTaskText:    "some task",
+		CurrentTaskLineNum: 1,
+	}
+	action, err := r.handleSpinning(context.Background(), te)
 	if err != nil {
 		t.Fatalf("handleSpinning returned error: %v", err)
 	}
-	if !te.WasRewritten {
-		t.Error("WasRewritten should be true after successful handleRewrite via handleSpinning")
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (%d)", action, escalationRetry)
+	}
+	if decomposeCalls != 1 {
+		t.Errorf("DecomposeTaskFn calls = %d, want 1", decomposeCalls)
+	}
+	if insertCalls != 1 {
+		t.Errorf("InsertSubtasksFn calls = %d, want 1", insertCalls)
 	}
 }
 
@@ -2005,12 +2368,12 @@ func TestReplaceEpicOpenTasks_BMADFormat(t *testing.T) {
 	result := replaceEpicOpenTasks(bmadSprintTasksFixture, "epic-9-import", newTasks)
 
 	wantContains := []string{
-		"Create analytics service",       // other-epic done — preserved
-		"Create analytics routes",        // other-epic done — preserved
-		"Create import SSE",              // same-epic done — preserved
-		"New import task",                // inserted
-		"source: epic-9-import.md#new",   // insertion includes source
-		"source: epic-7-analytics.md",    // other-epic source preserved
+		"Create analytics service",     // other-epic done — preserved
+		"Create analytics routes",      // other-epic done — preserved
+		"Create import SSE",            // same-epic done — preserved
+		"New import task",              // inserted
+		"source: epic-9-import.md#new", // insertion includes source
+		"source: epic-7-analytics.md",  // other-epic source preserved
 	}
 	wantAbsent := []string{
 		"Extend import service with ImportService class", // open task removed
@@ -2087,13 +2450,16 @@ func TestReplaceEpicOpenTasks_BMADInsertionPosition(t *testing.T) {
 }
 
 // TestHandleEpicRegen_Scenarios is a table-driven test covering handleEpicRegen
-// success, counter, max reached, regen error, and file overwrite (AC-1 through AC-7).
+// success, regen error, and file overwrite (AC-1..AC-7 original + AC-D5.1 no-limit).
+//
+// AC-D5.1: the former "max reached returns halt" case and counter assertions were
+// removed — handleEpicRegen no longer tracks a per-epic regen count. See
+// TestHandleEpicRegen_NoLimit for proof that repeated calls still succeed.
 func TestHandleEpicRegen_Scenarios(t *testing.T) {
 	tests := []struct {
 		name                string
 		tasksContent        string
 		taskText            string
-		presetCount         map[string]int
 		regenResult         string
 		regenErr            error
 		wantAction          escalationAction
@@ -2101,7 +2467,6 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 		wantErrContains     string
 		wantFileContains    []string
 		wantFileNotContains []string
-		wantCount           int // expected epicRegenCount for the relevant epicID after call
 	}{
 		{
 			name:         "multi-epic success overwrites open tasks",
@@ -2120,7 +2485,6 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 				"Add password reset flow",
 				"Add email verification",
 			},
-			wantCount: 1,
 		},
 		{
 			name:         "single-epic (default) success",
@@ -2137,15 +2501,6 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 				"Implement API endpoints",
 				"Write tests",
 			},
-			wantCount: 1,
-		},
-		{
-			name:         "max reached returns halt",
-			tasksContent: multiEpicTasks,
-			taskText:     "Add password reset flow",
-			presetCount:  map[string]int{"auth": 1},
-			wantAction:   escalationHalt,
-			wantCount:    1, // unchanged
 		},
 		{
 			name:         "regen error returns halt",
@@ -2153,7 +2508,6 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 			taskText:     "Add password reset flow",
 			regenErr:     errors.New("model unavailable"),
 			wantAction:   escalationHalt,
-			wantCount:    0, // not incremented on error
 		},
 		{
 			name:         "empty regen result returns halt",
@@ -2161,14 +2515,12 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 			taskText:     "Add password reset flow",
 			regenResult:  "",
 			wantAction:   escalationHalt,
-			wantCount:    0,
 		},
 		{
 			name:         "task not found returns halt",
 			tasksContent: multiEpicTasks,
 			taskText:     "nonexistent task",
 			wantAction:   escalationHalt,
-			wantCount:    0,
 		},
 	}
 
@@ -2180,13 +2532,10 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 				t.Fatalf("write tasks file: %v", err)
 			}
 
-			var regenCallCount int
 			r := &Runner{
-				Cfg:            &config.Config{ProjectRoot: tmpDir},
-				TasksFile:      tasksFile,
-				epicRegenCount: tc.presetCount,
+				Cfg:       &config.Config{ProjectRoot: tmpDir},
+				TasksFile: tasksFile,
 				RegenEpicFn: func(_ context.Context, _ *config.Config, params RegenEpicParams) (string, error) {
-					regenCallCount++
 					if params.FailedTask != tc.taskText {
 						t.Errorf("FailedTask = %q, want %q", params.FailedTask, tc.taskText)
 					}
@@ -2231,30 +2580,57 @@ func TestHandleEpicRegen_Scenarios(t *testing.T) {
 					}
 				}
 			}
-
-			// Check counter.
-			epicID := "default"
-			if strings.Contains(tc.tasksContent, "## Epic:") {
-				id, _ := extractEpicID(tc.tasksContent, tc.taskText, "")
-				if id != "" {
-					epicID = id
-				}
-			}
-			gotCount := 0
-			if r.epicRegenCount != nil {
-				gotCount = r.epicRegenCount[epicID]
-			}
-			if gotCount != tc.wantCount {
-				t.Errorf("epicRegenCount[%q] = %d, want %d", epicID, gotCount, tc.wantCount)
-			}
-
-			// Verify RegenEpic NOT called when max reached or task not found.
-			if tc.presetCount != nil || tc.taskText == "nonexistent task" {
-				if tc.presetCount != nil && regenCallCount != 0 {
-					t.Errorf("RegenEpicFn called %d times, want 0 (max reached)", regenCallCount)
-				}
-			}
 		})
+	}
+}
+
+// TestHandleEpicRegen_NoLimit verifies AC-D5.1: handleEpicRegen can be invoked
+// multiple times for the same epic within one run — there is no per-epic counter.
+// Two sequential calls with the same taskEsc both succeed (escalationEpicRegen)
+// and RegenEpicFn is called exactly twice.
+func TestHandleEpicRegen_NoLimit(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte(multiEpicTasks), 0644); err != nil {
+		t.Fatalf("seed tasks file: %v", err)
+	}
+
+	regenCalls := 0
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+			regenCalls++
+			// Each call returns a fresh regen so the file changes between calls —
+			// keeps the input stable for the second handleEpicRegen read.
+			return "- [ ] Regen iteration " + strings.Repeat("x", regenCalls), nil
+		},
+	}
+	te := &TaskEscalation{CurrentTaskText: "Add password reset flow"}
+
+	action1, err1 := r.handleEpicRegen(context.Background(), te)
+	if err1 != nil {
+		t.Fatalf("first handleEpicRegen: %v", err1)
+	}
+	if action1 != escalationEpicRegen {
+		t.Errorf("first action = %d, want escalationEpicRegen (%d)", action1, escalationEpicRegen)
+	}
+
+	// Re-seed an open task in the same epic so the second call has something to
+	// replace — RegenEpicFn previously overwrote the open tasks.
+	if err := os.WriteFile(tasksFile, []byte(multiEpicTasks), 0644); err != nil {
+		t.Fatalf("re-seed tasks file: %v", err)
+	}
+
+	action2, err2 := r.handleEpicRegen(context.Background(), te)
+	if err2 != nil {
+		t.Fatalf("second handleEpicRegen: %v", err2)
+	}
+	if action2 != escalationEpicRegen {
+		t.Errorf("second action = %d, want escalationEpicRegen (%d) — no-limit guarantee", action2, escalationEpicRegen)
+	}
+	if regenCalls != 2 {
+		t.Errorf("RegenEpicFn called %d times, want 2 (unlimited regens per AC-D5.1)", regenCalls)
 	}
 }
 
@@ -2312,10 +2688,10 @@ func TestHandleEpicRegen_BMADFixture(t *testing.T) {
 	result := string(data)
 
 	wantContains := []string{
-		"Create analytics service",                       // other-epic done preserved
-		"Create import SSE",                              // same-epic done preserved
-		"Rewritten import task",                          // regen output inserted
-		"source: epic-9-import.md#rewritten",             // regen source inserted
+		"Create analytics service",           // other-epic done preserved
+		"Create import SSE",                  // same-epic done preserved
+		"Rewritten import task",              // regen output inserted
+		"source: epic-9-import.md#rewritten", // regen source inserted
 	}
 	wantAbsent := []string{
 		"Extend import service with ImportService class", // open task removed
@@ -2332,10 +2708,6 @@ func TestHandleEpicRegen_BMADFixture(t *testing.T) {
 		if strings.Contains(result, absent) {
 			t.Errorf("file should not contain %q\ngot:\n%s", absent, result)
 		}
-	}
-
-	if r.epicRegenCount["epic-9-import"] != 1 {
-		t.Errorf("epicRegenCount[epic-9-import] = %d, want 1", r.epicRegenCount["epic-9-import"])
 	}
 }
 
@@ -2476,7 +2848,12 @@ func (g *exhaustedGitClient) DirtyFiles(_ context.Context) ([]string, error) {
 }
 
 // TestHandleExhausted_Scenarios is a table-driven test covering diagnostic action routing,
-// M-1 continue limit, API error, and unknown action (AC-2, AC-3, AC-4, AC-6, AC-7).
+// M-1 continue limit, API error, and unknown action across all 6 D.3 verdicts
+// (AC-2, AC-3, AC-4, AC-6, AC-7; AC-D3.1 extends to 6 verdicts; AC-D3.3 default = decompose).
+//
+// New-verdict routing (decompose/epic_regen/smoke_test) is merged into this table rather than
+// split into a standalone `_NewVerdictsRouting` test — the shared fixture and assertion set
+// already exercise the full switch.
 func TestHandleExhausted_Scenarios(t *testing.T) {
 	tests := []struct {
 		name                   string
@@ -2487,6 +2864,8 @@ func TestHandleExhausted_Scenarios(t *testing.T) {
 		wantContinueCountAfter int
 		wantRewriteCalled      bool
 		wantEpicRegenCalled    bool
+		wantDecomposeCalled    bool
+		wantInsertCalled       bool
 	}{
 		{
 			name:                   "continue under limit",
@@ -2496,12 +2875,14 @@ func TestHandleExhausted_Scenarios(t *testing.T) {
 			wantContinueCountAfter: 1,
 		},
 		{
-			name:                   "continue at M-1 limit forces rewrite",
+			// AC-D3 change: continue at M-1 limit now forces decompose (was rewrite).
+			name:                   "continue at M-1 limit forces decompose",
 			diagResult:             &DiagnosticResult{Action: "continue", Reason: "making progress"},
 			continueCount:          1,
-			wantAction:             escalationRewrite, // forced to rewrite
-			wantContinueCountAfter: 1,                 // not incremented
-			wantRewriteCalled:      true,
+			wantAction:             escalationRetry, // handleDecompose success → escalationRetry
+			wantContinueCountAfter: 1,               // not incremented past the limit
+			wantDecomposeCalled:    true,
+			wantInsertCalled:       true,
 		},
 		{
 			name:              "rewrite action",
@@ -2512,20 +2893,47 @@ func TestHandleExhausted_Scenarios(t *testing.T) {
 		{
 			name:                "prerequisite action",
 			diagResult:          &DiagnosticResult{Action: "prerequisite", Reason: "missing dependency"},
-			wantAction:          escalationHalt, // handleEpicRegen with no TasksFile → fails → escalationHalt
+			wantAction:          escalationHalt, // handleEpicRegen with failing RegenEpicFn → escalationHalt
 			wantEpicRegenCalled: true,
 		},
 		{
-			name:              "API error falls back to rewrite",
-			diagErr:           errors.New("API timeout"),
-			wantAction:        escalationRewrite,
-			wantRewriteCalled: true,
+			// AC-D3.1: new verdict — decompose routes to handleDecompose.
+			name:                "decompose action",
+			diagResult:          &DiagnosticResult{Action: "decompose", Reason: "scope too large"},
+			wantAction:          escalationRetry, // handleDecompose success → escalationRetry
+			wantDecomposeCalled: true,
+			wantInsertCalled:    true,
 		},
 		{
-			name:              "unknown action falls back to rewrite",
-			diagResult:        &DiagnosticResult{Action: "unknown_action", Reason: "test"},
-			wantAction:        escalationRewrite,
-			wantRewriteCalled: true,
+			// AC-D3.1: new verdict — epic_regen routes to handleEpicRegen (same sink as prerequisite).
+			name:                "epic_regen action",
+			diagResult:          &DiagnosticResult{Action: "epic_regen", Reason: "file conflict with prior task"},
+			wantAction:          escalationHalt,
+			wantEpicRegenCalled: true,
+		},
+		{
+			// AC-D3.1 + AC-D4.3: new verdict — smoke_test routes to handleSmokeTest.
+			// CrossModelSmokeTestFn mock (in fixture below) returns "disagree" → escalationSkipFindings.
+			name:       "smoke_test action",
+			diagResult: &DiagnosticResult{Action: "smoke_test", Reason: "findings repeat textually"},
+			wantAction: escalationSkipFindings,
+		},
+		{
+			// AC-D3.3 symmetry: API error now defaults to decompose (was rewrite) — matches
+			// handleSpinning and RunDiagnostic unparseable branch.
+			name:                "API error defaults to decompose",
+			diagErr:             errors.New("API timeout"),
+			wantAction:          escalationRetry,
+			wantDecomposeCalled: true,
+			wantInsertCalled:    true,
+		},
+		{
+			// AC-D3.3: unknown verdict defaults to decompose (was rewrite).
+			name:                "unknown action defaults to decompose",
+			diagResult:          &DiagnosticResult{Action: "unknown_action", Reason: "test"},
+			wantAction:          escalationRetry,
+			wantDecomposeCalled: true,
+			wantInsertCalled:    true,
 		},
 	}
 
@@ -2540,10 +2948,14 @@ func TestHandleExhausted_Scenarios(t *testing.T) {
 
 			rewriteCalled := false
 			epicRegenCalled := false
+			decomposeCalled := false
+			insertCalled := false
 
 			r := &Runner{
 				Cfg: &config.Config{
-					ProjectRoot: tmpDir,
+					ProjectRoot:           tmpDir,
+					MaxDecomposeDepth:     3,
+					DecomposeBranchFactor: 4,
 				},
 				Git:       &exhaustedGitClient{dirty: []string{"main.go"}},
 				TasksFile: tasksPath,
@@ -2560,6 +2972,18 @@ func TestHandleExhausted_Scenarios(t *testing.T) {
 				RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
 					epicRegenCalled = true
 					return "", errors.New("regen unavailable")
+				},
+				DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+					decomposeCalled = true
+					return []Subtask{{Text: "a", AC: []string{"x"}}, {Text: "b", AC: []string{"y"}}}, nil
+				},
+				InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error {
+					insertCalled = true
+					return nil
+				},
+				CrossModelSmokeTestFn: func(_ context.Context, _ *config.Config, _ SmokeTestParams) (*SmokeTestResult, error) {
+					// AC-D4.3: disagree verdict → escalationSkipFindings (see smoke_test case below).
+					return &SmokeTestResult{Verdict: "disagree", Reason: "findings look hallucinated"}, nil
 				},
 			}
 
@@ -2583,6 +3007,12 @@ func TestHandleExhausted_Scenarios(t *testing.T) {
 			}
 			if epicRegenCalled != tt.wantEpicRegenCalled {
 				t.Errorf("epicRegenCalled = %v, want %v", epicRegenCalled, tt.wantEpicRegenCalled)
+			}
+			if decomposeCalled != tt.wantDecomposeCalled {
+				t.Errorf("decomposeCalled = %v, want %v", decomposeCalled, tt.wantDecomposeCalled)
+			}
+			if insertCalled != tt.wantInsertCalled {
+				t.Errorf("insertCalled = %v, want %v", insertCalled, tt.wantInsertCalled)
 			}
 		})
 	}

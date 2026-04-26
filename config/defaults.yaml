@@ -36,6 +36,8 @@ rewrite_model: "claude-haiku-4-5"
 regen_model: "claude-sonnet-4-6"
 tail_replan_max: 1
 escalation_budget_usd: 2.0
+max_decompose_depth: 3
+decompose_branch_factor: 4
 plan_validation_enabled: true
 plan_knowledge_bridge_enabled: true
 plan_interleaved: true

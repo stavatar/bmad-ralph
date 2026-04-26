@@ -1,10 +1,13 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bmad-ralph/bmad-ralph/config"
@@ -19,6 +22,23 @@ var ErrReplaceLineOutOfRange = errors.New("line out of range")
 // This defends against off-by-one errors and sprint-tasks.md modifications
 // between scan and replace. Use errors.Is for detection.
 var ErrReplaceNotOpenTask = errors.New("line is not an open task")
+
+// ErrInsertLineOutOfRange is returned when InsertSubtasks receives a parentLineNum
+// outside the valid [1, len(lines)] range. Use errors.Is for detection.
+var ErrInsertLineOutOfRange = errors.New("line out of range")
+
+// ErrInsertNotOpenTask is returned when InsertSubtasks targets a line that does not
+// match config.TaskOpenRegex (not an open task). Use errors.Is for detection.
+var ErrInsertNotOpenTask = errors.New("line is not an open task")
+
+// ErrInsertEmptySubtasks is returned when InsertSubtasks is called with a nil or
+// empty subtasks slice. Use errors.Is for detection.
+var ErrInsertEmptySubtasks = errors.New("subtasks slice is empty")
+
+// decomposedMarkerRE matches the "[DECOMPOSED from <hash> depth=<N>]" marker in a task
+// text. The hash is 12 hex characters (sha256 prefix). Depth is a non-negative integer.
+// Captures: [1] = hash, [2] = depth.
+var decomposedMarkerRE = regexp.MustCompile(`\[DECOMPOSED from ([0-9a-f]{12}) depth=(\d+)\]`)
 
 // sourceRE matches BMAD "source: epic-N-name.md#section" annotation lines
 // (case-insensitive, allows leading whitespace). Captures the source path token.
@@ -50,6 +70,11 @@ type TaskEntry struct {
 	// Empty when no source found within sourceLookaheadLines below the task, or when
 	// the next task/done line comes first (that source belongs to the next task).
 	EpicID string
+	// Depth is the recursion depth of a decomposed subtask. 0 = root (no marker).
+	// Parsed from the "[DECOMPOSED from HASH depth=N]" marker inserted by InsertSubtasks.
+	// A subtask produced from a parent at depth N has Depth=N+1 — InsertSubtasks writes
+	// `depth=<parent_depth+1>` into the marker (AC-D2.3, AC-D5.10).
+	Depth int
 }
 
 // ScanResult holds the parsed task state from sprint-tasks.md.
@@ -93,6 +118,7 @@ func ScanTasks(content string) (ScanResult, error) {
 				Text:    line,
 				HasGate: config.GateTagRegex.MatchString(line),
 				EpicID:  extractEpicIDFromSource(lines, i),
+				Depth:   extractDepthFromMarker(line),
 			}
 			result.OpenTasks = append(result.OpenTasks, entry)
 		} else if config.TaskDoneRegex.MatchString(line) {
@@ -101,6 +127,7 @@ func ScanTasks(content string) (ScanResult, error) {
 				Text:    line,
 				HasGate: config.GateTagRegex.MatchString(line),
 				EpicID:  extractEpicIDFromSource(lines, i),
+				Depth:   extractDepthFromMarker(line),
 			}
 			result.DoneTasks = append(result.DoneTasks, entry)
 		}
@@ -267,5 +294,132 @@ func ReplaceTaskByLine(tasksFile string, lineNum int, newText string) error {
 		return fmt.Errorf("runner: replace task by line: write: %w", err)
 	}
 
+	return nil
+}
+
+// extractDepthFromMarker parses the `[DECOMPOSED from HASH depth=N]` marker from a task
+// line and returns N. Returns 0 when the marker is absent or malformed — a root task
+// (no marker) is at depth 0 by definition (AC-D2.3).
+//
+// The marker is written by InsertSubtasks with the child's own depth (parent.Depth+1),
+// so reading it back yields the correct Depth for that subtask directly.
+func extractDepthFromMarker(line string) int {
+	m := decomposedMarkerRE.FindStringSubmatch(line)
+	if m == nil {
+		return 0
+	}
+	// m[2] is guaranteed numeric by the regex; ignore the edge case of overflow —
+	// depth in practice is bounded by cfg.MaxDecomposeDepth ≤ 5 (config.Validate).
+	n, err := strconv.Atoi(m[2])
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// SubtaskDepth computes the depth that InsertSubtasks writes into the marker for a
+// child produced from a parent at parentDepth. Kept as a tiny helper so tests and
+// handleDecompose can refer to the same rule.
+func SubtaskDepth(parentDepth int) int {
+	return parentDepth + 1
+}
+
+// extractDecomposedFrom parses the parent-hash portion of the `[DECOMPOSED from HASH depth=N]`
+// marker and returns HASH. Returns "" when the marker is absent (root task). Used by
+// the execute() loop to populate TaskEscalation.DecomposedFrom for telemetry (AC-D2.2).
+func extractDecomposedFrom(line string) string {
+	m := decomposedMarkerRE.FindStringSubmatch(line)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// decomposeHash returns the 12-hex-character sha256 prefix used inside the
+// `[DECOMPOSED from HASH ...]` marker. Deterministic: same parent text → same hash.
+// Matches the pattern used by RewriteTask for task-originals backup filenames.
+func decomposeHash(parentText string) string {
+	sum := sha256.Sum256([]byte(parentText))
+	return hex.EncodeToString(sum[:6]) // 12 hex characters
+}
+
+// InsertSubtasks replaces the open task on parentLineNum (1-based) in tasksFile with
+// one line per subtask, preserving the parent's indentation. Each inserted line has
+// the form:
+//
+//	<indent>- [ ] [DECOMPOSED from <sha256_hex_12> depth=<parentDepth+1>] <subtask.Text>
+//
+// Where <sha256_hex_12> is the first 12 hex characters of sha256(parent.Text) — the
+// marker lets crash-recovery ScanTasks set TaskEntry.Depth correctly (AC-D5.10) and
+// identify which subtasks descend from which parent.
+//
+// Atomicity (AC-D2.1): the new content is written to tasksFile+".tmp" first, then
+// renamed over tasksFile. A write failure on the temp file aborts before touching
+// the original. The temp file is removed on rename failure to avoid leaving residue.
+//
+// Errors returned (all wrapped `runner: insert subtasks: ...: %w`):
+//   - ErrInsertEmptySubtasks: subtasks slice is nil/empty.
+//   - ErrInsertLineOutOfRange: parentLineNum outside [1, len(lines)].
+//   - ErrInsertNotOpenTask: line at parentLineNum is not an open task.
+//   - Other: file I/O failures (read/write/rename).
+//
+// parentDepth must be the Depth of the task being replaced (0 for a root task). Each
+// inserted subtask stores depth=parentDepth+1 in its marker, so a subsequent ScanTasks
+// returns TaskEntry.Depth = parent.Depth + 1 for each child (AC-D5.10).
+func InsertSubtasks(tasksFile string, parentLineNum int, parentDepth int, subtasks []Subtask) error {
+	if len(subtasks) == 0 {
+		return fmt.Errorf("runner: insert subtasks: %w", ErrInsertEmptySubtasks)
+	}
+
+	content, err := os.ReadFile(tasksFile)
+	if err != nil {
+		return fmt.Errorf("runner: insert subtasks: read: %w", err)
+	}
+
+	lines := strings.Split(string(content), "\n")
+	if parentLineNum < 1 || parentLineNum > len(lines) {
+		return fmt.Errorf("runner: insert subtasks: line %d (file has %d lines): %w", parentLineNum, len(lines), ErrInsertLineOutOfRange)
+	}
+	idx := parentLineNum - 1
+
+	if !config.TaskOpenRegex.MatchString(lines[idx]) {
+		return fmt.Errorf("runner: insert subtasks: line %d %q: %w", parentLineNum, lines[idx], ErrInsertNotOpenTask)
+	}
+
+	trimmed := strings.TrimLeft(lines[idx], " \t")
+	indent := lines[idx][:len(lines[idx])-len(trimmed)]
+
+	// Derive the hash from the parent text portion (after indent).
+	parentText := trimmed
+	hash := decomposeHash(parentText)
+	childDepth := SubtaskDepth(parentDepth)
+
+	// Normalize newlines in each subtask.Text — invariants enforced by ValidateDecomposition
+	// should prevent newlines, but callers may not validate; be defensive.
+	lineEndingCollapser := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+	subtaskLines := make([]string, 0, len(subtasks))
+	for _, s := range subtasks {
+		text := lineEndingCollapser.Replace(strings.TrimSpace(s.Text))
+		subtaskLines = append(subtaskLines, fmt.Sprintf("%s- [ ] [DECOMPOSED from %s depth=%d] %s", indent, hash, childDepth, text))
+	}
+
+	// Splice: lines[:idx] + subtaskLines + lines[idx+1:]
+	updated := make([]string, 0, len(lines)-1+len(subtaskLines))
+	updated = append(updated, lines[:idx]...)
+	updated = append(updated, subtaskLines...)
+	updated = append(updated, lines[idx+1:]...)
+
+	// Atomic write: temp-file-then-rename. Lives in the same directory so os.Rename
+	// is a single filesystem operation (MoveFileEx MOVEFILE_REPLACE_EXISTING on Windows).
+	tmpPath := tasksFile + ".tmp"
+	if writeErr := os.WriteFile(tmpPath, []byte(strings.Join(updated, "\n")), 0644); writeErr != nil {
+		return fmt.Errorf("runner: insert subtasks: write tmp: %w", writeErr)
+	}
+	if renameErr := os.Rename(tmpPath, tasksFile); renameErr != nil {
+		// Best effort cleanup; ignore the removal error since the rename error is
+		// what the caller needs to diagnose.
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("runner: insert subtasks: rename: %w", renameErr)
+	}
 	return nil
 }

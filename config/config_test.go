@@ -1161,22 +1161,22 @@ func TestConfig_ResolvePath(t *testing.T) {
 
 func TestConfig_Validate_HappyPath(t *testing.T) {
 	cfg := Config{
-		ClaudeCommand:        "claude",
-		ModelExecute:         "claude-opus-4-6",
-		ModelReview:          "claude-sonnet-4-6",
-		MaxTurns:             50,
-		MaxIterations:        3,
-		MaxReviewIterations:  3,
-		ReviewMinSeverity:    "LOW",
-		GatesCheckpoint:      0,
-		DistillCooldown:      5,
-		DistillTimeout:       600,
-		LearningsBudget:      200,
-		ContextWarnPct:       55,
-		ContextCriticalPct:   65,
-		ReviewLightMaxFiles:  5,
-		ReviewLightMaxLines:  50,
-		TailReplanMax:        1,
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
+		MaxTurns:            50,
+		MaxIterations:       3,
+		MaxReviewIterations: 3,
+		ReviewMinSeverity:   "LOW",
+		GatesCheckpoint:     0,
+		DistillCooldown:     5,
+		DistillTimeout:      600,
+		LearningsBudget:     200,
+		ContextWarnPct:      55,
+		ContextCriticalPct:  65,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: unexpected error: %v", err)
@@ -1185,22 +1185,22 @@ func TestConfig_Validate_HappyPath(t *testing.T) {
 
 func TestConfig_Validate_Errors(t *testing.T) {
 	valid := Config{
-		ClaudeCommand:        "claude",
-		ModelExecute:         "claude-opus-4-6",
-		ModelReview:          "claude-sonnet-4-6",
-		MaxTurns:             50,
-		MaxIterations:        3,
-		MaxReviewIterations:  3,
-		ReviewMinSeverity:    "",
-		GatesCheckpoint:      0,
-		DistillCooldown:      5,
-		DistillTimeout:       600,
-		LearningsBudget:      200,
-		ContextWarnPct:       55,
-		ContextCriticalPct:   65,
-		ReviewLightMaxFiles:  5,
-		ReviewLightMaxLines:  50,
-		TailReplanMax:        1,
+		ClaudeCommand:       "claude",
+		ModelExecute:        "claude-opus-4-6",
+		ModelReview:         "claude-sonnet-4-6",
+		MaxTurns:            50,
+		MaxIterations:       3,
+		MaxReviewIterations: 3,
+		ReviewMinSeverity:   "",
+		GatesCheckpoint:     0,
+		DistillCooldown:     5,
+		DistillTimeout:      600,
+		LearningsBudget:     200,
+		ContextWarnPct:      55,
+		ContextCriticalPct:  65,
+		ReviewLightMaxFiles: 5,
+		ReviewLightMaxLines: 50,
+		TailReplanMax:       1,
 	}
 
 	tests := []struct {
@@ -2013,6 +2013,8 @@ func TestEscalationDefaults_Values(t *testing.T) {
 		{"DefaultTailReplanMax", DefaultTailReplanMax, 1},
 		{"DefaultEscalationBudgetUSD", DefaultEscalationBudgetUSD, 2.0},
 		{"DefaultVerifyOutputMax", DefaultVerifyOutputMax, 2000},
+		{"DefaultMaxDecomposeDepth", DefaultMaxDecomposeDepth, 3},
+		{"DefaultDecomposeBranchFactor", DefaultDecomposeBranchFactor, 4},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2049,18 +2051,26 @@ func TestConfig_ApplyEscalationDefaults_ZeroValues(t *testing.T) {
 	if cfg.VerifyCommand != "" {
 		t.Errorf("VerifyCommand = %q, want empty string (no default)", cfg.VerifyCommand)
 	}
+	if cfg.MaxDecomposeDepth != DefaultMaxDecomposeDepth {
+		t.Errorf("MaxDecomposeDepth = %d, want %d", cfg.MaxDecomposeDepth, DefaultMaxDecomposeDepth)
+	}
+	if cfg.DecomposeBranchFactor != DefaultDecomposeBranchFactor {
+		t.Errorf("DecomposeBranchFactor = %d, want %d", cfg.DecomposeBranchFactor, DefaultDecomposeBranchFactor)
+	}
 }
 
 // TestConfig_ApplyEscalationDefaults_ExplicitValues verifies non-zero values are preserved (AC-3).
 func TestConfig_ApplyEscalationDefaults_ExplicitValues(t *testing.T) {
 	cfg := &Config{
-		MinProgressTurns:    5,
-		DiagnosticModel:     "custom-model",
-		RewriteModel:        "custom-rewrite",
-		RegenModel:          "custom-regen",
-		TailReplanMax:       3,
-		EscalationBudgetUSD: 10.0,
-		VerifyCommand:       "go test ./...",
+		MinProgressTurns:      5,
+		DiagnosticModel:       "custom-model",
+		RewriteModel:          "custom-rewrite",
+		RegenModel:            "custom-regen",
+		TailReplanMax:         3,
+		EscalationBudgetUSD:   10.0,
+		VerifyCommand:         "go test ./...",
+		MaxDecomposeDepth:     5,
+		DecomposeBranchFactor: 2,
 	}
 	applyEscalationDefaults(cfg)
 
@@ -2084,6 +2094,90 @@ func TestConfig_ApplyEscalationDefaults_ExplicitValues(t *testing.T) {
 	}
 	if cfg.VerifyCommand != "go test ./..." {
 		t.Errorf("VerifyCommand = %q, want %q (preserved)", cfg.VerifyCommand, "go test ./...")
+	}
+	if cfg.MaxDecomposeDepth != 5 {
+		t.Errorf("MaxDecomposeDepth = %d, want 5 (preserved)", cfg.MaxDecomposeDepth)
+	}
+	if cfg.DecomposeBranchFactor != 2 {
+		t.Errorf("DecomposeBranchFactor = %d, want 2 (preserved)", cfg.DecomposeBranchFactor)
+	}
+}
+
+// TestConfig_Validate_DecomposeRange verifies range validation for depth and branching (Story D.1 AC-D1.7).
+// Zero is accepted as "not set" (applyEscalationDefaults will substitute the default in Load);
+// negative and > 5 values are rejected as explicit user errors.
+func TestConfig_Validate_DecomposeRange(t *testing.T) {
+	baseCfg := func() *Config {
+		c := defaultConfig()
+		applyPlanDefaults(c)
+		applyEscalationDefaults(c)
+		return c
+	}
+
+	tests := []struct {
+		name          string
+		mutate        func(*Config)
+		wantErrSubstr string
+	}{
+		{
+			name:   "MaxDecomposeDepth=0 accepted (deferred to applyEscalationDefaults)",
+			mutate: func(c *Config) { c.MaxDecomposeDepth = 0 },
+		},
+		{
+			name:          "MaxDecomposeDepth=-1 rejected",
+			mutate:        func(c *Config) { c.MaxDecomposeDepth = -1 },
+			wantErrSubstr: "max_decompose_depth must be in [0, 5]",
+		},
+		{
+			name:          "MaxDecomposeDepth=6 rejected",
+			mutate:        func(c *Config) { c.MaxDecomposeDepth = 6 },
+			wantErrSubstr: "max_decompose_depth must be in [0, 5]",
+		},
+		{
+			name:   "MaxDecomposeDepth=1 accepted (boundary)",
+			mutate: func(c *Config) { c.MaxDecomposeDepth = 1 },
+		},
+		{
+			name:   "MaxDecomposeDepth=5 accepted (boundary)",
+			mutate: func(c *Config) { c.MaxDecomposeDepth = 5 },
+		},
+		{
+			name:          "DecomposeBranchFactor=-1 rejected",
+			mutate:        func(c *Config) { c.DecomposeBranchFactor = -1 },
+			wantErrSubstr: "decompose_branch_factor must be in [0, 5]",
+		},
+		{
+			name:          "DecomposeBranchFactor=6 rejected",
+			mutate:        func(c *Config) { c.DecomposeBranchFactor = 6 },
+			wantErrSubstr: "decompose_branch_factor must be in [0, 5]",
+		},
+		{
+			name:   "DecomposeBranchFactor=5 accepted (boundary)",
+			mutate: func(c *Config) { c.DecomposeBranchFactor = 5 },
+		},
+		{
+			name:   "DecomposeBranchFactor=0 accepted (deferred)",
+			mutate: func(c *Config) { c.DecomposeBranchFactor = 0 },
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg()
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if tc.wantErrSubstr == "" {
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("want error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("err = %q, want contains %q", err.Error(), tc.wantErrSubstr)
+			}
+		})
 	}
 }
 
@@ -2184,22 +2278,24 @@ func TestConfig_Validate_InvalidEscalationBudgetUSD(t *testing.T) {
 // TestConfig_Validate_ValidEscalationFields verifies valid escalation fields pass (AC-4).
 func TestConfig_Validate_ValidEscalationFields(t *testing.T) {
 	cfg := Config{
-		ClaudeCommand:       "claude",
-		ModelExecute:        "claude-opus-4-6",
-		ModelReview:         "claude-sonnet-4-6",
-		MaxTurns:            50,
-		MaxIterations:       3,
-		MaxReviewIterations: 3,
-		DistillCooldown:     5,
-		DistillTimeout:      600,
-		LearningsBudget:     200,
-		ContextWarnPct:      55,
-		ContextCriticalPct:  65,
-		ReviewLightMaxFiles: 5,
-		ReviewLightMaxLines: 50,
-		MinProgressTurns:    3,
-		TailReplanMax:       1,
-		EscalationBudgetUSD: 2.0,
+		ClaudeCommand:         "claude",
+		ModelExecute:          "claude-opus-4-6",
+		ModelReview:           "claude-sonnet-4-6",
+		MaxTurns:              50,
+		MaxIterations:         3,
+		MaxReviewIterations:   3,
+		DistillCooldown:       5,
+		DistillTimeout:        600,
+		LearningsBudget:       200,
+		ContextWarnPct:        55,
+		ContextCriticalPct:    65,
+		ReviewLightMaxFiles:   5,
+		ReviewLightMaxLines:   50,
+		MinProgressTurns:      3,
+		TailReplanMax:         1,
+		EscalationBudgetUSD:   2.0,
+		MaxDecomposeDepth:     3,
+		DecomposeBranchFactor: 4,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: unexpected error: %v", err)
