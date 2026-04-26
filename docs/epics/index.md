@@ -20,5 +20,8 @@
   - [Epic 9: Ralph Run Robustness — Stories](epic-9-ralph-run-robustness-stories.md)
   - [Epic 10: Context Window Observability — Stories](epic-10-context-window-observability-stories.md)
   - [Epic 27: Anti-Hallucination Reviewer Detection — Stories](epic-27-anti-hallucination-reviewer-detection-stories.md)
+  - [Epic 28: C-2 Review Capitulation Fix — Stories](epic-28-c2-review-capitulation-fix-stories.md)
+  - [Epic 29: Environment Auto-Fix Pipeline — Stories](epic-29-env-fix-pipeline-stories.md)
+  - [Epic 30: Review Robustness & Defense-in-Depth — Stories](epic-30-review-robustness-stories.md)
   - [FR Coverage Matrix](#fr-coverage-matrix)
   - [Summary](#summary)
