@@ -204,13 +204,19 @@ func argValueAfterFlag(args []string, flag string) string {
 
 // testConfig creates a config.Config with standard test defaults.
 // ClaudeCommand is set to os.Args[0] (self-reexec mock pattern).
+// Story 28.4: limit fields populated with their Default* constants from Story 28.7
+// so that tests using hand-built configs do not accidentally trip on zero-valued limits.
 func testConfig(tmpDir string, maxIter int) *config.Config {
 	return &config.Config{
-		ClaudeCommand:       os.Args[0],
-		MaxTurns:            5,
-		MaxIterations:       maxIter,
-		MaxReviewIterations: 3,
-		ProjectRoot:         tmpDir,
+		ClaudeCommand:                 os.Args[0],
+		MaxTurns:                      5,
+		MaxIterations:                 maxIter,
+		MaxReviewIterations:           3,
+		ProjectRoot:                   tmpDir,
+		ReviewSessionFailedRetryLimit: config.DefaultReviewSessionFailedRetryLimit,
+		ReviewMalformedRetryLimit:     config.DefaultReviewMalformedRetryLimit,
+		FormatterCallLimit:            config.DefaultFormatterCallLimit,
+		FilterToZeroEscalationLimit:   config.DefaultFilterToZeroEscalationLimit,
 	}
 }
 

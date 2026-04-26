@@ -73,12 +73,10 @@ Once you have appended your observations to LEARNINGS.md, stop immediately.`
 // Retained as exported sentinel for potential errors.Is detection in future stories.
 var ErrNoCommit = errors.New("no commit detected")
 
-// maxReviewFailedRetries is the maximum number of consecutive times a review
-// session may exit without writing any output (neither [x] nor findings) before
-// the task is force-skipped. These retries are tracked separately from
-// reviewCycles and do NOT consume MaxReviewIterations budget.
-const maxReviewFailedRetries = 3
-
+// Story 28.4: review-session retry limits are configurable via
+// cfg.ReviewSessionFailedRetryLimit (type 1: crash without output) and
+// cfg.ReviewMalformedRetryLimit (types 2/3: malformed/partial verdict).
+//
 // headCheckRetries and headCheckDelay control the retry loop for post-session HEAD check.
 // On Windows/NTFS, the git commit subprocess started by Claude may complete after the
 // session process exits, causing a false "no commit" reading. Retrying up to 3 times
@@ -443,14 +441,36 @@ func IsMarkerClean(content string) bool {
 }
 
 // ClearFindingsFile removes review-findings.md from the project root.
-// Returns nil if the file does not exist. Called at task start, after clean review,
-// and when skip-review marker bypasses review (Story 26.5).
+// Returns nil when the file is already absent. On Windows os.Remove may fail with
+// ERROR_SHARING_VIOLATION (antivirus / file indexer / PostToolUse hook holding the
+// handle). In that case the function falls back to truncateFindingsFile — overwrites
+// the file with zero bytes. The semantic is identical for downstream callers:
+// DetermineReviewOutcome treats absent and empty findings the same way (Story 28.4
+// v2.24, design v2.27).
+//
+// Called at task start, after clean review, before every review retry (Story 28.4
+// AC-9), and when the skip-review marker bypasses review (Story 26.5).
 func ClearFindingsFile(projectRoot string) error {
 	path := filepath.Join(projectRoot, "review-findings.md")
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("runner: clear findings: %w", err)
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	// os.Remove failed for a reason other than NotExist — likely Windows
+	// ERROR_SHARING_VIOLATION. Fall back to truncate so the file becomes empty,
+	// which is observationally equivalent to absent for DetermineReviewOutcome.
+	if truncErr := truncateFindingsFile(path); truncErr != nil {
+		return fmt.Errorf("runner: clear findings: %w", truncErr)
 	}
 	return nil
+}
+
+// truncateFindingsFile overwrites the given path with zero bytes. Used as the
+// Windows-friendly fallback for ClearFindingsFile when os.Remove cannot delete
+// the file (ERROR_SHARING_VIOLATION). Returns the underlying os.WriteFile error
+// on failure so callers can wrap with their own prefix.
+func truncateFindingsFile(path string) error {
+	return os.WriteFile(path, []byte{}, 0644)
 }
 
 // BuildAgentPromptsContent assembles the inline sub-agent prompt block for injection
@@ -1185,7 +1205,8 @@ func (r *Runner) execute(ctx context.Context) error {
 	// prevProgressSnapshot: tracks dirty files for progress detection (Story 22.3).
 	// nil on first iteration — any dirty files will be treated as progress.
 	var prevProgressSnapshot []string
-	// anyReviewExhausted: true when at least one task hit maxReviewFailedRetries.
+	// anyReviewExhausted: true when at least one task hit cfg.ReviewSessionFailedRetryLimit
+	// or cfg.ReviewMalformedRetryLimit (Story 28.4 split counters per design v2.20).
 	// Returned as ErrIncompleteRun so the wave orchestrator marks the epic as
 	// "partial" rather than silently accepting it as "done".
 	anyReviewExhausted := false
@@ -1293,7 +1314,15 @@ func (r *Runner) execute(ctx context.Context) error {
 
 		// Review cycle loop: per-task counter, resets when clean (AC3, AC4)
 		reviewCycles := 0
-		reviewFailedCount := 0              // count of review sessions that produced no output (Failed), tracked separately from reviewCycles
+		// Story 28.4 split counters per design v2.20 (HIGH #6 v2.16-review fix):
+		//   - reviewSessionFailedCount tracks type 1 (cell 7: crash without output, no marker no [x]).
+		//     Halt path: break (force-skip task), category "review_session_failed".
+		//   - malformedRetryCount tracks types 2/3 (cells 3/5: partial verdict — marker XOR [x]).
+		//     Halt path: return ErrReviewFormatBroken sentinel, category "review_format_broken".
+		// Counters are kept disjoint (HIGH #2 v2.16-review): isPartialVerdict signal routes each
+		// failure to exactly one bucket; mixing them would mask the failure class.
+		reviewSessionFailedCount := 0
+		malformedRetryCount := 0
 		filterToZeroEscalationsForTask := 0 // Story 28.3: per-task filter-to-zero escalation counter (incremented BEFORE diag.Action switch per CRITICAL #1 v2.26)
 		prevFindingsText := ""              // Story 9.3: previous cycle findings for incremental review context
 		prevFindingsHash := ""              // Story 27.2: P3 hallucination detection — hash of previous cycle findings
@@ -2093,28 +2122,68 @@ func (r *Runner) execute(ctx context.Context) error {
 				break // AC4: clean review exits review cycle loop
 			}
 
-			// Review session exited without writing either [x] or findings — session failed without output.
-			// Retry the review directly without running another execute cycle (reviewCycles not incremented).
+			// Story 28.4: Failed-branch routing per design v2.20.
+			// `Failed` (per Story 28.1 formula `!Clean && !findingsNonEmpty`) covers cells 3, 5, 7.
+			// isPartialVerdict separates partial-verdict cells 3/5 (marker XOR [x] — model produced
+			// HALF of the contract) from cell 7 (no marker, no [x] — session crashed without output).
+			// ClearFindingsFile is invoked symmetrically for ALL three types per v2.8 + v2.11 — ensures
+			// no stale content leaks across retries.
 			if rr.Failed {
-				reviewFailedCount++
-				log.Warn("review session produced no output",
-					"task", taskText,
-					"failed_count", fmt.Sprintf("%d/%d", reviewFailedCount, maxReviewFailedRetries),
-				)
-				if reviewFailedCount >= maxReviewFailedRetries {
-					log.Error("review session failed repeatedly, skipping task",
-						"task", taskText,
-						"failed_count", fmt.Sprintf("%d", reviewFailedCount),
-					)
+				isPartialVerdict := rr.HasCleanMarker || rr.TaskMarkedDone
+
+				_ = ClearFindingsFile(r.Cfg.ProjectRoot) // v2.8 + v2.11: clear before every retry, all types.
+
+				if isPartialVerdict {
+					// === Type 3 (cells 3 or 5): partial verdict — model produced half the contract. ===
+					malformedRetryCount++
 					if r.Metrics != nil {
-						r.Metrics.RecordError("review_failed", fmt.Sprintf("review session failed to produce output %d times for %q",
-							reviewFailedCount, taskText))
-						r.Metrics.FinishTask("error", lastKnownSHA)
+						r.Metrics.RecordReviewMalformedRetry()
 					}
-					reviewExhausted = true
-					anyReviewExhausted = true
-					break
+					log.Warn("review verdict partial",
+						"task", taskText,
+						"marker", fmt.Sprintf("%v", rr.HasCleanMarker),
+						"task_done", fmt.Sprintf("%v", rr.TaskMarkedDone),
+						"malformed_count", fmt.Sprintf("%d/%d", malformedRetryCount, r.Cfg.ReviewMalformedRetryLimit),
+					)
+					if malformedRetryCount >= r.Cfg.ReviewMalformedRetryLimit {
+						log.Error("review format broken: malformed retry limit reached",
+							"task", taskText,
+							"limit", fmt.Sprintf("%d", r.Cfg.ReviewMalformedRetryLimit),
+						)
+						if r.Metrics != nil {
+							r.Metrics.RecordError("review_format_broken",
+								fmt.Sprintf("malformed retry limit %d reached for %q",
+									r.Cfg.ReviewMalformedRetryLimit, taskText))
+							r.Metrics.FinishTask("error", lastKnownSHA)
+						}
+						reviewExhausted = true
+						anyReviewExhausted = true
+						return fmt.Errorf("runner: execute: %w", config.ErrReviewFormatBroken)
+					}
+				} else {
+					// === Type 1 (cell 7): crash without output. ===
+					reviewSessionFailedCount++
+					log.Warn("review session produced no output",
+						"task", taskText,
+						"failed_count", fmt.Sprintf("%d/%d", reviewSessionFailedCount, r.Cfg.ReviewSessionFailedRetryLimit),
+					)
+					if reviewSessionFailedCount >= r.Cfg.ReviewSessionFailedRetryLimit {
+						log.Error("review session failed repeatedly, skipping task",
+							"task", taskText,
+							"failed_count", fmt.Sprintf("%d", reviewSessionFailedCount),
+						)
+						if r.Metrics != nil {
+							r.Metrics.RecordError("review_session_failed",
+								fmt.Sprintf("review session failed to produce output %d times for %q",
+									reviewSessionFailedCount, taskText))
+							r.Metrics.FinishTask("error", lastKnownSHA)
+						}
+						reviewExhausted = true
+						anyReviewExhausted = true
+						break
+					}
 				}
+
 				skipExecutePhase = true
 				continue // retry review session, do not run another execute cycle
 			}

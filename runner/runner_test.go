@@ -662,9 +662,10 @@ func TestRunner_Execute_MaxReviewCyclesExhausted(t *testing.T) {
 }
 
 // TestRunner_Execute_ReviewExhaustedSignalsIncomplete verifies that when a task's review
-// session produces no output (Failed=true) maxReviewFailedRetries times in a row,
-// Execute returns ErrIncompleteRun so the wave orchestrator marks the epic as "partial"
-// rather than silently accepting it as done.
+// session produces no output (Failed=true, no marker, no [x] — cell 7) cfg.ReviewSessionFailedRetryLimit
+// times in a row, Execute returns ErrIncompleteRun so the wave orchestrator marks the
+// epic as "partial" rather than silently accepting it as done. Story 28.4: this is the
+// type-1 (crash) halt path — break out of the review cycle loop, no sentinel.
 func TestRunner_Execute_ReviewExhaustedSignalsIncomplete(t *testing.T) {
 	tmpDir := t.TempDir()
 	tasksPath := writeTasksFile(t, tmpDir, oneOpenTask)
@@ -703,9 +704,10 @@ func TestRunner_Execute_ReviewExhaustedSignalsIncomplete(t *testing.T) {
 	if !errors.Is(err, config.ErrIncompleteRun) {
 		t.Errorf("Execute: want ErrIncompleteRun, got %v", err)
 	}
-	// Review must be called exactly maxReviewFailedRetries (3) times before giving up.
+	// Review must be called exactly cfg.ReviewSessionFailedRetryLimit (default 3 from Story 28.7)
+	// times before giving up.
 	if reviewCount != 3 {
-		t.Errorf("reviewCount = %d, want 3 (maxReviewFailedRetries)", reviewCount)
+		t.Errorf("reviewCount = %d, want 3 (DefaultReviewSessionFailedRetryLimit)", reviewCount)
 	}
 }
 
