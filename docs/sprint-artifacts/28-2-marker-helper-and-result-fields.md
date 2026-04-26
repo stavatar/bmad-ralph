@@ -213,3 +213,55 @@ claude-sonnet-4-6
 
 - `runner/runner.go` — MODIFIED: расширен `ReviewResult` двумя полями, обновлён главный конструктор `DetermineReviewOutcome`, добавлен `IsMarkerClean`, добавлен inline-комментарий для no-open-tasks-пути в `RealReview`.
 - `runner/runner_test.go` — MODIFIED: добавлены 3 новых теста (`TestIsMarkerClean_Scenarios`, `TestReviewResult_NewFieldsZeroValue`, `TestDetermineReviewOutcome_TaskMarkedDonePopulatedCorrectly`).
+
+## Code Review (2026-04-26)
+
+**Reviewer:** reviewer (epic-28-c2-fix team)
+**Verdict:** **PASS** — ready for done
+**Findings:** 0 CRITICAL, 0 HIGH, 0 MEDIUM, 2 LOW (informational, не блокируют merge)
+
+### Build / vet / tests verification
+
+- `go build ./...` — clean.
+- `go vet ./...` — clean.
+- `go test ./...` — все пакеты PASS (runner 11.0s; полный suite зелёный).
+- `go fmt ./runner/runner.go ./runner/runner_test.go` — clean (no diff).
+- Pre-existing gofmt drift в `runner/escalation.go:619` обнаружен в ходе review, но он не относится к scope 28-2 — откатил локально (другая story).
+
+### AC coverage (все 11 AC реализованы)
+
+| AC | Файл / строка | Статус |
+|---|---|---|
+| AC-1 | `runner/runner.go:422` (`IsMarkerClean(string) bool`, после `DetermineReviewOutcome`) | реализовано |
+| AC-2 | `runner/runner.go:415-421` (doc-comment defense-in-depth + `strings.TrimPrefix BOM`) | реализовано |
+| AC-3 | `strings.TrimSpace`, без extra-нормализации; CRLF/LF/CR кейсы PASS | реализовано |
+| AC-4 | 7 негативных кейсов (`bom_with_partial`, `wrong_case`, `double_space`, `trailing_text`, `middle_of_text`, `empty`, `truncated`) | реализовано |
+| AC-5 | `runner/runner.go:108` (`HasCleanMarker bool` между `Failed` и `HasUnparsedContent`) | реализовано |
+| AC-6 | `runner/runner.go:109` (`TaskMarkedDone bool` рядом с `HasCleanMarker`) | реализовано |
+| AC-7 | `runner/runner.go:405-412` главный возврат: `HasCleanMarker: false // TODO(28.1)`, `TaskMarkedDone: taskMarkedDone`. Error-paths остаются `ReviewResult{}` (zero) — корректно для error-paths | реализовано |
+| AC-8 | 6 существующих `TestDetermineReviewOutcome_*` НЕ модифицированы (verified diff: только новые тесты добавлены после `_AgentBackwardCompat`) | соблюдено |
+| AC-9 | `TestIsMarkerClean_Scenarios` — 14 кейсов snake_case, `t.Errorf`, `t.Parallel()` | реализовано |
+| AC-10 | `TestReviewResult_NewFieldsZeroValue` — оба поля + error-msg намёк на rename/type change | реализовано |
+| AC-11 | `TestDetermineReviewOutcome_TaskMarkedDonePopulatedCorrectly` — 2 кейса (`[x]` → true, `[ ]` → false), без `review-findings.md`, узкий scope | реализовано |
+
+### Production code claims verification
+
+Все claim'ы developer'а сверены с реальным кодом:
+- `TaskMarkedDone` в главном return — поднят корректно из локальной `taskMarkedDone` (`runner/runner.go:354`). Подтверждено тестом `TestDetermineReviewOutcome_TaskMarkedDonePopulatedCorrectly`.
+- `HasCleanMarker: false` зарезервировано с явным `// TODO(28.1): wire to IsMarkerClean(findingsContent) per design v2.5/v2.20` комментарием — не "забытый TODO", ссылка на следующую story явная.
+- Все production-callsites `ReviewResult{...}` в `runner/runner.go` (lines 184, 189, 193, 202, 235, 276, 292, 312, 326, 350, 366, 405) перепроверены: error-paths остаются zero, no-open-tasks путь (190) сохранён как `Clean: true` с inline-комментарием `// TaskMarkedDone irrelevant — no current task in this branch`.
+- Test-callsites `ReviewResult{Clean: true}` / `ReviewResult{}` не изменены (новые поля = zero default, компиляция гарантирована, существующие 6 `TestDetermineReviewOutcome_*` PASS без модификаций).
+- Семантика `Clean`/`Failed`/`HasUnparsedContent` НЕ изменена — `clean := taskMarkedDone && !findingsNonEmpty` (line 370) остался как был. Полная миграция в Story 28.1 (по spec).
+- BOM strip в `IsMarkerClean` через `strings.TrimPrefix(content, "\xEF\xBB\xBF")` (string, не bytes) — корректно по дизайну v2.23 (отдельно от `bytes.TrimPrefix` который будет в `DetermineReviewOutcome` в Story 28.1).
+
+### Naming convention check
+
+- `TestIsMarkerClean_Scenarios` — `Test<Func>_<Scenario>` ✅
+- `TestReviewResult_NewFieldsZeroValue` — `Test<Type>_<Method>_<Scenario>` ✅
+- `TestDetermineReviewOutcome_TaskMarkedDonePopulatedCorrectly` — `Test<Func>_<Scenario>` ✅
+
+### LOW findings (informational, не блокируют merge)
+
+**LOW-1** — `runner/runner.go:108-109` doc-comments полей повторяют имя поля (`// HasCleanMarker is true when ...`, `// TaskMarkedDone is true when ...`). Go convention для полей struct обычно опускает повторение имени, но AC-5 и AC-6 в story прямо требуют именно этот текст — это compliance с AC, не drift. **Решение: оставить.**
+
+**LOW-2** — `runner/runner_test.go:396` (existing `TestReviewResult_ZeroValue` для Clean/Failed) + `runner/runner_test.go:2761` (new `TestReviewResult_NewFieldsZeroValue` для HasCleanMarker/TaskMarkedDone). Формально тривиальное нарушение `test-naming-structure.md` "No standalone duplicates of table cases — merge into existing test". Но Dev Notes (line 208) явно мотивируют разделение: "не дублирует существующий TestReviewResult_ZeroValue (тот покрывает Clean/Failed)". Future Story 28.1 (миграция тестов) может слить. **Решение: оставить, в scope 28.2 разделение санкционировано.**
