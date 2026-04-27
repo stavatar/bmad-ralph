@@ -215,7 +215,7 @@ func TestEstimateMaxContextFill_Formula(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := EstimateMaxContextFill(tc.metrics, tc.fallbackContextWindow)
+			got := EstimateMaxContextFill(tc.metrics, tc.fallbackContextWindow, "")
 			if math.Abs(got-tc.want) > tc.tolerance {
 				t.Errorf("EstimateMaxContextFill = %f, want %f (±%f)", got, tc.want, tc.tolerance)
 			}
@@ -637,8 +637,8 @@ func TestLogContextFill_SourceModel(t *testing.T) {
 
 	metrics := &session.SessionMetrics{ContextWindow: 1000000, NumTurns: 5,
 		CacheReadTokens: 50000, CacheCreationTokens: 10000, InputTokens: 1000}
-	fillPct := EstimateMaxContextFill(metrics, DefaultContextWindow)
-	logContextFill(log, metrics, fillPct, "execute")
+	fillPct := EstimateMaxContextFill(metrics, DefaultContextWindow, "")
+	logContextFill(log, metrics, fillPct, "execute", "")
 
 	logPath := filepath.Join(dir, "logs", "ralph-"+time.Now().Format("2006-01-02")+".log")
 	data, readErr := os.ReadFile(logPath)
@@ -671,7 +671,7 @@ func TestLogContextFill_SourceDefault(t *testing.T) {
 	// ContextWindow == 0 → fallback to DefaultContextWindow
 	metrics := &session.SessionMetrics{ContextWindow: 0, NumTurns: 3,
 		CacheReadTokens: 20000, InputTokens: 500}
-	logContextFill(log, metrics, 42.5, "review")
+	logContextFill(log, metrics, 42.5, "review", "")
 
 	logPath := filepath.Join(dir, "logs", "ralph-"+time.Now().Format("2006-01-02")+".log")
 	data, readErr := os.ReadFile(logPath)
@@ -698,7 +698,7 @@ func TestLogContextFill_NilMetrics(t *testing.T) {
 	}
 	defer log.Close() //nolint:errcheck
 
-	logContextFill(log, nil, 0.0, "execute")
+	logContextFill(log, nil, 0.0, "execute", "")
 
 	logPath := filepath.Join(dir, "logs", "ralph-"+time.Now().Format("2006-01-02")+".log")
 	data, readErr := os.ReadFile(logPath)
@@ -713,5 +713,156 @@ func TestLogContextFill_NilMetrics(t *testing.T) {
 
 func TestLogContextFill_NilLogger(t *testing.T) {
 	// Should not panic.
-	logContextFill(nil, &session.SessionMetrics{ContextWindow: 1000000}, 50.0, "execute")
+	logContextFill(nil, &session.SessionMetrics{ContextWindow: 1000000}, 50.0, "execute", "")
+}
+
+// --- Story 32-1: NormalizeContextWindow / KnownModelContextWindows tests ---
+
+// TestNormalizeContextWindow_OpusOneMillion (AC-6): exact lookup-table match
+// for "claude-opus-4-7[1m]" overrides under-reported CLI value.
+func TestNormalizeContextWindow_OpusOneMillion(t *testing.T) {
+	cw, src := NormalizeContextWindow("claude-opus-4-7[1m]", 200000)
+	if cw != 1_000_000 {
+		t.Errorf("contextWindow = %d, want 1000000", cw)
+	}
+	if src != "model_corrected" {
+		t.Errorf("source = %q, want %q", src, "model_corrected")
+	}
+}
+
+// TestNormalizeContextWindow_UnknownModel (AC-7): passthrough for an unknown
+// model with a positive CLI-reported window.
+func TestNormalizeContextWindow_UnknownModel(t *testing.T) {
+	cw, src := NormalizeContextWindow("claude-future-model", 200000)
+	if cw != 200000 {
+		t.Errorf("contextWindow = %d, want 200000", cw)
+	}
+	if src != "model" {
+		t.Errorf("source = %q, want %q", src, "model")
+	}
+}
+
+// TestNormalizeContextWindow_UnknownModel_NoReportedCW (AC-7b): default fallback
+// when modelID is unknown and CLI reports zero.
+func TestNormalizeContextWindow_UnknownModel_NoReportedCW(t *testing.T) {
+	cw, src := NormalizeContextWindow("claude-future-model", 0)
+	if cw != DefaultContextWindow {
+		t.Errorf("contextWindow = %d, want %d", cw, DefaultContextWindow)
+	}
+	if src != "default" {
+		t.Errorf("source = %q, want %q", src, "default")
+	}
+}
+
+// TestNormalizeContextWindow_CliReportsCorrect_NoOp (AC-7c): when CLI reports
+// the expected (or higher) value, lookup-table is a no-op — passthrough returns
+// "model" source so observability shows override is no longer needed.
+func TestNormalizeContextWindow_CliReportsCorrect_NoOp(t *testing.T) {
+	cw, src := NormalizeContextWindow("claude-opus-4-7[1m]", 1_000_000)
+	if cw != 1_000_000 {
+		t.Errorf("contextWindow = %d, want 1000000", cw)
+	}
+	if src != "model" {
+		t.Errorf("source = %q, want %q (no-op passthrough)", src, "model")
+	}
+}
+
+// TestNormalizeContextWindow_RegexFallback_FutureOpus5 (AC-2b): an unknown
+// future model with [1m] suffix is caught by the regex fallback.
+func TestNormalizeContextWindow_RegexFallback_FutureOpus5(t *testing.T) {
+	cw, src := NormalizeContextWindow("claude-opus-5-0[1m]", 200000)
+	if cw != 1_000_000 {
+		t.Errorf("contextWindow = %d, want 1000000", cw)
+	}
+	if src != "model_corrected_regex" {
+		t.Errorf("source = %q, want %q", src, "model_corrected_regex")
+	}
+}
+
+// TestNormalizeContextWindow_RegexFallback_Future200k (AC-2c): unknown future
+// model with [200k] suffix is caught by the symmetric regex.
+func TestNormalizeContextWindow_RegexFallback_Future200k(t *testing.T) {
+	cw, src := NormalizeContextWindow("claude-future-model[200k]", 0)
+	if cw != 200_000 {
+		t.Errorf("contextWindow = %d, want 200000", cw)
+	}
+	if src != "model_corrected_regex" {
+		t.Errorf("source = %q, want %q", src, "model_corrected_regex")
+	}
+}
+
+// TestKnownModelContextWindows_Coverage (AC-8): every model ID referenced by
+// config/defaults.yaml (model_execute, model_review, model_review_light,
+// diagnostic_model, rewrite_model, regen_model, diagnostic_model_escalation)
+// must be present in KnownModelContextWindows so override behavior is
+// well-defined when CLI reports stale values.
+func TestKnownModelContextWindows_Coverage(t *testing.T) {
+	required := []string{
+		"claude-opus-4-6",           // model_execute default
+		"claude-sonnet-4-6",         // model_review default + diagnostic_model_escalation[0]
+		"claude-haiku-4-5-20251001", // model_review_light default
+		"claude-haiku-4-5",          // diagnostic_model + rewrite_model defaults
+		"claude-opus-4-7",           // diagnostic_model_escalation[1] default
+	}
+	for _, m := range required {
+		t.Run(m, func(t *testing.T) {
+			cw, ok := KnownModelContextWindows[m]
+			if !ok {
+				t.Fatalf("KnownModelContextWindows[%q]: missing — every defaults.yaml model must be covered", m)
+			}
+			if cw <= 0 {
+				t.Errorf("KnownModelContextWindows[%q] = %d, want > 0", m, cw)
+			}
+		})
+	}
+}
+
+// TestEstimateMaxContextFill_OpusOneMillion_NotBlocking (AC-9): production
+// regression for Bug C-1 / Story 30-3 R-1 guard. Fixture mirrors the typical
+// [1m]-execute-session token volumes seen in 2026-04-27 smoke-test:
+// totalCumulative = 150_000, NumTurns = 5 → estimatedMax = 60_000.
+// With NormalizeContextWindow override 200_000 → 1_000_000:
+//
+//	fillPct = 60_000 / 1_000_000 * 100 = 6.0%   ← below HighFillPctThreshold
+//
+// Without override, fillPct would be 30.0% (still below 95% default but
+// above any sub-30% threshold operators might set, and on real production
+// session volumes the false-positive is even worse).
+func TestEstimateMaxContextFill_OpusOneMillion_NotBlocking(t *testing.T) {
+	metrics := &session.SessionMetrics{
+		ContextWindow:       200_000,
+		CacheReadTokens:     50_000,
+		CacheCreationTokens: 50_000,
+		InputTokens:         50_000,
+		NumTurns:            5,
+	}
+	got := EstimateMaxContextFill(metrics, DefaultContextWindow, "claude-opus-4-7[1m]")
+	want := 6.0
+	if math.Abs(got-want) > 0.001 {
+		t.Errorf("fillPct = %.3f, want %.3f (override missing — Bug C-1 regression)", got, want)
+	}
+	// Sanity: must not trip the typical R-1 guard threshold (95%) — and even
+	// at conservative threshold (e.g., 30%) override keeps clean review safe.
+	if got > 30.0 {
+		t.Errorf("fillPct = %.1f%% — R-1 guard would block clean verdict", got)
+	}
+}
+
+// TestEstimateMaxContextFill_BaseModel_BehaviorPreserved (AC-9b): the same
+// fixture with the BASE model id (no [1m]) computes against the genuine
+// 200K window — fillPct = 30.0%. Guards the "lookup must NOT override
+// base-model passthrough" invariant.
+func TestEstimateMaxContextFill_BaseModel_BehaviorPreserved(t *testing.T) {
+	metrics := &session.SessionMetrics{
+		ContextWindow:       200_000,
+		CacheReadTokens:     50_000,
+		CacheCreationTokens: 50_000,
+		InputTokens:         50_000,
+		NumTurns:            5,
+	}
+	got := EstimateMaxContextFill(metrics, DefaultContextWindow, "claude-opus-4-7")
+	want := 30.0
+	if math.Abs(got-want) > 0.001 {
+		t.Errorf("fillPct = %.3f, want %.3f (base model behavior changed)", got, want)
+	}
 }

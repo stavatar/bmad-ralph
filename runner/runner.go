@@ -359,7 +359,7 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 	// (runner.go logging path); the formula is idempotent (pure function over
 	// SessionMetrics + ContextWindow), so duplicate compute is safe.
 	if outcome.Clean && outcome.SessionMetrics != nil && rc.Cfg.HighFillPctThreshold > 0 {
-		fillPct := EstimateMaxContextFill(outcome.SessionMetrics, DefaultContextWindow)
+		fillPct := EstimateMaxContextFill(outcome.SessionMetrics, DefaultContextWindow, rc.Cfg.ModelReview)
 		if fillPct > rc.Cfg.HighFillPctThreshold {
 			if rc.Logger != nil {
 				rc.Logger.Warn("high fill_pct on clean verdict — blocking acceptance",
@@ -1146,8 +1146,8 @@ func ResumeExtraction(ctx context.Context, cfg *config.Config, kw KnowledgeWrite
 
 	// BUG-11: merge resume session metrics into the current task
 	resumeCompactions := CountCompactions(resumeCounterPath)
-	resumeFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
-	logContextFill(logger, sr.Metrics, resumeFillPct, "resume")
+	resumeFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow, cfg.ModelExecute)
+	logContextFill(logger, sr.Metrics, resumeFillPct, "resume", cfg.ModelExecute)
 	LogContextWarnings(logger, resumeFillPct, resumeCompactions, cfg.MaxTurns, cfg.ContextWarnPct, cfg.ContextCriticalPct)
 	if mc != nil {
 		mc.RecordSession(sr.Metrics, cfg.ModelExecute, "resume", elapsed.Milliseconds(), resumeCompactions, resumeFillPct)
@@ -1874,8 +1874,8 @@ func (r *Runner) execute(ctx context.Context) error {
 								if sr.Metrics != nil {
 									sessionNumTurns = sr.Metrics.NumTurns
 								}
-								execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
-								logContextFill(log, sr.Metrics, execFillPct, "execute")
+								execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow, r.Cfg.ModelExecute)
+								logContextFill(log, sr.Metrics, execFillPct, "execute", r.Cfg.ModelExecute)
 								LogContextWarnings(log, execFillPct, execCompactions, r.Cfg.MaxTurns, r.Cfg.ContextWarnPct, r.Cfg.ContextCriticalPct)
 								if r.Metrics != nil {
 									resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
@@ -1971,8 +1971,8 @@ func (r *Runner) execute(ctx context.Context) error {
 							}
 						}
 
-						execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow)
-						logContextFill(log, sr.Metrics, execFillPct, "execute")
+						execFillPct := EstimateMaxContextFill(sr.Metrics, DefaultContextWindow, r.Cfg.ModelExecute)
+						logContextFill(log, sr.Metrics, execFillPct, "execute", r.Cfg.ModelExecute)
 						LogContextWarnings(log, execFillPct, execCompactions, r.Cfg.MaxTurns, r.Cfg.ContextWarnPct, r.Cfg.ContextCriticalPct)
 						if r.Metrics != nil {
 							resolved := r.Metrics.RecordSession(sr.Metrics, sr.Model, "execute", elapsed.Milliseconds(), execCompactions, execFillPct)
@@ -2432,8 +2432,8 @@ func (r *Runner) execute(ctx context.Context) error {
 			}
 
 			// AC5: record review session cost (tokens + model from RealReview)
-			reviewFillPct := EstimateMaxContextFill(rr.SessionMetrics, DefaultContextWindow)
-			logContextFill(log, rr.SessionMetrics, reviewFillPct, "review")
+			reviewFillPct := EstimateMaxContextFill(rr.SessionMetrics, DefaultContextWindow, r.Cfg.ModelReview)
+			logContextFill(log, rr.SessionMetrics, reviewFillPct, "review", r.Cfg.ModelReview)
 			LogContextWarnings(log, reviewFillPct, reviewCompactions, r.Cfg.MaxTurns, r.Cfg.ContextWarnPct, r.Cfg.ContextCriticalPct)
 			if r.Metrics != nil && rr.SessionMetrics != nil {
 				resolved := r.Metrics.RecordSession(rr.SessionMetrics, rr.Model, "review", reviewElapsed.Milliseconds(), reviewCompactions, reviewFillPct)
