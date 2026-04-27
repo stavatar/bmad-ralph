@@ -1,6 +1,6 @@
 # Эпик 31 — Diagnostic Memory & Re-invocation Design
 
-**Status:** Final v3.3 (после повторного ревью — устранены 3 NEW findings из v3.2 patch'а)
+**Status:** Final v3.4 (финальная итерация — закрыты 3 MEDIUM + 3 LOW translation gaps из третьего ревью)
 **Author:** Степан + Claude (team-lead)
 **Date:** 2026-04-27
 **Prior versions:**
@@ -10,6 +10,7 @@
 - v3.1 — добавлена прогрессивная эскалация модели диагностики (Haiku → Sonnet → Opus) на повторных попытках
 - v3.2 — устранены 4 CRITICAL findings из ревью: убран несуществующий `escalationDecompose`, counter-инкремент расширен на 4 callsite через helper `applyRecoveryReset`, добавлен `stepName` параметр в `runDiagnosticAndRoute` для telemetry symmetry, добавлена migration для in-flight runs в `LoadEscalationState`
 - v3.3 — устранены 3 NEW findings из re-review v3.2: helper signature расширена `taskText` параметром (поле `CurrentTaskText` имеет `json:"-"` и теряется при crash-recovery); `EscalationStep.Verdict` несуществующее поле заменено на `Action: "diagnostic", Result: <verdict>`; migration condition заменена с `RecoveryAttempts==0 && DiagnosticDone` на надёжный `StateVersion==0` sentinel (избегает false-positive после legitimate retry/continue verdict'а); placeholder syntax унифицирован между Stories 31-2 и 31-4 (existing diagnostic.md использует hybrid: `{{- if .HasX }}` для conditionals + `__PLACEHOLDER__` для content)
+- v3.4 — финальная итерация после третьего ревью: закрыты 3 MEDIUM + 3 LOW translation gaps. Sentinel `<unknown>` явно ставится в `runDiagnosticAndRoute` helper до `RunDiagnostic` (симметрия EXHAUSTED+STUCK путей); FILTER_TO_ZERO regression-AC добавлена; T-task на модификацию existing `persistEscalation` явно прописан; placeholder `__LAST_DIAGNOSTIC_VERDICT__` слит в `__LAST_VERDICT__` (DRY, переиспользование Story 31-2 placeholder'а); Story 31-2 T13 ownership clarification (где populate params в зависимости от merge order)
 
 ---
 
@@ -777,6 +778,38 @@ FILTER_TO_ZERO chains pre-v3.2 не имели counter-инкремента → 
 ### Verdict после v3.3 patch
 
 Все 4 CRITICAL + 8 HIGH из v3.1 + 3 NEW из re-review v3.2 закрыты. Helper API корректен (taskText параметр), telemetry symmetry использует existing struct fields, migration через надёжный StateVersion sentinel, prompt rendering pipeline унифицирован. Дизайн готов к запуску agent-teams pipeline.
+
+---
+
+## v3.4 Patch summary (финальная итерация после третьего ревью)
+
+Третий ревью подтвердил **0 CRITICAL + 0 HIGH** (тренд блокирующих findings: 12 → 3 → 0, экспоненциальная сходимость). Найдены 3 MEDIUM + 3 LOW translation/spec gaps — closing для финализации.
+
+### MEDIUM findings закрыты
+
+- **MEDIUM #1 — sentinel placement без явного AC:** Story 31-3 AC-1.5 фиксирует что sentinel `<unknown>` подставляется в `runDiagnosticAndRoute` helper'е **до** `RunDiagnostic`, симметрично для `stepName="EXHAUSTED_DIAGNOSTIC"` и `stepName="STUCK_DIAGNOSTIC"`. AC-1.6 — соответствующий тест.
+- **MEDIUM #2 — FILTER_TO_ZERO regression-AC:** Story 31-1 AC-22.6 явно фиксирует что existing `TestExecute_FilterToZero_*`/`TestRunner_FilterToZero_*` тесты PASS либо адаптированы под новую economic-budget семантику.
+
+### LOW findings закрыты
+
+- **LOW #3 — T-task на модификацию `persistEscalation`:** Story 31-1 T8 явно фиксирует «Модифицировать `persistEscalation`: устанавливать `taskEsc.StateVersion = CurrentEscalationStateVersion` перед save».
+- **LOW #4 — placeholder unification:** `__LAST_DIAGNOSTIC_VERDICT__` (Story 31-4) слит в `__LAST_VERDICT__` (Story 31-2) — единое имя, единый replace в template-replacement map. DRY + no prefix-overlap risk.
+- **LOW #5 — Story 31-2 T13 ownership ambiguity:** T13 явно описывает зависимость от merge order — populate в `runDiagnosticAndRoute` если Story 31-3 уже merged, иначе в `handleExhausted`.
+- **LOW #6 (placeholder dual mapping test):** N/A после LOW #4 unification — два placeholder'а слиты в один.
+
+### Verdict после v3.4 patch
+
+**APPROVE.** 4 CRITICAL + 8 HIGH (v3.1) + 3 NEW (v3.2) + 6 translation gaps (v3.3) — все закрыты. Дизайн концептуально и спецификационно готов к запуску agent-teams pipeline. Тренд итераций (12 → 3 → 0 → 0 blocking) подтверждает сходимость без архитектурного refactor'а.
+
+**Phase ordering (final):**
+1. Phase 1 — Story 31-1 (foundation, ~2ч)
+2. Phase 2 — Story 31-3 (STUCK symmetric, ~2ч; параллельно с 31-2 разрешено)
+3. Phase 3 — Story 31-2 (rich context + heuristics, ~2ч)
+4. Phase 4 — Story 31-4 (model escalation, ~1.5ч)
+
+**Total:** ~7.5 часов работы команды.
+
+**Iterations cost:** ~3-4 часа дизайн-итераций (3 ревью + 4 patches) — оправдано избеганием 30+ часов реализационных переоткрытий.
 
 **После Эпика 31** ralph сам разберётся с задачей `app.ts`:
 1. Перезапуск ralph

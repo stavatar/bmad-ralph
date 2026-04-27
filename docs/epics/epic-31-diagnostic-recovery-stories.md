@@ -1,6 +1,6 @@
 # Epic 31 — Diagnostic Memory & Re-invocation
 
-**Status:** drafted (v3.3 — после повторного ревью: устранены 3 NEW findings из v3.2 patch'а)
+**Status:** drafted (v3.4 — финальная итерация: 3 MEDIUM + 3 LOW translation gaps закрыты)
 **Author:** Степан
 **Date:** 2026-04-27
 **Priority:** HIGH
@@ -235,20 +235,23 @@ if loaded.StateVersion == 0 {
 
 **AC-22.5:** `TestPersistEscalation_AlwaysSetsStateVersion` — `persistEscalation` устанавливает `StateVersion=CurrentEscalationStateVersion=1` независимо от исходного значения `taskEsc.StateVersion`. Verify через round-trip: persist → load → `StateVersion==1`.
 
+**AC-22.6 (regression for FILTER_TO_ZERO breaking change, MEDIUM #2 v3.4 fix):** существующие тесты на FILTER_TO_ZERO behavior (`TestExecute_FilterToZero_*` и `TestRunner_FilterToZero_*` если присутствуют) **PASS либо адаптированы** под новую семантику economic budget. До v3.2 patch'а ветка не инкрементировала `RecoveryAttempts`; теоретически могла rewrite'ить ad infinitum. После — counter растёт через `applyRecoveryReset`, и тесты могущие assert'ить unbounded chains должны быть переписаны на bounded behavior (≤ MaxRecoveryAttempts). Если существующих тестов на unbounded поведение нет — AC-22.6 фиксирует «no regression» через verify все existing FilterToZero тесты PASS.
+
 **AC-23:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
 
 #### Tasks / Subtasks
 
 - [ ] **T1:** Прочитать существующий `TaskEscalation` struct + `LoadEscalationState`/`persistEscalation` для понимания JSON-encoding pattern.
-- [ ] **T2:** Добавить 3 новых поля в `TaskEscalation`.
+- [ ] **T2:** Добавить 4 новых поля в `TaskEscalation` (`StateVersion`, `RecoveryAttempts`, `LastDiagnosticVerdict`, `LastDiagnosticReason`) + const `CurrentEscalationStateVersion = 1`.
 - [ ] **T3:** Добавить `MaxRecoveryAttempts` в `config.Config` + `DefaultMaxRecoveryAttempts` + Validate.
 - [ ] **T4:** `defaults.yaml` — новый key.
-- [ ] **T5:** Реализовать helper `applyRecoveryReset` в `runner/escalation.go`.
+- [ ] **T5:** Реализовать helper `applyRecoveryReset(taskEsc, taskText, verdict, reason)` в `runner/escalation.go`.
 - [ ] **T6:** Найти **все 4 callsite** Execute loop где возвращается `escalationRewrite`/`escalationEpicRegen` (EXHAUSTED, SPINNING, HIGH_FILL_PCT, FILTER_TO_ZERO) — каждый вызвать `applyRecoveryReset`.
-- [ ] **T7:** Migration логика в `LoadEscalationState` — при load старого формата сбрасывать `DiagnosticDone`.
-- [ ] **T8:** `handleExhausted` — economic guard в начале функции.
-- [ ] **T9:** Тесты AC-10..AC-22 (~13 unit тестов, включая по одному на каждый callsite + migration tests).
-- [ ] **T10:** `go build/vet/test` зелёные.
+- [ ] **T7:** Migration логика в `LoadEscalationState` — при `StateVersion==0` сбрасывать `DiagnosticDone` + bump StateVersion.
+- [ ] **T8:** **Модифицировать `persistEscalation`** (existing функция, `runner.go:953` или escalation.go locality) — устанавливать `taskEsc.StateVersion = CurrentEscalationStateVersion` перед save (LOW #3 v3.4: явный T-task на mutation existing функции).
+- [ ] **T9:** `handleExhausted` — economic guard в начале функции.
+- [ ] **T10:** Тесты AC-10..AC-22.6 (~14 unit тестов, включая по одному на каждый callsite + migration tests + FilterToZero regression check).
+- [ ] **T11:** `go build/vet/test` зелёные.
 
 #### Dev Notes
 
@@ -402,7 +405,7 @@ REASON: <one-line concise reasoning for the chosen action>
 - [ ] **T10:** Изменить `## Output Format` — добавить `ANALYSIS:` line + объяснение «write before choosing ACTION».
 - [ ] **T11:** Добавить условные секции `## Previous Recovery Attempt`, `## Escalation History`, `## Recent Commits for This Task` (через `{{- if .HasX }}`).
 - [ ] **T12:** Расширить парсер `RunDiagnostic` для разбора `ANALYSIS:` (с backward compat).
-- [ ] **T13:** В `handleExhausted` — populate'ить params расширенными полями (после Story 31-1 fields доступны).
+- [ ] **T13:** Populate'ить params расширенными полями (`LastDiagnosticVerdict`, `LastDiagnosticReason`, `RecoveryAttempts`, `EscalationHistory[clamp]`, `RecentCommits`). **Локация:** если Story 31-3 уже merged до 31-2 (per Order of Implementation Phase 2 → Phase 3) — populate в `runDiagnosticAndRoute` helper'е; если 31-2 идёт раньше 31-3 — в `handleExhausted` напрямую (Story 31-3 потом extract'нет в helper). Конкретное место зависит от actual merge order на момент start'а 31-2 — team-lead определяет.
 - [ ] **T14:** Тесты AC-15..AC-24 (~10 unit тестов + 1 git integration test).
 - [ ] **T15:** `go build/vet/test` зелёные.
 
@@ -439,6 +442,19 @@ So that STUCK recovery has the same convergence guarantee and benefits from rich
 #### Acceptance Criteria
 
 **AC-1:** Новый приватный helper `(r *Runner) runDiagnosticAndRoute(ctx, taskEsc, stepName string) (escalationAction, error)` в `runner/escalation.go`. Параметр `stepName` — идентификатор пути откуда helper вызван (`"EXHAUSTED_DIAGNOSTIC"` или `"STUCK_DIAGNOSTIC"`); используется для append записи в `taskEsc.EscalationHistory` **до** возврата action'а. Используются existing поля `EscalationStep` (`escalation.go:117-121` — `StepName string`, `Action string`, `Result string`) — пишем как `EscalationStep{StepName: stepName, Action: "diagnostic", Result: result.Action}` (где `Result` хранит выбранный verdict). Содержит логику: append EscalationHistory entry → gather context (Story 31-2 fields) → RunDiagnostic → switch на 6 verdict'ов → escalationHalt fallback.
+
+**AC-1.5 (sentinel placement, MEDIUM #1 v3.4 fix):** `runDiagnosticAndRoute` подставляет sentinel значение `"<unknown>"` в `params.LastDiagnosticVerdict` **до** вызова `RunDiagnostic`, **только** если `IsEscalatedTier==true && taskEsc.LastDiagnosticVerdict==""`:
+```go
+params.LastDiagnosticVerdict = taskEsc.LastDiagnosticVerdict
+params.IsEscalatedTier = taskEsc.RecoveryAttempts >= 1
+if params.IsEscalatedTier && params.LastDiagnosticVerdict == "" {
+    params.LastDiagnosticVerdict = "<unknown>"  // защита от render с пустым placeholder'ом
+}
+```
+
+Sentinel ставится **в helper'е, не в `handleExhausted`** — это гарантирует симметрию для обоих путей вызова (`stepName="EXHAUSTED_DIAGNOSTIC"` и `stepName="STUCK_DIAGNOSTIC"`). Без этого STUCK путь обходил бы sentinel и render падал на пустом placeholder'е.
+
+**AC-1.6:** `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` — `taskEsc.RecoveryAttempts=1, LastDiagnosticVerdict=""`, helper вызван с `stepName="STUCK_DIAGNOSTIC"` → params, переданные в RunDiagnostic, содержат `LastDiagnosticVerdict="<unknown>"`. Симметричный AC для EXHAUSTED пути в Story 31-4 AC-14 (`TestPrompt_Diagnostic_TierSection_EmptyVerdict_FallbackRendered`).
 
 **AC-2:** Существующий `handleExhausted` (`escalation.go:552`) переписан для использования `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")` (DRY-фикс — извлечение общей логики из `handleExhausted` body).
 
@@ -588,8 +604,8 @@ PreviousModel    string  // имя предыдущей модели (e.g. "clau
 ## Diagnostic Tier
 
 This is an **escalated diagnostic** (__MODEL_NAME__) — previous diagnostic
-on __PREVIOUS_MODEL__ chose `__LAST_DIAGNOSTIC_VERDICT__` and that did not
-resolve the issue.
+on __PREVIOUS_MODEL__ chose `__LAST_VERDICT__` and that did not resolve
+the issue.
 
 Apply your stronger reasoning capabilities to **critically re-examine** the
 prior analysis. Don't anchor on the previous verdict — verify whether the
@@ -602,11 +618,9 @@ reasoning**, not new information.
 {{- end }}
 ```
 
-**Placeholder mapping (NEW #5 v3.3 fix):** `__MODEL_NAME__` → `params.ModelName`, `__PREVIOUS_MODEL__` → `params.PreviousModel`, `__LAST_DIAGNOSTIC_VERDICT__` → `params.LastDiagnosticVerdict` (полное имя, согласовано с Story 31-2 placeholder'ами `__LAST_VERDICT__` для Previous Recovery секции — обе секции используют **тот же** field, разные placeholder'ы из читаемости). Унификация с existing `diagnostic.md` pipeline (template для conditionals + placeholders для content) — обсуждалось в re-review NEW #5.
+**Placeholder mapping (NEW #5 v3.3 + LOW #4 v3.4 unification):** `__MODEL_NAME__` → `params.ModelName`, `__PREVIOUS_MODEL__` → `params.PreviousModel`, `__LAST_VERDICT__` → `params.LastDiagnosticVerdict`. Story 31-4 **переиспользует** placeholder `__LAST_VERDICT__` из Story 31-2 (Previous Recovery section) — единое имя в template, единый replace в map (DRY, no prefix-overlap risk). Replace в map устанавливается **один раз** в `RunDiagnostic`, обе секции (Previous Recovery в Story 31-2 + Diagnostic Tier в Story 31-4) автоматически получают значение.
 
-**Замечание про placeholder naming:** Story 31-2 AC-3 уже декларирует `__LAST_VERDICT__` для секции Previous Recovery. Story 31-4 использует `__LAST_DIAGNOSTIC_VERDICT__` (более длинное имя для disambiguation в Diagnostic Tier секции, где нужно подчеркнуть что это именно diagnostic verdict). Оба placeholder'а маппят на `params.LastDiagnosticVerdict` — разные имена в template, один источник.
-
-**Fallback при пустом `LastDiagnosticVerdict`:** если `IsEscalatedTier=true` (counter ≥ 1) но `LastDiagnosticVerdict==""` (corner-case: первая diagnostic упала с error и не была persist'нута), `handleExhausted`/helper подставляют sentinel значение `"<unknown>"` в `params.LastDiagnosticVerdict` перед render — секция остаётся читаемой («chose `<unknown>`»), placeholder заменяется без панcicования.
+**Fallback при пустом `LastDiagnosticVerdict`:** см. Story 31-3 AC-1.5 (sentinel подставляется в `runDiagnosticAndRoute` до `RunDiagnostic`, симметрично для EXHAUSTED и STUCK путей).
 
 **AC-8:** Backward compat — если `DiagnosticModelEscalation: []` (пустой массив), `DiagnosticModelForAttempt` возвращает `cfg.DiagnosticModel` для любого attempt'а; `IsEscalatedTier=false` всегда; секция `## Diagnostic Tier` не рендерится.
 
