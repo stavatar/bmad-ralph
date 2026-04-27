@@ -1,6 +1,6 @@
 # Epic 31 — Diagnostic Memory & Re-invocation
 
-**Status:** drafted (v3.1 — фактический контекст + diagnostic heuristics + эскалация модели диагностики)
+**Status:** drafted (v3.2 — после критического ревью: устранены 4 CRITICAL + 8 HIGH findings)
 **Author:** Степан
 **Date:** 2026-04-27
 **Priority:** HIGH
@@ -67,18 +67,23 @@
 
 ```
 Level 0 (foundation):
-  31-1 (counter + reset)  ←── independent, прокидывает поля для 31-2/31-3/31-4
+  31-1 (counter + reset + migration)  ←── independent
 
-Level 1 (extensions, параллельно):
-  31-2 (rich context + heuristics)  ←── depends on 31-1 (uses LastDiagnosticVerdict + RecoveryAttempts)
-  31-3 (STUCK symmetric)            ←── depends on 31-1 (uses RecoveryAttempts)
-  31-4 (model escalation)           ←── depends on 31-1 (uses RecoveryAttempts для выбора tier)
+Level 1 (parallel-safe):
+  31-3 (STUCK symmetric)              ←── depends on 31-1; работает только в escalation.go,
+                                          может идти параллельно с 31-2
 
-Level 2 (integration, если 31-2 и 31-4 идут вместе):
-  31-2 + 31-4 — добавляют условную секцию `## Diagnostic Tier` в промпт когда escalated
+Level 2 (sequential — конфликт по prompts/diagnostic.md и DiagnosticParams):
+  31-2 (rich context + heuristics)    ←── depends on 31-1
+  31-4 (model escalation)             ←── depends on 31-1 + 31-2 (общая секция в diagnostic.md)
 ```
 
-Stories 31-2, 31-3 и 31-4 могут реализовываться параллельно после 31-1 merge. Если 31-2 и 31-4 в одном спринте — последний merger добавляет условную секцию `## Diagnostic Tier` в `prompts/diagnostic.md`.
+**Sequential constraint (HIGH #5 v3.2 fix per memory rule `feedback_atomic_commits_per_story`):** Stories 31-2 и 31-4 редактируют **одни и те же** файлы (`runner/prompts/diagnostic.md`, `DiagnosticParams` struct, `RunDiagnostic` parser). Параллельная разработка → merge-конфликт ИЛИ broken-on-checkout commit (retro Эпика 29+30 — commit 1766261). 31-3 затрагивает только `escalation.go` и Execute STUCK ветку — не пересекается с 31-2/31-4.
+
+**Допустимый порядок merge:**
+- 31-1 → 31-3 (параллельно с 31-2) → 31-2 → 31-4
+- 31-1 → 31-2 → 31-3 (параллельно с 31-4) → 31-4
+- 31-1 → 31-2 → 31-4 (последовательно) → 31-3
 
 **Параллельность с другими эпиками:** Эпик 31 не пересекается с Эпиками 28-30 по ключевым файлам, может идти после их merge'а.
 
@@ -114,28 +119,51 @@ LastDiagnosticReason    string `json:"last_diagnostic_reason"`
 
 **AC-4:** `LoadEscalationState` корректно восстанавливает новые поля. Старый state.json без новых полей → zero-value defaults (`RecoveryAttempts=0`, `LastDiagnosticVerdict=""`, `LastDiagnosticReason=""`).
 
-**AC-5:** Execute loop EXHAUSTED ветка (`runner.go:~2208`) при `escalationRewrite`:
+**AC-5:** Новый helper `(r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, verdict string, reason string)` в `runner/escalation.go`:
+```go
+// applyRecoveryReset инкрементирует RecoveryAttempts, сохраняет verdict как
+// LastDiagnosticVerdict, сбрасывает DiagnosticDone для повторной диагностики
+// на следующем исчерпании. Persists state.
+//
+// Вызывается во всех 4 callsites Execute loop: EXHAUSTED, SPINNING,
+// HIGH_FILL_PCT, FILTER_TO_ZERO — везде где escalationRewrite/EpicRegen
+// возвращён из соответствующего handle*-функции.
+//
+// НЕ инкрементирует counter для escalationRetry/Continue (контекст не изменился)
+// и для escalationDecompose (родительская задача исчезает, см. Dev Notes).
+func (r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, verdict string, reason string) {
+    taskEsc.DiagnosticDone = false
+    taskEsc.RecoveryAttempts++
+    taskEsc.LastDiagnosticVerdict = verdict
+    taskEsc.LastDiagnosticReason  = reason
+    r.persistEscalation(TaskHash(taskEsc.CurrentTaskText), taskEsc)
+}
+```
+
+**AC-6:** Helper `applyRecoveryReset` вызывается в **четырёх** Execute loop callsite — для каждого `escalationRewrite` И `escalationEpicRegen` исхода:
+1. **EXHAUSTED** (`runner.go:~2208`) — после `handleExhausted` returns `escalationRewrite`/`escalationEpicRegen`
+2. **SPINNING** (`runner.go:~3037`) — после `handleSpinning` returns `escalationRewrite`/`escalationEpicRegen`
+3. **HIGH_FILL_PCT** (`runner.go:~2510`) — после `handleHighFillPct` returns `escalationRewrite`/`escalationEpicRegen`
+4. **FILTER_TO_ZERO** (`runner.go:~2910`) — после `handleFilterToZero` returns `escalationRewrite`/`escalationEpicRegen`
+
+В каждом callsite — после получения `result` (с `Reason`) перед `continue`/`break` цикла:
 ```go
 case escalationRewrite:
     executeAttempts = 0
     consecutiveNoCommit = 0
     prevFindingsHash = ""
     hallucCount = 0
-    taskEsc.DiagnosticDone = false        // 31-1: следующее исчерпание вызовет диагностику
-    taskEsc.RecoveryAttempts++
-    taskEsc.LastDiagnosticVerdict = "rewrite"
-    taskEsc.LastDiagnosticReason  = result.Reason
-    r.persistEscalation(TaskHash(taskText), &taskEsc)
+    r.applyRecoveryReset(&taskEsc, "rewrite", result.Reason)
     continue
 ```
 
-**AC-6:** Execute loop симметрично после `escalationEpicRegen` — `LastDiagnosticVerdict="epic_regen"`.
+(Для `escalationEpicRegen` — `verdict="epic_regen"` плюс epic-level state reset как и раньше.)
 
-**AC-7:** Execute loop симметрично после `escalationDecompose` — `LastDiagnosticVerdict="decompose"` (родительская задача получает counter increment перед split на subtasks).
+**AC-7:** Execute loop **НЕ инкрементирует** RecoveryAttempts для:
+- `escalationRetry` / `escalationContinue` — контекст не изменился
+- `escalationDecompose` — родительская задача физически заменяется subtasks через `InsertSubtasks`, и `state.json[parent_hash]` больше не используется. Counter для subtasks начинается с zero-value (новый task hash). Convergence для decompose-цепочек гарантируется existing `MaxDecomposeDepth`, не `MaxRecoveryAttempts`.
 
-**AC-8:** Execute loop **НЕ сбрасывает** флаг после `escalationRetry` / `escalationContinue` — контекст не изменился.
-
-**AC-9:** `handleExhausted` (`escalation.go:552`) economic guard в самом начале функции:
+**AC-8:** `handleExhausted` (`escalation.go:552`) economic guard в самом начале функции:
 ```go
 if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
     log.Warn("[escalation] max recovery attempts reached, halting for human review",
@@ -147,23 +175,47 @@ if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
 
 **Принципиальное замечание:** этот guard — **бюджетный лимит**, не правило выбора verdict'а. Haiku свободна выбрать **любой** verdict (включая повторение `rewrite` если она обоснованно считает что нужен ещё один rewrite на другой части проблемы), пока бюджет не исчерпан.
 
-**AC-10:** `TestExecute_DiagnosticDoneReset_AfterRewrite` — после `escalationRewrite`: `taskEsc.DiagnosticDone == false`, `RecoveryAttempts == 1`, `LastDiagnosticVerdict == "rewrite"`.
+**AC-9 (migration):** `LoadEscalationState` обнаруживает старый формат state.json (где `RecoveryAttempts` отсутствует или равен 0 zero-value) и **принудительно** сбрасывает `DiagnosticDone=false`. Логика:
+```go
+if loaded.RecoveryAttempts == 0 && loaded.DiagnosticDone {
+    // Backward compat: pre-v3.2 state с DiagnosticDone=true никогда не
+    // сбрасывал флаг. После апдейта старые tasks должны получить шанс
+    // на повторную диагностику.
+    log.Info("[escalation] migrating old state — resetting DiagnosticDone for in-flight task",
+        "task_hash", hash)
+    loaded.DiagnosticDone = false
+}
+```
 
-**AC-11:** `TestExecute_DiagnosticDoneReset_AfterEpicRegen` — аналогично с `"epic_regen"`.
+**Почему migration:** пользователь обновляет ralph во время recovery loop'а. Старый state.json содержит `DiagnosticDone=true`. Без migration — следующее исчерпание не вызовет диагностику, baseline-баг (N1) не закрыт для in-flight runs.
 
-**AC-12:** `TestExecute_DiagnosticDoneReset_AfterDecompose` — аналогично с `"decompose"`.
+**AC-10:** `TestExecute_DiagnosticDoneReset_AfterRewrite_FromExhausted` — после `escalationRewrite` из EXHAUSTED ветки: `taskEsc.DiagnosticDone == false`, `RecoveryAttempts == 1`, `LastDiagnosticVerdict == "rewrite"`.
 
-**AC-13:** `TestExecute_DiagnosticDoneNotReset_AfterRetry` — после `escalationRetry`: `DiagnosticDone == true`, `RecoveryAttempts == 0`.
+**AC-11:** `TestExecute_DiagnosticDoneReset_AfterEpicRegen_FromExhausted` — аналогично с `"epic_regen"`.
 
-**AC-14:** `TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt` — при `RecoveryAttempts >= 3`, `RunDiagnostic` НЕ вызывается, return `escalationHalt`.
+**AC-12:** `TestExecute_DiagnosticDoneReset_AfterRewrite_FromSpinning` — задача ушла через SPINNING → `handleSpinning` returned `escalationRewrite` → `applyRecoveryReset` вызывается → counter == 1.
 
-**AC-15:** `TestConfig_Defaults_MaxRecoveryAttempts` — default 3.
+**AC-13:** `TestExecute_DiagnosticDoneReset_AfterRewrite_FromFilterToZero` — аналогично из FILTER_TO_ZERO ветки.
 
-**AC-16:** `TestConfig_Validate_MaxRecoveryAttemptsLimits` — табличный (-1 invalid, 0 invalid, 1 valid, 3 valid, 10 valid, 11 invalid).
+**AC-14:** `TestExecute_DiagnosticDoneReset_AfterRewrite_FromHighFillPct` — аналогично из HIGH_FILL_PCT ветки.
 
-**AC-17:** `TestLoadEscalationState_OldFormat_ZeroValueDefaults` — старый state.json без новых полей → корректный load с zero-value.
+**AC-15:** `TestExecute_DiagnosticDoneNotReset_AfterRetry` — после `escalationRetry`: `DiagnosticDone == true` (не сбрасывается), `RecoveryAttempts == 0`.
 
-**AC-18:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
+**AC-16:** `TestExecute_DiagnosticDoneNotReset_AfterDecompose` — `handleDecompose` возвращает `escalationRetry` (decompose не обрабатывается в Execute switch на counter-уровне); `RecoveryAttempts` родителя остаётся `0`, subtasks начинают с `RecoveryAttempts=0` (новые hash'и).
+
+**AC-17:** `TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt` — при `RecoveryAttempts >= 3`, `RunDiagnostic` НЕ вызывается, return `escalationHalt`.
+
+**AC-18:** `TestConfig_Defaults_MaxRecoveryAttempts` — default 3.
+
+**AC-19:** `TestConfig_Validate_MaxRecoveryAttemptsLimits` — табличный (-1 invalid, 0 invalid, 1 valid, 3 valid, 10 valid, 11 invalid).
+
+**AC-20:** `TestLoadEscalationState_OldFormat_ZeroValueDefaults` — старый state.json без новых полей → корректный load с zero-value.
+
+**AC-21 (migration test):** `TestLoadEscalationState_OldFormat_DiagnosticDoneTrue_ResetToFalse` — load state.json с `{"diagnostic_done": true, "recovery_attempts": 0}` (zero-value indicator старого формата) → after load `DiagnosticDone==false`. Лог содержит `migrating old state`.
+
+**AC-22:** `TestLoadEscalationState_NewFormat_DiagnosticDoneTrue_Preserved` — load state.json с `{"diagnostic_done": true, "recovery_attempts": 2}` (явный non-zero — current format) → after load `DiagnosticDone==true` (НЕ сбрасывается).
+
+**AC-23:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
 
 #### Tasks / Subtasks
 
@@ -171,21 +223,29 @@ if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
 - [ ] **T2:** Добавить 3 новых поля в `TaskEscalation`.
 - [ ] **T3:** Добавить `MaxRecoveryAttempts` в `config.Config` + `DefaultMaxRecoveryAttempts` + Validate.
 - [ ] **T4:** `defaults.yaml` — новый key.
-- [ ] **T5:** Execute loop — изменить switch для `escalationRewrite`/`escalationEpicRegen`/`escalationDecompose` (3 case'а с counter increment + reset DiagnosticDone + persistEscalation).
-- [ ] **T6:** `handleExhausted` — economic guard в начале функции.
-- [ ] **T7:** Тесты AC-10..AC-17 (~8 unit тестов).
-- [ ] **T8:** `go build/vet/test` зелёные.
+- [ ] **T5:** Реализовать helper `applyRecoveryReset` в `runner/escalation.go`.
+- [ ] **T6:** Найти **все 4 callsite** Execute loop где возвращается `escalationRewrite`/`escalationEpicRegen` (EXHAUSTED, SPINNING, HIGH_FILL_PCT, FILTER_TO_ZERO) — каждый вызвать `applyRecoveryReset`.
+- [ ] **T7:** Migration логика в `LoadEscalationState` — при load старого формата сбрасывать `DiagnosticDone`.
+- [ ] **T8:** `handleExhausted` — economic guard в начале функции.
+- [ ] **T9:** Тесты AC-10..AC-22 (~13 unit тестов, включая по одному на каждый callsite + migration tests).
+- [ ] **T10:** `go build/vet/test` зелёные.
 
 #### Dev Notes
 
-**Production code change:** ~30-50 строк (config + struct field + Execute switch + handleExhausted guard).
-**Tests:** ~150-200 строк (8 unit тестов).
+**Production code change:** ~50-70 строк (config + struct field + helper + 4× callsite calls + migration + handleExhausted guard).
+**Tests:** ~250-300 строк (13 unit тестов).
 
 **Связь с AC-D5.1 (existing invariant):** `RecoveryAttempts` — task-level счётчик (per `TaskEscalation`). Не конфликтует с epic-level «unlimited regens» из D.5.1 — на каждой decompose'нутой подзадаче счётчик начинается с нуля (новый task hash, fresh state).
 
 **Реиспользование `escalationHalt`:** существующая константа (`escalation.go:112`) с handleHalt routing в `runner.go:1005` — НЕ создаём новую константу, переиспользуем семантику «halt run, call human».
 
 **Economic guard, не архитектурное правило:** guard в начале `handleExhausted` ограничивает **общее число recovery actions**, но не предписывает Haiku какой verdict выбрать. Это критическая часть философии v3.0 — конвергенция через бюджет, гибкость через свободу диагностики.
+
+**Decompose semantics (CRITICAL #1 v3.2):** `escalationDecompose` НЕ существует как Execute-loop verdict — `handleDecompose` обрабатывается ВНУТРИ `handleExhausted`/`handleSpinning` и возвращает `escalationRetry` после `InsertSubtasks`. Родительская задача физически заменяется subtasks (новые task hash'и) — `state.json[parent_hash]` мёртв. Counter для subtasks начинается с нуля, convergence гарантируется existing `MaxDecomposeDepth` (Story D.5). Этот выбор зафиксирован в AC-7 + AC-16.
+
+**Counter в 4 callsites (CRITICAL #2 v3.2):** retro Story D.3 («Enum switch completeness across ALL callsites») напоминает что enum-handling fixes должны быть симметричны. `escalationRewrite`/`escalationEpicRegen` могут вернуться из ЧЕТЫРЁХ обработчиков, не только `handleExhausted`. Helper `applyRecoveryReset` обеспечивает симметрию by construction — call site проще пропустить чем inline-копию.
+
+**Migration для in-flight runs (CRITICAL #4 v3.2):** пользователь обновляющий ralph во время recovery loop'а имеет в state.json `DiagnosticDone=true` от pre-v3.2 кода. Без migration логики (AC-9) — N1 баг (одноразовая диагностика) не закрыт для уже-запущенных задач.
 
 ---
 
@@ -219,21 +279,31 @@ RecentCommits           []string           // последние 3-5 commits с 
 
 **AC-3:** Новые placeholder'ы `__LAST_VERDICT__`, `__LAST_REASON__`, `__RECOVERY_ATTEMPTS__`, `__ESCALATION_HISTORY__`, `__RECENT_COMMITS__` в template-replacement map.
 
-**AC-4:** Новый Git API `Git.LogForTask(ctx, taskHash string, n int) ([]string, error)` — возвращает commit messages с tag `[task:hash]`, max N штук. Mock в `testutil`.
+**AC-4:** Новый Git API `Git.LogForTask(ctx, taskHash string, n int) ([]string, error)` — возвращает commit messages с тегом `[task:<TaskHash(text)>]` где `TaskHash` это existing `runner.TaskHash` функция (тот же формат что использует existing `r.Git.AutoCommit` и `EnsureTaskMarker` в `escalation.go:209-221`). Возвращает максимум N штук. Mock в `testutil`. **Integration assertion:** commit написанный через `r.Git.AutoCommit(ctx, hash)` затем читается `LogForTask(ctx, hash, 5)` — gating-тест на формат tag'а.
 
-**AC-5:** `handleExhausted` populate'ит params расширенными полями:
+**AC-5:** `handleExhausted` populate'ит params расширенными полями с **defensive copy** и **clamp** для slice'ов:
 ```go
 recentCommits, _ := r.Git.LogForTask(ctx, TaskHash(taskEsc.CurrentTaskText), 5)
+
+// Clamp + defensive copy для EscalationHistory (защита от panic + shared mutation)
+const maxHistoryInPrompt = 5
+historySlice := taskEsc.EscalationHistory
+if len(historySlice) > maxHistoryInPrompt {
+    historySlice = historySlice[len(historySlice)-maxHistoryInPrompt:]
+}
+historyCopy := append([]EscalationStep(nil), historySlice...)
 
 params := DiagnosticParams{
     ...existing fields...
     LastDiagnosticVerdict: taskEsc.LastDiagnosticVerdict,
     LastDiagnosticReason:  taskEsc.LastDiagnosticReason,
     RecoveryAttempts:      taskEsc.RecoveryAttempts,
-    EscalationHistory:     taskEsc.EscalationHistory[lastN:],
+    EscalationHistory:     historyCopy,        // последние ≤ 5 events, defensive copy
     RecentCommits:         recentCommits,
 }
 ```
+
+**Замечание о наполнении `EscalationHistory`:** уже накапливается existing escalation паттернами (SPINNING, FILTER_TO_ZERO, HIGH_FILL_PCT) через append'ы в `runner.go`. EXHAUSTED ветка добавит запись через `runDiagnosticAndRoute` (Story 31-3 AC-1 — append `EscalationStep{StepName: "EXHAUSTED_DIAGNOSTIC"}` внутри helper'а перед `RunDiagnostic`). На первом исчерпании задачи `EscalationHistory` может быть пустым → `HasEscalationHistory=false` → секция в промпте отсутствует — это OK.
 
 **AC-6 (anti-pattern guard):** `prompts/diagnostic.md` **НЕ содержит** строки `Mandatory progression rules` (substring count = 0). Это ключевая anti-rigidity проверка.
 
@@ -270,17 +340,25 @@ REASON: <one-line concise reasoning for the chosen action>
 
 **AC-18:** `TestPrompt_Diagnostic_NoFirstMatchWins` — substring count `first-match-wins` + `in order of priority` + `highest priority` = 0.
 
-**AC-19:** `TestPrompt_Diagnostic_HasHeuristicQuestions` — substring count `Diagnostic Heuristics` = 1, и количество пронумерованных вопросов («**1.**», «**2.**», «**3.**», «**4.**») в этой секции ≥ 4.
+**AC-19:** `TestPrompt_Diagnostic_HasHeuristicQuestions` — substring count `Diagnostic Heuristics` = 1, и количество пронумерованных вопросов («**1.**», «**2.**», «**3.**», «**4.**») **внутри секции `## Diagnostic Heuristics`** (от `## Diagnostic Heuristics` до следующего `##` заголовка) ≥ 4. Scoping предотвращает ложные совпадения с нумерацией в Output Format examples или других секциях.
 
 **AC-20:** `TestPrompt_Diagnostic_HasLevelTable` — substring'и `Реализация в коде`, `Описание задачи`, `План эпика`, `Размер задачи`, `Зависимость`, `Хаос ревью` присутствуют (count ≥ 6).
 
-**AC-21:** `TestPrompt_Diagnostic_HasAntiPatternSection` — substring `Anti-pattern` присутствует, substring `keyword-matching` или `НЕ используй` присутствует.
+**AC-21:** `TestPrompt_Diagnostic_HasAntiPatternSection` — substring `Anti-pattern` присутствует, substring `keyword-matching` или `НЕ используй` присутствует. Дополнительный guard: substring `already present` в Anti-pattern секции **отсутствует** (избегаем парадокса «учим не matchить keyword'ы — приводим keyword `already present` как пример»). Пример в секции должен быть абстрактным («text matching error string X»), не воспроизводить production-keyword'ы.
 
 **AC-22:** `TestRunDiagnostic_AnalysisFieldParsed` — ответ Haiku вида `ANALYSIS: ...\nACTION: rewrite\nREASON: ...` корректно парсится (Analysis, Action, Reason все заполнены).
 
-**AC-23:** `TestRunDiagnostic_OldFormat_BackwardCompat` — ответ без `ANALYSIS:` (старый формат `ACTION: ...\nREASON: ...`) парсится корректно (Analysis пустое, Action/Reason заполнены).
+**AC-23:** `TestRunDiagnostic_ParseFormats` — табличный тест парсера для **6** форматов:
+- `ANALYSIS: x\nACTION: rewrite\nREASON: y` — новый формат (canonical)
+- `ACTION: rewrite\nREASON: y` — старый формат (backward compat)
+- `ACTION: rewrite\nANALYSIS: x\nREASON: y` — порядок инвертирован (LLM может)
+- `ACTION:rewrite\nREASON:y` — без пробелов после двоеточия
+- `Action: Rewrite\nReason: y` — case-insensitive
+- `ANALYSIS: line1\nline2\nline3\nACTION: rewrite\nREASON: y` — multiline ANALYSIS
 
-**AC-24:** `TestGitClient_LogForTask_ReturnsTaggedCommits` — реальный git тест с фикстурой, 3 commits с тегом `[task:abc123]` → возвращает 3 messages.
+Парсер всегда возвращает корректные `Action`/`Reason`; `Analysis` заполнен где есть, иначе пуст. Не падает.
+
+**AC-24:** `TestGitClient_LogForTask_ReturnsTaggedCommits` — реальный git тест: фикстура — 3 commits с tag `[task:<hash>]` где `hash := TaskHash("test task")`, `LogForTask(ctx, hash, 5)` возвращает 3 messages в порядке от свежих к старым.
 
 **AC-25:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
 
@@ -334,9 +412,9 @@ So that STUCK recovery has the same convergence guarantee and benefits from rich
 
 #### Acceptance Criteria
 
-**AC-1:** Новый приватный helper `(r *Runner) runDiagnosticAndRoute(ctx, taskEsc) (escalationAction, error)` в `runner/escalation.go`. Содержит логику gather context + RunDiagnostic + switch на 6 verdict'ов + escalationHalt fallback.
+**AC-1:** Новый приватный helper `(r *Runner) runDiagnosticAndRoute(ctx, taskEsc, stepName string) (escalationAction, error)` в `runner/escalation.go`. Параметр `stepName` — идентификатор пути откуда helper вызван (`"EXHAUSTED_DIAGNOSTIC"` или `"STUCK_DIAGNOSTIC"`); используется для append `EscalationStep{StepName: stepName, Verdict: result.Action}` в `taskEsc.EscalationHistory` **до** возврата action'а. Содержит логику: append EscalationHistory entry → gather context (Story 31-2 fields) → RunDiagnostic → switch на 6 verdict'ов → escalationHalt fallback.
 
-**AC-2:** Существующий `handleExhausted` (`escalation.go:552`) переписан для использования `runDiagnosticAndRoute` (DRY-фикс — извлечение общей логики из `handleExhausted` body).
+**AC-2:** Существующий `handleExhausted` (`escalation.go:552`) переписан для использования `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")` (DRY-фикс — извлечение общей логики из `handleExhausted` body).
 
 **AC-3:** `handleStuck` (`escalation.go:475`) переписан:
 ```go
@@ -357,7 +435,7 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
     }
 
     // 31-3: после первой error-injection попытки → диагностика (симметрично EXHAUSTED).
-    return r.runDiagnosticAndRoute(ctx, taskEsc)
+    return r.runDiagnosticAndRoute(ctx, taskEsc, "STUCK_DIAGNOSTIC")
 }
 ```
 
@@ -365,25 +443,37 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 
 **AC-5:** Step 2 hardcoded escalation (`if taskEsc.ErrorInjectionRetries >= 2 { return r.handleRewrite(ctx, taskEsc) }`) **удалён** — routing через диагностику с памятью.
 
-**AC-6:** Поле `WasRewritten` остаётся в `TaskEscalation` (для логирования / тестов / backward compat), **НЕ используется в routing'е**. Doc-comment на поле обновлён: «Story 31-3: больше не используется в routing — оставлен для информационных логов».
+**AC-6:** Поле `WasRewritten` остаётся в `TaskEscalation` для информационного логирования и трассировки. Продолжает писаться в `handleRewrite` (как и сейчас). **НЕ используется в routing'е** ни в `handleStuck`, ни в `runDiagnosticAndRoute`. Doc-comment на поле обновлён:
+```go
+// WasRewritten — informational flag, set after handleRewrite succeeds.
+// Used in EscalationHistory dump for post-mortem analysis. Story 31-3:
+// no longer drives routing decisions (was M-2 fast-path before).
+WasRewritten bool `json:"was_rewritten"`
+```
 
-**AC-7:** `TestHandleStuck_AfterErrorInjection_CallsDiagnostic` — после `ErrorInjectionRetries >= 1`, диагностика вызывается через mock `RunDiagnosticFn`.
+**AC-7:** Lifecycle `ErrorInjectionRetries` остаётся неизменным после Stories 31-1..31-4: per-task accumulator, **не сбрасывается** при `escalationRewrite`/`escalationEpicRegen` (как и в pre-v3.2 коде). Doc-comment на поле обновлён с явным указанием что счётчик не сбрасывается между recovery actions.
 
-**AC-8:** `TestHandleStuck_NoMoreFastPathBypass` — задача с `WasRewritten=true` идёт через диагностику, **НЕ через `handleEpicRegen`** напрямую (поведение M-2 fast path удалено).
+**AC-8:** `TestHandleStuck_AfterErrorInjection_CallsDiagnostic` — после `ErrorInjectionRetries >= 1`, диагностика вызывается через mock `RunDiagnosticFn`; mock получает `stepName == "STUCK_DIAGNOSTIC"` (через `RunDiagnosticAndRouteFn` field или прямой spy).
 
-**AC-9:** `TestHandleStuck_MaxRecoveryReached_ReturnsHalt` — при `RecoveryAttempts >= 3`, helper НЕ вызывается, return `escalationHalt`.
+**AC-9:** `TestHandleStuck_NoMoreFastPathBypass` — задача с `WasRewritten=true` идёт через диагностику, **НЕ через `handleEpicRegen`** напрямую (поведение M-2 fast path удалено).
 
-**AC-10:** `TestRunDiagnosticAndRoute_AllSixVerdicts` — табличный тест для всех 6 verdict'ов (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test) — корректное routing на handle*-функции.
+**AC-10:** `TestHandleStuck_MaxRecoveryReached_ReturnsHalt` — при `RecoveryAttempts >= 3`, helper НЕ вызывается, return `escalationHalt`.
 
-**AC-11:** `TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose` — при `DiagnosticContinueCount >= 1` + verdict `continue` → fallback to `handleDecompose` (М-1 invariant сохранён).
+**AC-11 (telemetry symmetry, CRITICAL #3 v3.2):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath` — `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")` дополняет `taskEsc.EscalationHistory` записью с `StepName: "EXHAUSTED_DIAGNOSTIC"` и `Verdict: <returned-verdict>`.
 
-**AC-12:** `TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose` — RunDiagnostic returned error → default to `handleDecompose` (existing fallback из `handleExhausted` сохранён в helper).
+**AC-12 (telemetry symmetry):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath` — аналогично с `StepName: "STUCK_DIAGNOSTIC"`.
 
-**AC-13:** Regression — все существующие `TestHandleExhausted_*` тесты PASS (helper extraction не должно ломать existing behavior).
+**AC-13:** `TestRunDiagnosticAndRoute_AllSixVerdicts` — табличный тест для всех 6 verdict'ов (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test) — корректное routing на handle*-функции.
 
-**AC-14:** Regression — все существующие `TestHandleStuck_*` тесты PASS (с адаптацией под новое поведение Step 1 + диагностика после).
+**AC-14:** `TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose` — при `DiagnosticContinueCount >= 1` + verdict `continue` → fallback to `handleDecompose` (М-1 invariant сохранён).
 
-**AC-15:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
+**AC-15:** `TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose` — RunDiagnostic returned error → default to `handleDecompose` (existing fallback из `handleExhausted` сохранён в helper).
+
+**AC-16:** Regression — все существующие `TestHandleExhausted_*` тесты PASS (helper extraction не должно ломать existing behavior).
+
+**AC-17:** Regression — все существующие `TestHandleStuck_*` тесты PASS (с адаптацией под новое поведение Step 1 + диагностика после).
+
+**AC-18:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
 
 #### Tasks / Subtasks
 
@@ -440,7 +530,7 @@ diagnostic_model_escalation:
   - claude-opus-4-7     # 3-я попытка (RecoveryAttempts=2)
 ```
 
-**AC-2:** Validate range: `len(DiagnosticModelEscalation) <= MaxRecoveryAttempts` (массив не длиннее бюджета). Каждая строка непустая. Пустой массив — валидно (escalation отключена → backward compat).
+**AC-2:** Validate range: `len(DiagnosticModelEscalation) <= MaxRecoveryAttempts` (массив не длиннее бюджета). Каждая строка непустая. Пустой массив — валидно (escalation отключена → backward compat). Если `len(escalation) < MaxRecoveryAttempts - 1` — Validate **не fail'ит**, но логируется `log.Warn`: `escalation array shorter than recovery budget — late attempts will reuse base model`.
 
 **AC-3:** Новый helper `(cfg *Config) DiagnosticModelForAttempt(attempt int) string` в `config/config.go`:
 ```go
@@ -464,15 +554,16 @@ ModelName        string  // имя текущей модели (e.g. "claude-son
 PreviousModel    string  // имя предыдущей модели (e.g. "claude-haiku-4-5")
 ```
 
-**AC-7:** `prompts/diagnostic.md` содержит условную секцию (рендерится только при `IsEscalatedTier=true`):
+**AC-7:** `prompts/diagnostic.md` содержит условную секцию (рендерится только при `IsEscalatedTier=true`). Template использует **полные** имена полей `TemplateData`, синхронизированные с struct fields: `{{.ModelName}}`, `{{.PreviousModel}}`, `{{.LastDiagnosticVerdict}}` (НЕ сокращённое `{{.LastVerdict}}` — иначе `text/template` с `missingkey=error` panic'ит при render):
+
 ```markdown
 {{- if .IsEscalatedTier }}
 
 ## Diagnostic Tier
 
 This is an **escalated diagnostic** ({{.ModelName}}) — previous diagnostic
-on {{.PreviousModel}} chose `{{.LastVerdict}}` and that did not resolve the
-issue.
+on {{.PreviousModel}} chose `{{.LastDiagnosticVerdict}}` and that did not
+resolve the issue.
 
 Apply your stronger reasoning capabilities to **critically re-examine** the
 prior analysis. Don't anchor on the previous verdict — verify whether the
@@ -484,6 +575,8 @@ the same data the prior model received. Your edge here is **deeper causal
 reasoning**, not new information.
 {{- end }}
 ```
+
+**Fallback при пустом `LastDiagnosticVerdict`:** если `IsEscalatedTier=true` (counter ≥ 1) но `LastDiagnosticVerdict==""` (corner-case: первая diagnostic упала с error и не была persist'нута), `handleExhausted`/helper подставляют sentinel значение `"<unknown>"` в `params.LastDiagnosticVerdict` перед template render — секция остаётся читаемой («chose `<unknown>`»), template не панcicует.
 
 **AC-8:** Backward compat — если `DiagnosticModelEscalation: []` (пустой массив), `DiagnosticModelForAttempt` возвращает `cfg.DiagnosticModel` для любого attempt'а; `IsEscalatedTier=false` всегда; секция `## Diagnostic Tier` не рендерится.
 
@@ -502,19 +595,23 @@ reasoning**, not new information.
 - 4 elements (> MaxRecoveryAttempts=3) — invalid
 - empty string в array — invalid
 
-**AC-11:** `TestRunDiagnostic_FirstAttempt_UsesBaseModel` — `taskEsc.RecoveryAttempts=0` → session.Execute получает `--model claude-haiku-4-5` (через `ReadInvocationArgs` mock check).
+**AC-11:** Тесты model-selection используют **sentinel strings** (НЕ hardcoded production model names) per `test-mocks-infra.md` Story D.4 retro: `cfg.DiagnosticModel = "base-sentinel"`, `cfg.DiagnosticModelEscalation = []string{"tier1-sentinel", "tier2-sentinel"}`. Тесты:
+- `TestRunDiagnostic_FirstAttempt_UsesBaseModel` — `RecoveryAttempts=0` → `ReadInvocationArgs` содержит `--model base-sentinel`, НЕ содержит `tier1-sentinel`/`tier2-sentinel`.
+- `TestRunDiagnostic_SecondAttempt_UsesTier1` — `RecoveryAttempts=1` → `--model tier1-sentinel`, НЕ содержит base/tier2.
+- `TestRunDiagnostic_ThirdAttempt_UsesTier2` — `RecoveryAttempts=2` → `--model tier2-sentinel`.
+- `TestRunDiagnostic_BeyondArrayLength_FallsBackToBase` — `RecoveryAttempts=3` (за пределами array) → `--model base-sentinel`.
 
-**AC-12:** `TestRunDiagnostic_SecondAttempt_UsesSonnet` — `taskEsc.RecoveryAttempts=1` → session.Execute получает `--model claude-sonnet-4-6`.
+**AC-12:** `TestPrompt_Diagnostic_TierSection_FirstAttempt_Absent` — `IsEscalatedTier=false` → секция `## Diagnostic Tier` отсутствует в rendered prompt.
 
-**AC-13:** `TestRunDiagnostic_ThirdAttempt_UsesOpus` — `taskEsc.RecoveryAttempts=2` → session.Execute получает `--model claude-opus-4-7`.
+**AC-13:** `TestPrompt_Diagnostic_TierSection_EscalatedAttempt_Present` — `IsEscalatedTier=true`, sentinel `ModelName="tier1-sentinel"`, `PreviousModel="base-sentinel"`, `LastDiagnosticVerdict="rewrite"` → секция присутствует, содержит подстроки `critically re-examine`, `Don't anchor`, `tier1-sentinel`, `base-sentinel`, `` `rewrite` ``.
 
-**AC-14:** `TestPrompt_Diagnostic_TierSection_FirstAttempt_Absent` — `IsEscalatedTier=false` → секция `## Diagnostic Tier` отсутствует в rendered prompt.
+**AC-14:** `TestPrompt_Diagnostic_TierSection_EmptyVerdict_FallbackRendered` — `IsEscalatedTier=true`, `LastDiagnosticVerdict=""` → handler передаёт `<unknown>` в template; render не падает, в выводе подстрока `chose `<unknown>``.
 
-**AC-15:** `TestPrompt_Diagnostic_TierSection_EscalatedAttempt_Present` — `IsEscalatedTier=true`, `ModelName="claude-sonnet-4-6"`, `PreviousModel="claude-haiku-4-5"` → секция присутствует с правильными substitutions, содержит фразу `critically re-examine` и `Don't anchor`.
+**AC-15:** `TestRunDiagnostic_EmptyEscalation_BackwardCompat` — `DiagnosticModelEscalation=[]`, `taskEsc.RecoveryAttempts=2` → используется `cfg.DiagnosticModel`, `IsEscalatedTier=false`, секция `## Diagnostic Tier` отсутствует.
 
-**AC-16:** `TestRunDiagnostic_EmptyEscalation_BackwardCompat` — `DiagnosticModelEscalation=[]`, `taskEsc.RecoveryAttempts=2` → используется `cfg.DiagnosticModel`, `IsEscalatedTier=false`.
+**AC-16:** Логирование — `TestRunDiagnostic_EscalationLogged` — при `RecoveryAttempts >= 1` лог содержит `tier=escalated` И `model=<выбранная-sentinel>`.
 
-**AC-17:** Логирование — `TestRunDiagnostic_EscalationLogged` — при `RecoveryAttempts >= 1` лог содержит `tier=escalated`.
+**AC-17:** `TestConfig_Validate_EscalationShorterThanBudget_LogsWarn` — `MaxRecoveryAttempts=3`, `escalation=[tier1]` (длина 1, бюджет-1=2) → Validate проходит, лог содержит warn-строку `escalation array shorter than recovery budget`.
 
 **AC-18:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
 
@@ -557,16 +654,19 @@ Worst case за 3 попытки восстановления: ~$0.55 на за�
 
 ## Order of Implementation
 
-**Phase 1 (Level 0):** Story 31-1 — independent foundation, ~1.5h
+**Recommended sequence (most conservative — гарантирует atomic commits):**
 
-**Phase 2 (Level 1, параллельно):**
-- Story 31-2 (rich context + heuristics) — ~2h
-- Story 31-3 (STUCK symmetric) — ~2h
-- Story 31-4 (model escalation) — ~1.5h
+**Phase 1:** Story 31-1 — foundation, ~2h (расширен с ~1.5h из-за 4-callsite helper + migration AC)
 
-**Total estimate:** ~7 часов работы команды.
+**Phase 2:** Story 31-3 — STUCK symmetric (параллельно с 31-2 разрешено), ~2h
 
-**Рекомендация по порядку merge:** 31-1 → 31-2 → 31-3 → 31-4 (последняя merger 31-4 синхронизирует свою секцию `## Diagnostic Tier` с расширенным промптом из 31-2). Если параллельно — 31-4 разработчику нужно будет сделать rebase на 31-2 для финальной композиции промпта.
+**Phase 3:** Story 31-2 — rich context + heuristics, ~2h
+
+**Phase 4:** Story 31-4 — model escalation, ~1.5h (после 31-2; редактирует `prompts/diagnostic.md` и `DiagnosticParams` поверх 31-2)
+
+**Total estimate:** ~7.5 часов работы команды.
+
+**Запрет параллели 31-2 и 31-4:** оба story добавляют секции в `prompts/diagnostic.md` и поля в `DiagnosticParams`. Параллельная разработка нарушит memory rule `feedback_atomic_commits_per_story` (retro Эпика 29+30, commit 1766261 broken-on-checkout). Reviewer должен enforced'ить порядок при code review.
 
 ---
 
@@ -584,7 +684,7 @@ Worst case за 3 попытки восстановления: ~$0.55 на за�
 | Convergence guarantee для recovery loop | ✅ Story 31-1 (MaxRecoveryAttempts=3 economic bound) |
 | Haiku не справляется с глубоким архитектурным анализом даже при богатом контексте | ✅ Story 31-4 (эскалация Sonnet → Opus при повторных попытках) |
 
-После merge всех 3 stories → перезапуск ralph на codeLearnPlatform → застрявшая задача `app.ts` разрешается автоматически (Haiku через causal analysis над расширенным контекстом + таблицу уровней корневой проблемы определит что функционал уже реализован в `import.routes.ts` → plan-level issue → `epic_regen`).
+После merge всех 4 stories → перезапуск ralph на codeLearnPlatform → застрявшая задача `app.ts` разрешается автоматически (Haiku через causal analysis над расширенным контекстом + таблицу уровней корневой проблемы определит что функционал уже реализован в `import.routes.ts` → plan-level issue → `epic_regen`).
 
 ---
 
@@ -598,9 +698,9 @@ Worst case за 3 попытки восстановления: ~$0.55 на за�
 4. Если третья попытка нужна — диагностика **на Opus** с тем же контекстом + ещё одной escalation_step в истории → максимально глубокое рассуждение
 5. Если за 3 попытки не разрешилось → `MaxRecoveryAttempts=3` triggers `escalationHalt` → emergency gate → human review с конкретным контекстом
 
-**Wall time worst case:** ~80 минут per задача (Opus медленнее, но recovery-частота низкая). Acceptable для autonomous run.
+**Wall time worst case:** ~25-30 минут per задача за 3 recovery itera ций (3 × 10 attempts × ~30s = 15 мин execute + 3 × diagnostic 30-60s = 2-3 мин + epic_regen overhead 5-10 мин). Pessimistic upper bound с long verify_command — до 80 минут, acceptable для autonomous run.
 
-**Cost worst case:** ~$0.55 per задача за 3 диагностики (Haiku $0.005 + Sonnet $0.05 + Opus $0.5). Typical case (1 попытка): $0.005.
+**Cost worst case:** ~$0.85-1.00 per задача за 3 эскалированных диагностики (Haiku $0.005-0.008 + Sonnet $0.05-0.15 + Opus $0.50-0.80, разброс из-за роста input context от `EscalationHistory`/`RecentCommits`). Typical case (1 попытка с расширенным контекстом): ~$0.008.
 
 **No mandatory rules**, **no keyword matching**, **no rigid progression** — модель (Haiku/Sonnet/Opus) принимает решения через causal analysis над фактами в рамках economic budget. Прогрессивная эскалация интеллекта применяется к **тому же** фактическому контексту.
 

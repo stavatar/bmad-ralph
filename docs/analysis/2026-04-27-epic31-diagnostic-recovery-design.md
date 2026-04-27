@@ -1,6 +1,6 @@
 # Эпик 31 — Diagnostic Memory & Re-invocation Design
 
-**Status:** Final v3.1 (расширена эскалацией модели диагностики)
+**Status:** Final v3.2 (после критического ревью — устранены 4 CRITICAL + 8 HIGH findings)
 **Author:** Степан + Claude (team-lead)
 **Date:** 2026-04-27
 **Prior versions:**
@@ -8,6 +8,7 @@
 - v2.0 (single counter, prompt rule reorder, mandatory progression rules) — **отвергнута пользователем как слишком жёсткая**
 - v3.0 — переход от прескриптивных правил к фактическому контексту + diagnostic heuristics
 - v3.1 — добавлена прогрессивная эскалация модели диагностики (Haiku → Sonnet → Opus) на повторных попытках
+- v3.2 — устранены 4 CRITICAL findings из ревью: убран несуществующий `escalationDecompose`, counter-инкремент расширен на 4 callsite через helper `applyRecoveryReset`, добавлен `stepName` параметр в `runDiagnosticAndRoute` для telemetry symmetry, добавлена migration для in-flight runs в `LoadEscalationState`
 
 ---
 
@@ -376,12 +377,16 @@ __RECENT_COMMITS__
 ```markdown
 ## Anti-pattern
 
-**НЕ используй** keyword-matching: «verify_output содержит `already present` →
-выбери epic_regen». Это поверхностное pattern-matching.
+**НЕ используй** keyword-matching: «verify_output содержит конкретную фразу X
+→ выбираю action Y по правилу». Это поверхностное pattern-matching, которое
+ломается на новых неожиданных формулировках ошибок.
 
-**Используй** причинный анализ: «verify_output показывает дубликат регистрации;
-file_tree подтверждает что та же регистрация существует в другом файле; это
-plan-level issue не task-level → epic_regen выглядит уместнее».
+**Используй** причинный анализ — рассуждай о структурных причинах, а не о
+текстовых совпадениях:
+1. Какая структурная проблема стоит за наблюдаемым симптомом?
+2. На каком уровне (код / описание / план эпика / размер / зависимость) она
+   находится?
+3. Что предпринять чтобы устранить причину, а не симптом?
 ```
 
 #### Acceptance criteria (Story 31-2):
@@ -686,7 +691,61 @@ Story 31-4 (model escalation)        ──────┘
 | **31-3** | STUCK path symmetric (extract helper) | 31-1 | ~2ч |
 | **31-4** | model escalation (Haiku → Sonnet → Opus) | 31-1 | ~1.5ч |
 
-**Total:** ~7 часов работы команды.
+**Total:** ~7.5 часов работы команды (Story 31-1 расширен с 1.5ч до 2ч из-за helper + migration logic + 4 callsite tests).
+
+---
+
+## v3.2 Patch summary (после критического ревью)
+
+Ревьюер вернул 4 CRITICAL + 8 HIGH + 7 MEDIUM findings. Дизайн философски согласован, но содержал технические дефекты блокирующие чистую трансляцию в код. Ниже — список устранений:
+
+### CRITICAL findings (закрыты)
+
+- **CRITICAL #1 — `escalationDecompose` не существует:** verdict `decompose` обрабатывается ВНУТРИ `handleExhausted` через `handleDecompose` который возвращает `escalationRetry`. Дизайн v3.1 ссылался на несуществующий enum. **Fix:** Story 31-1 AC-7/AC-16 явно вычеркивают `decompose` из counter-инкрементов; родительская задача исчезает после `InsertSubtasks`, subtasks начинают с `RecoveryAttempts=0`, convergence для них через `MaxDecomposeDepth`.
+- **CRITICAL #2 — counter в 4 callsites:** `escalationRewrite`/`escalationEpicRegen` могут вернуться из EXHAUSTED, SPINNING, HIGH_FILL_PCT, FILTER_TO_ZERO веток. v3.1 инкрементил counter ТОЛЬКО в EXHAUSTED switch — convergence proof ложный. **Fix:** Story 31-1 AC-5/AC-6 вводит helper `applyRecoveryReset` вызываемый во **всех 4** callsites + tests AC-10..AC-14 для каждого. Retro Story D.3 «Enum switch completeness across ALL callsites» соблюдён.
+- **CRITICAL #3 — telemetry asymmetry STUCK vs EXHAUSTED:** `runDiagnosticAndRoute` не append'ил `EscalationStep` для STUCK пути. **Fix:** Story 31-3 AC-1 добавляет `stepName string` параметр (`"EXHAUSTED_DIAGNOSTIC"` / `"STUCK_DIAGNOSTIC"`); helper append'ит symmetric entry. Tests AC-11/AC-12 проверяют оба пути. Retro Story D.4 «Asymmetric telemetry on parallel code paths» соблюдён.
+- **CRITICAL #4 — migration gap:** пользователи с in-flight runs (старый state.json `DiagnosticDone=true`) после апдейта теряли benefit. **Fix:** Story 31-1 AC-9/AC-21 — `LoadEscalationState` при old format (`RecoveryAttempts==0` zero-value) принудительно сбрасывает `DiagnosticDone=false` + лог migration.
+
+### HIGH findings (закрыты)
+
+- **#1 Git tag формат:** Story 31-2 AC-4 явно фиксирует `[task:<TaskHash(text)>]` (тот же формат что existing `AutoCommit`/`EnsureTaskMarker`).
+- **#2 EscalationHistory slice clamp:** Story 31-2 AC-5 — explicit clamp + `append([]EscalationStep(nil), …)` defensive copy.
+- **#3 ErrorInjectionRetries lifecycle:** Story 31-3 AC-7 фиксирует «не сбрасывается между recovery actions».
+- **#4 WasRewritten dead state:** Story 31-3 AC-6 явно описывает что поле остаётся как информационный флаг + продолжает писаться + НЕ драйвит routing.
+- **#5 Sequential merge:** Order of Implementation в epic-file запрещает параллель 31-2 и 31-4 (общий файл `prompts/diagnostic.md` + struct `DiagnosticParams`).
+- **#6 Anti-rigidity guards vs soft progression:** не fix'им — это намеренный compromise. Таблица уровней даёт guidance но не предписание; «на уровень выше» — soft hint, не правило.
+- **#7 Template field name `LastVerdict` → `LastDiagnosticVerdict`:** Story 31-4 AC-7 синхронизирует name с struct field + добавляет fallback `<unknown>` для пустого verdict'а (AC-14 тест).
+- **#8 Escalation array shorter than budget:** Story 31-4 AC-2 — Validate не fail'ит, но логирует warn (AC-17 тест).
+
+### MEDIUM findings (частично закрыты)
+
+- **#1 Backward compat parser → table-driven (6 кейсов):** Story 31-2 AC-23 расширен.
+- **#2 Anti-pattern keyword paradox:** Story 31-2 AC-21 — guard на отсутствие `already present` в Anti-pattern секции; пример переписан абстрактно.
+- **#3 Cost-table input growth:** Final Resolution в epic-file обновлён ($0.85-1.00 worst case вместо $0.55).
+- **#4 EscalationHistory population:** уточнено в Story 31-2 AC-5 «уже накапливается existing escalation паттернами».
+- **#5 Sentinel-based model assertions:** Story 31-4 AC-11 переписан на sentinel strings.
+- **#6 Mixed-path convergence proof:** добавлен ниже в этом разделе.
+- **#7 AC-D5.1 invariant consistency:** разрешено через CRITICAL #1 (decompose не учитывается в RecoveryAttempts).
+
+### LOW findings (закрыты)
+
+- Naming `epic_regen` нормализовано
+- AC numbering синхронизировано между epic и design
+- `## Diagnostic Tier` секция оставлена на английском (consistency с existing diagnostic.md)
+- AC-19 substring count scoped «within `## Diagnostic Heuristics` section»
+- «4 stories» в Final Resolution
+
+### Mixed-path convergence (MEDIUM #6)
+
+Сценарий: задача → STUCK (RecoveryAttempts=0, error-injection=1) → STUCK (`runDiagnosticAndRoute` → rewrite → `applyRecoveryReset` → RecoveryAttempts=1) → EXHAUSTED (`runDiagnosticAndRoute` → epic_regen → RecoveryAttempts=2) → EXHAUSTED (handleExhausted guard `RecoveryAttempts >= 3`? нет, 2 < 3 → diag → halt-vote / любой verdict → RecoveryAttempts=3) → следующее EXHAUSTED → guard срабатывает → `escalationHalt`.
+
+Maximum recovery actions: **3** (как и в чистом EXHAUSTED loop). Mixed transitions не нарушают bound.
+
+Wall time mixed worst case: 4 × 10 attempts × 30s + 3 × diagnostic 30-60s + 1 × epic_regen 5-10 min ≈ 25-30 минут.
+
+### Verdict после v3.2 patch
+
+Дизайн готов к запуску agent-teams pipeline. CRITICAL findings закрыты, HIGH/MEDIUM/LOW — в AC. Convergence proof валиден для всех путей recovery loop'а (EXHAUSTED-only, STUCK-only, mixed STUCK↔EXHAUSTED). Telemetry symmetry соблюдена. Atomic commit constraint соблюдён через sequential merge order.
 
 **После Эпика 31** ralph сам разберётся с задачей `app.ts`:
 1. Перезапуск ralph
