@@ -28,8 +28,7 @@ Listing с file:line из HEAD `29b1ac7`:
 | `TaskEscalation.LastDiagnosticVerdict string` | `runner/escalation.go:151` | json:"last_diagnostic_verdict"; используется Story 31-2 (Previous Recovery section в diagnostic.md) |
 | `TaskEscalation.LastDiagnosticReason string` | `runner/escalation.go:152` | json:"last_diagnostic_reason"; диагностическая память для следующего вызова |
 | Helper `applyRecoveryReset(taskEsc, taskText, verdict, reason)` | `runner/escalation.go:583` | Mutates DiagnosticDone=false / RecoveryAttempts++ / verdict / reason; persistEscalation. taskText параметром (не из struct). Doc-comment перечисляет 4 callsite |
-| Economic guard в `handleExhausted` | `runner/escalation.go:614-622` | `if r.Cfg.MaxRecoveryAttempts > 0 && taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts → return escalationHalt`. Размещён ДО gather-context (экономия Haiku-вызова). **Условие `> 0`** оставлено защитой для hand-built test Configs со zero-value (validates strict с MaxRecoveryAttempts=3 default через applyEscalationDefaults) |
-| ~~`LastDiagnosticReason` populate в `handleExhausted/Spinning/FilterToZero`~~ | ~~`runner/escalation.go:660/728/794`~~ | **Удалены fix-commit'ом `29b1ac7`** — это был workaround initial impl'а; spec Variant A: reason передаётся локально в Execute callsite (см. Decision B closure ниже) |
+| Economic guard в `handleExhausted` | `runner/escalation.go:618-624` | `if r.Cfg.MaxRecoveryAttempts > 0 && taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts → return escalationHalt`. Размещён ДО gather-context (экономия Haiku-вызова). **Условие `> 0`** оставлено защитой для hand-built test Configs со zero-value (validates strict с MaxRecoveryAttempts=3 default через applyEscalationDefaults) |
 | Migration block в `LoadEscalationState` | `runner/escalation.go:1859-1871` | `for hash, te := range sf.Tasks { if te.StateVersion == 0 { reset DiagnosticDone, bump StateVersion } }`; лог в stderr через `fmt.Fprintf` |
 
 ### `runner/runner.go` (4e23f40 +29/-2, 29b1ac7 +/- сдвиги без net change)
@@ -139,7 +138,7 @@ $ grep -n "applyRecoveryReset" runner/runner.go
 - `escalationRetry` / `escalationContinue` / `escalationSkipFindings` — контекст не изменился (retry) или задача принята как clean (skipFindings).
 - Когда handle*-функция вернула `escalationRetry` потому что внутренний `RunDiagnostic` дал verdict `decompose` (handleDecompose выполнен внутри, родительская задача исчезла).
 
-**AC-8 (economic guard в handleExhausted):** `runner/escalation.go:614-622` (HEAD `29b1ac7`) содержит:
+**AC-8 (economic guard в handleExhausted):** `runner/escalation.go:618-624` (HEAD `29b1ac7`) содержит:
 ```go
 if r.Cfg.MaxRecoveryAttempts > 0 && taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
     log.Warn("[escalation] max recovery attempts reached, halting for human review",
@@ -235,7 +234,7 @@ Migration логирует через `fmt.Fprintf(os.Stderr)` (LoadEscalationSt
 
 - [x] **T8 (gating: persistEscalation StateVersion):** Verify `runner/runner.go:963` — `taskEsc.StateVersion = CurrentEscalationStateVersion` ПОСЛЕ `log := r.logger()`, ДО state-map load. Doc-comment (`runner/runner.go:953-960`) описывает rationale.
 
-- [x] **T9 (gating: handleExhausted economic guard):** Verify `runner/escalation.go:614-622` (HEAD `29b1ac7`). Условие `MaxRecoveryAttempts > 0 && RecoveryAttempts >= MaxRecoveryAttempts`. Логика размещена ПОСЛЕ `log := r.logger()`, ДО gather-context block. Doc-comment (`runner/escalation.go:606-610`) описывает rationale.
+- [x] **T9 (gating: handleExhausted economic guard):** Verify `runner/escalation.go:618-624` (HEAD `29b1ac7`). Условие `MaxRecoveryAttempts > 0 && RecoveryAttempts >= MaxRecoveryAttempts`. Логика размещена ПОСЛЕ `log := r.logger()`, ДО gather-context block. Doc-comment (`runner/escalation.go:606-610`) описывает rationale.
 
 - [x] **T10 (gating: tests AC-10..AC-22.6):** Verify 14+ unit тестов в `runner/escalation_test.go:3540-3909` и `config/config_test.go:2352-2400`. Через grep:
   ```
@@ -312,95 +311,20 @@ Convergence для decompose-цепочек гарантирует existing `Max
 
 ---
 
-## Design decisions резолвированы в impl phase
+## Design decisions
 
-> Initial impl `4e23f40` содержал 3 расхождения с initial spec'ом, которые drafter post-impl re-draft (`a23ff59`) зафиксировал как Decision A/B/C **accepted-with-rationale**. Затем developer закоммитил **fix-commit `29b1ac7`** который **строго привёл** код к initial spec'у. Все 3 decisions теперь — **rejected — fixed in 29b1ac7**. Strict spec compliance.
-
-### Decision A — Validate range strict `[1, 10]` (rejected — fixed in `29b1ac7`)
-
-**Initial impl `4e23f40`** имел `< 0 || > 10` (range фактически `[0, 10]`, mirroring `MaxDecomposeDepth` pattern). Drafter post-impl re-draft (`a23ff59`) зафиксировал это как accepted-with-rationale (defer'нутый zero handled через applyEscalationDefaults).
-
-**Fix-commit `29b1ac7` пересмотрел и привёл к strict `< 1 || > 10`** per canonical Epic AC-20:
-
-```go
-// config/config.go:507-508 в HEAD 29b1ac7
-if c.MaxRecoveryAttempts < 1 || c.MaxRecoveryAttempts > 10 {
-    return fmt.Errorf("config: validate: max_recovery_attempts must be in [1, 10], got %d", c.MaxRecoveryAttempts)
-}
-```
-
-**Side-effect:** ~12 hand-built test Configs в `config_test.go`, `runner_test.go`, `escalation_test.go` дополнены fix-commit'ом — добавлено `MaxRecoveryAttempts: 3` в minimal valid Config fixtures (иначе `Config{}` zero-value не проходил Validate post-fix).
-
-**AC-20 табличный тест (`config/config_test.go:2392-2397`):**
-
-| Case | Value | Result |
-|---|---|---|
-| `negative -1 rejected` | -1 | Validate error |
-| `zero rejected (strict lower bound)` | 0 | **Validate error** |
-| valid 1 (boundary) | 1 | OK |
-| valid 3 (default) | 3 | OK |
-| valid 10 (boundary) | 10 | OK |
-| `eleven rejected (above max)` | 11 | Validate error |
-
-**Verdict:** strict-bound — более жёсткое соответствие Epic AC-20. Closes Critical finding #1 **через code fix** (не через documentation).
-
-### Decision B — `reason` plumbing Variant A (rejected — fixed in `29b1ac7`)
-
-**Initial impl `4e23f40`** unify'ил reason через `taskEsc.LastDiagnosticReason` struct field: handle*-функция (handleExhausted/handleSpinning/handleFilterToZero) кэшировала `result.Reason` на struct ДО switch'а, и все 4 Execute callsite читали из struct. Drafter post-impl re-draft зафиксировал как accepted-with-rationale (DRY, race-free).
-
-**Fix-commit `29b1ac7` пересмотрел и привёл к initial spec'у Variant A:**
-- EXHAUSTED/SPINNING передают `""` (пустую строку): `r.applyRecoveryReset(&taskEsc, taskText, "rewrite", "")`. handleExhausted/handleSpinning не возвращают reason из своей сигнатуры; LastDiagnosticReason остаётся пустым до Story 31-3 (extract `runDiagnosticAndRoute`).
-- FILTER_TO_ZERO/HIGH_FILL_PCT передают локальную `reason` переменную: `r.applyRecoveryReset(&taskEsc, taskText, "rewrite", reason)`. `reason` уже доступна в скоупе через `ftzDiag.Reason` (FTZ) или аналог HFP.
-- **Удалены 3 stores `taskEsc.LastDiagnosticReason = result.Reason`** в handle*-функциях (escalation.go диф `-15` строк).
-
-**Verdict:** Variant A — более явное покрытие AC, нет implicit struct mutation в handler. Closes Critical finding #2 **через code fix**.
-
-### Decision C — `DiagnosticDone=true` line removal (rejected — fixed in `29b1ac7`)
-
-**Initial impl `4e23f40`** оставил старую строку `taskEsc.DiagnosticDone = true` на `runner/runner.go:2212`. Drafter post-impl re-draft зафиксировал как accepted-with-rationale (net-effect анализ для 5 case'ов: для retry/halt/skipFindings флаг сохраняется как true для history; для rewrite/epic_regen helper сбрасывает на false).
-
-**Fix-commit `29b1ac7` пересмотрел и удалил строку** per spec T6 + Reviewer §3. `applyRecoveryReset` теперь **единственный источник** управления флагом DiagnosticDone.
-
-**В HEAD `29b1ac7`** (`runner/runner.go:2212-2218`) на месте удалённой строки — comment block:
-```go
-// Story 31-1 (Epic 31): DiagnosticDone is now managed by applyRecoveryReset
-// (which clears the flag on rewrite/epic_regen). For escalationRetry the
-// flag remains in its prior state (no recovery action took place);
-// for rewrite/epic_regen the helper resets it to false so the next
-// exhaustion re-triggers diagnostic within the MaxRecoveryAttempts budget.
-// Old code (pre-31-1) set DiagnosticDone=true here to make the diagnostic
-// fire only once per task — that line is removed; convergence is now bounded
-// by RecoveryAttempts >= MaxRecoveryAttempts in handleExhausted (AC-8).
-```
-
-**Net-effect анализ для 5 case'ов EXHAUSTED switch (HEAD `29b1ac7`):**
-
-| Case | initial state | helper set | Final |
-|---|---|---|---|
-| escalationRetry (continue) | preserved (true if prior set) | n/a | preserved ✓ |
-| escalationRewrite | preserved | `false` | `false` ✓ (recovery memory: re-fire on next exhaust) |
-| escalationEpicRegen | preserved | `false` | `false` ✓ |
-| escalationHalt | preserved | n/a | preserved ✓ |
-| escalationSkipFindings | preserved | n/a | preserved ✓ |
-
-**Старый pre-31-1 invariant «set once permanently» сломан намеренно** (CRITICAL #4 v3.2 — без этого второе исчерпание не вызывало диагностику). Convergence теперь bounded **исключительно** через `RecoveryAttempts >= MaxRecoveryAttempts` в `handleExhausted` (AC-8). Developer прогнал `TestRunner_Execute_ExhaustedDiagnosticContinue` adapted под новое поведение (`diagnosticCount=2` вместо `1` pre-31-1) — diagnostic фактически вызывается на каждом исчерпании пока RecoveryAttempts < budget.
-
-**Verdict:** removal — более чистая single-source-of-truth архитектура. Closes HIGH finding #3 **через code fix**.
+Initial impl `4e23f40` имел 3 расхождения с Epic spec v3.4 (Validate range, reason plumbing, retained `DiagnosticDone` line). Все три устранены fix-commit'ом `29b1ac7` per validator first review. Текущий HEAD строго соответствует Epic spec v3.4 — historical Decision rationale удалена.
 
 ---
 
 ## Validator findings closure
 
-> Validator провёл review initial spec'а `30ad75d` и вернул **CHANGES-REQUIRED** с 4 findings. Round 1 (drafter `a23ff59`) закрыл их **через documentation** (Decision A/B/C accepted-with-rationale в Dev Notes). Round 2 (developer fix-commit `29b1ac7`) закрыл их **через code fix** — strict spec compliance.
-
-| Finding | Severity | Round 1 resolution (`a23ff59`) | Round 2 resolution (`29b1ac7`) — final |
-|---|---|---|---|
-| **#1** Validate range `[0, 10]` vs spec'нутый `[1, 10]` | CRITICAL | Decision A accepted-with-rationale (defer'нутый zero handled через applyEscalationDefaults) | **Code fix:** Validate strict `< 1 \|\| > 10`; ~12 hand-built fixtures обновлены. Spec compliance |
-| **#2** `reason` параметр через struct field, не локальная переменная | CRITICAL | Decision B accepted-with-rationale (DRY single-source-of-truth) | **Code fix:** Variant A — `""` для EXHAUSTED/SPINNING, локальная `reason` для FTZ/HFP. Удалены 3 stores `LastDiagnosticReason = result.Reason` |
-| **#3** `DiagnosticDone=true line 2212` retained, не удалён | HIGH | Decision C accepted-with-rationale (net-effect анализ для 5 case'ов) | **Code fix:** строка удалена; comment block 2212-2218 объясняет rationale. `applyRecoveryReset` единственный источник DiagnosticDone management |
-| **#4** Spec описывает «add»/«implement», но код уже в HEAD | MEDIUM | Existing implementation status секция + Tasks T2-T10 переформулированы как gating-checks | Не требует code fix; spec остаётся в gating-checks форме |
-
-**Round 2 — final:** все 4 finding'а закрыты через **более строгое соответствие AC** (code fix > documentation accommodation).
+| Finding | Severity | Resolution |
+|---|---|---|
+| **#1** Validate range `[0, 10]` vs spec'нутый `[1, 10]` | CRITICAL | Closed via fix-commit `29b1ac7`: Validate strict `< 1 \|\| > 10`; ~12 hand-built fixtures дополнены `MaxRecoveryAttempts: 3` |
+| **#2** `reason` параметр через struct field, не локальная переменная | CRITICAL | Closed via fix-commit `29b1ac7`: Variant A — `""` для EXHAUSTED/SPINNING, локальная `reason` для FTZ/HFP; 3 stores `LastDiagnosticReason = result.Reason` удалены |
+| **#3** `DiagnosticDone=true line 2212` retained, не удалён | HIGH | Closed via fix-commit `29b1ac7`: строка удалена; `runner/runner.go:2212-2218` comment block объясняет; `applyRecoveryReset` единственный источник DiagnosticDone management |
+| **#4** Spec описывает «add»/«implement», но код уже в HEAD | MEDIUM | Existing implementation status секция + Tasks T2-T10 как gating-checks (не требует code fix) |
 
 ---
 
