@@ -1,6 +1,6 @@
 # Эпик 31 — Diagnostic Memory & Re-invocation Design
 
-**Status:** Final v3.2 (после критического ревью — устранены 4 CRITICAL + 8 HIGH findings)
+**Status:** Final v3.3 (после повторного ревью — устранены 3 NEW findings из v3.2 patch'а)
 **Author:** Степан + Claude (team-lead)
 **Date:** 2026-04-27
 **Prior versions:**
@@ -9,6 +9,7 @@
 - v3.0 — переход от прескриптивных правил к фактическому контексту + diagnostic heuristics
 - v3.1 — добавлена прогрессивная эскалация модели диагностики (Haiku → Sonnet → Opus) на повторных попытках
 - v3.2 — устранены 4 CRITICAL findings из ревью: убран несуществующий `escalationDecompose`, counter-инкремент расширен на 4 callsite через helper `applyRecoveryReset`, добавлен `stepName` параметр в `runDiagnosticAndRoute` для telemetry symmetry, добавлена migration для in-flight runs в `LoadEscalationState`
+- v3.3 — устранены 3 NEW findings из re-review v3.2: helper signature расширена `taskText` параметром (поле `CurrentTaskText` имеет `json:"-"` и теряется при crash-recovery); `EscalationStep.Verdict` несуществующее поле заменено на `Action: "diagnostic", Result: <verdict>`; migration condition заменена с `RecoveryAttempts==0 && DiagnosticDone` на надёжный `StateVersion==0` sentinel (избегает false-positive после legitimate retry/continue verdict'а); placeholder syntax унифицирован между Stories 31-2 и 31-4 (existing diagnostic.md использует hybrid: `{{- if .HasX }}` для conditionals + `__PLACEHOLDER__` для content)
 
 ---
 
@@ -746,6 +747,36 @@ Wall time mixed worst case: 4 × 10 attempts × 30s + 3 × diagnostic 30-60s + 1
 ### Verdict после v3.2 patch
 
 Дизайн готов к запуску agent-teams pipeline. CRITICAL findings закрыты, HIGH/MEDIUM/LOW — в AC. Convergence proof валиден для всех путей recovery loop'а (EXHAUSTED-only, STUCK-only, mixed STUCK↔EXHAUSTED). Telemetry symmetry соблюдена. Atomic commit constraint соблюдён через sequential merge order.
+
+---
+
+## v3.3 Patch summary (после повторного ревью)
+
+Re-review нашёл 3 NEW findings, привнесённых v3.2 patch'ем (CRITICAL+HIGH из v3.1 закрыты). Ниже — список устранений:
+
+### NEW findings закрыты
+
+- **NEW #1 (CRITICAL) — `taskEsc.CurrentTaskText` имеет `json:"-"` и теряется при crash-recovery:** `applyRecoveryReset` использовал struct field вместо параметра. После crash + load `CurrentTaskText==""` → `TaskHash("")` → state.json под неправильным ключом. **Fix:** signature расширена на `applyRecoveryReset(taskEsc, taskText, verdict, reason)`; все 4 callsite в Execute loop имеют `taskText` в скоупе.
+- **NEW #2 (HIGH) — `EscalationStep.Verdict` поле не существует:** реальная структура (`escalation.go:117-121`) — `StepName/Action/Result`. Compile error при буквальной трансляции AC. **Fix:** Story 31-3 AC-1/AC-11/AC-12 переписаны: `EscalationStep{StepName: stepName, Action: "diagnostic", Result: result.Action}`.
+- **NEW #3 (HIGH) — migration false-positive после retry/continue:** condition `RecoveryAttempts==0 && DiagnosticDone` срабатывала на legitimate состоянии нового кода (после verdict=continue/retry counter не инкрементируется, флаг остаётся true → state выглядит как pre-v3.2). **Fix:** добавлено поле `StateVersion int` (Story 31-1 AC-1) + const `CurrentEscalationStateVersion = 1`; migration condition заменена на `StateVersion == 0` (надёжный sentinel — pre-v3.2 не имел этого поля); `persistEscalation` всегда устанавливает `StateVersion=1`.
+
+### MEDIUM findings закрыты
+
+- **NEW #5 — placeholder vs template syntax mismatch:** existing `diagnostic.md` гибридный (`{{- if .HasX }}` для conditionals + `__PLACEHOLDER__` для content). **Fix:** Story 31-4 AC-7 переписан с `{{.ModelName}}` template-syntax на `__MODEL_NAME__`/`__PREVIOUS_MODEL__`/`__LAST_DIAGNOSTIC_VERDICT__` placeholders, согласованно с Story 31-2.
+- **NEW #4 — Tasks/AC numbering drift:** Story 31-1 Tasks/Subtasks теперь явно соответствуют новой нумерации AC после расширения с 18 до 23 пунктов.
+
+### LOW findings закрыты
+
+- **NEW #6 — composition helper'ов:** Dev Notes Story 31-1 явно описывает что `applyRecoveryReset` и `runDiagnosticAndRoute` — два helper'а с непересекающимися обязанностями, не вызывают друг друга.
+- **NEW #7 — DRY guard:** дублирование `RecoveryAttempts >= MaxRecoveryAttempts` в `handleExhausted`/`handleStuck` оставлено как есть (2 callsite — оправдано); extract в `checkRecoveryBudget` помечен как future improvement если появится третий callsite.
+
+### Breaking change зафиксирован
+
+FILTER_TO_ZERO chains pre-v3.2 не имели counter-инкремента → теоретически могли rewrite'ить ad infinitum. После v3.2 patch они под economic budget. Это намеренная часть convergence proof; для типичного случая поведение неизменно (chains сходятся за 1-2 действия). Зафиксировано в Dev Notes Story 31-1.
+
+### Verdict после v3.3 patch
+
+Все 4 CRITICAL + 8 HIGH из v3.1 + 3 NEW из re-review v3.2 закрыты. Helper API корректен (taskText параметр), telemetry symmetry использует existing struct fields, migration через надёжный StateVersion sentinel, prompt rendering pipeline унифицирован. Дизайн готов к запуску agent-teams pipeline.
 
 **После Эпика 31** ralph сам разберётся с задачей `app.ts`:
 1. Перезапуск ralph

@@ -1,6 +1,6 @@
 # Epic 31 — Diagnostic Memory & Re-invocation
 
-**Status:** drafted (v3.2 — после критического ревью: устранены 4 CRITICAL + 8 HIGH findings)
+**Status:** drafted (v3.3 — после повторного ревью: устранены 3 NEW findings из v3.2 patch'а)
 **Author:** Степан
 **Date:** 2026-04-27
 **Priority:** HIGH
@@ -108,9 +108,17 @@ So that a second exhaustion triggers a fresh diagnostic call (with factual memor
 
 **AC-1:** Новые поля в `TaskEscalation` struct (`runner/escalation.go`):
 ```go
+StateVersion            int    `json:"state_version"`             // 0 = pre-v3.2 (migration target), 1 = v3.2+
 RecoveryAttempts        int    `json:"recovery_attempts"`
 LastDiagnosticVerdict   string `json:"last_diagnostic_verdict"`
 LastDiagnosticReason    string `json:"last_diagnostic_reason"`
+```
+
+`StateVersion` — sentinel для отличения pre-v3.2 state.json (старые в state.json не имели этого поля → JSON-load даёт zero-value `0`) от любого state'а написанного v3.2+ кодом (всегда устанавливается в `1` при первой persist'е).
+
+Const в `runner/escalation.go`:
+```go
+const CurrentEscalationStateVersion = 1
 ```
 
 **AC-2:** Новый config `MaxRecoveryAttempts int` в `config.Config` с `DefaultMaxRecoveryAttempts = 3`. Validate range `[1, 10]`.
@@ -119,11 +127,15 @@ LastDiagnosticReason    string `json:"last_diagnostic_reason"`
 
 **AC-4:** `LoadEscalationState` корректно восстанавливает новые поля. Старый state.json без новых полей → zero-value defaults (`RecoveryAttempts=0`, `LastDiagnosticVerdict=""`, `LastDiagnosticReason=""`).
 
-**AC-5:** Новый helper `(r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, verdict string, reason string)` в `runner/escalation.go`:
+**AC-5:** Новый helper `(r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, taskText, verdict, reason string)` в `runner/escalation.go`:
 ```go
 // applyRecoveryReset инкрементирует RecoveryAttempts, сохраняет verdict как
 // LastDiagnosticVerdict, сбрасывает DiagnosticDone для повторной диагностики
 // на следующем исчерпании. Persists state.
+//
+// taskText передаётся параметром (НЕ читается из taskEsc.CurrentTaskText —
+// это поле имеет json:"-" и теряется после crash-recovery; existing pattern
+// в escalation.go всегда передаёт taskText сверху).
 //
 // Вызывается во всех 4 callsites Execute loop: EXHAUSTED, SPINNING,
 // HIGH_FILL_PCT, FILTER_TO_ZERO — везде где escalationRewrite/EpicRegen
@@ -131,16 +143,16 @@ LastDiagnosticReason    string `json:"last_diagnostic_reason"`
 //
 // НЕ инкрементирует counter для escalationRetry/Continue (контекст не изменился)
 // и для escalationDecompose (родительская задача исчезает, см. Dev Notes).
-func (r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, verdict string, reason string) {
+func (r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, taskText, verdict, reason string) {
     taskEsc.DiagnosticDone = false
     taskEsc.RecoveryAttempts++
     taskEsc.LastDiagnosticVerdict = verdict
     taskEsc.LastDiagnosticReason  = reason
-    r.persistEscalation(TaskHash(taskEsc.CurrentTaskText), taskEsc)
+    r.persistEscalation(TaskHash(taskText), taskEsc)
 }
 ```
 
-**AC-6:** Helper `applyRecoveryReset` вызывается в **четырёх** Execute loop callsite — для каждого `escalationRewrite` И `escalationEpicRegen` исхода:
+**AC-6:** Helper `applyRecoveryReset` вызывается в **четырёх** Execute loop callsite — для каждого `escalationRewrite` И `escalationEpicRegen` исхода. В каждой ветке `taskText` уже доступен в скоупе (это аргумент `execute()` функции / current iteration's taskEntry.Text):
 1. **EXHAUSTED** (`runner.go:~2208`) — после `handleExhausted` returns `escalationRewrite`/`escalationEpicRegen`
 2. **SPINNING** (`runner.go:~3037`) — после `handleSpinning` returns `escalationRewrite`/`escalationEpicRegen`
 3. **HIGH_FILL_PCT** (`runner.go:~2510`) — после `handleHighFillPct` returns `escalationRewrite`/`escalationEpicRegen`
@@ -153,7 +165,7 @@ case escalationRewrite:
     consecutiveNoCommit = 0
     prevFindingsHash = ""
     hallucCount = 0
-    r.applyRecoveryReset(&taskEsc, "rewrite", result.Reason)
+    r.applyRecoveryReset(&taskEsc, taskText, "rewrite", result.Reason)
     continue
 ```
 
@@ -175,19 +187,25 @@ if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
 
 **Принципиальное замечание:** этот guard — **бюджетный лимит**, не правило выбора verdict'а. Haiku свободна выбрать **любой** verdict (включая повторение `rewrite` если она обоснованно считает что нужен ещё один rewrite на другой части проблемы), пока бюджет не исчерпан.
 
-**AC-9 (migration):** `LoadEscalationState` обнаруживает старый формат state.json (где `RecoveryAttempts` отсутствует или равен 0 zero-value) и **принудительно** сбрасывает `DiagnosticDone=false`. Логика:
+**AC-9 (migration через StateVersion sentinel):** `LoadEscalationState` обнаруживает pre-v3.2 state.json по `StateVersion==0` (zero-value indicator: pre-v3.2 state не имел этого поля) и **принудительно** сбрасывает `DiagnosticDone=false` + bumps StateVersion:
 ```go
-if loaded.RecoveryAttempts == 0 && loaded.DiagnosticDone {
-    // Backward compat: pre-v3.2 state с DiagnosticDone=true никогда не
-    // сбрасывал флаг. После апдейта старые tasks должны получить шанс
-    // на повторную диагностику.
-    log.Info("[escalation] migrating old state — resetting DiagnosticDone for in-flight task",
-        "task_hash", hash)
-    loaded.DiagnosticDone = false
+if loaded.StateVersion == 0 {
+    // pre-v3.2 state не имел StateVersion поля — load даёт zero-value.
+    // Pre-v3.2 код устанавливал DiagnosticDone=true навсегда; для
+    // in-flight tasks с DiagnosticDone=true даём шанс на повторную
+    // диагностику после апдейта.
+    if loaded.DiagnosticDone {
+        log.Info("[escalation] migrating pre-v3.2 state — resetting DiagnosticDone",
+            "task_hash", hash)
+        loaded.DiagnosticDone = false
+    }
+    loaded.StateVersion = CurrentEscalationStateVersion
 }
 ```
 
-**Почему migration:** пользователь обновляет ralph во время recovery loop'а. Старый state.json содержит `DiagnosticDone=true`. Без migration — следующее исчерпание не вызовет диагностику, baseline-баг (N1) не закрыт для in-flight runs.
+`persistEscalation` (existing) расширяется: всегда устанавливает `taskEsc.StateVersion = CurrentEscalationStateVersion` перед записью. После первого persist'а в v3.2+ коде state.json гарантированно содержит `state_version: 1`.
+
+**Почему StateVersion вместо `RecoveryAttempts==0 && DiagnosticDone` condition (NEW #3 v3.3 fix):** legitimate сценарий в новом коде — task получил verdict `continue`/`retry` (AC-8 не сбрасывает флаг, AC-7 не инкрементирует counter) → state имеет `{DiagnosticDone:true, RecoveryAttempts:0, StateVersion:1}`. Простая condition `RecoveryAttempts==0 && DiagnosticDone` ошибочно сбросила бы флаг при crash-recovery, нарушая invariant AC-7. StateVersion sentinel надёжно отличает pre-v3.2 (StateVersion=0) от legitimate-fresh-v3.2 (StateVersion=1).
 
 **AC-10:** `TestExecute_DiagnosticDoneReset_AfterRewrite_FromExhausted` — после `escalationRewrite` из EXHAUSTED ветки: `taskEsc.DiagnosticDone == false`, `RecoveryAttempts == 1`, `LastDiagnosticVerdict == "rewrite"`.
 
@@ -211,9 +229,11 @@ if loaded.RecoveryAttempts == 0 && loaded.DiagnosticDone {
 
 **AC-20:** `TestLoadEscalationState_OldFormat_ZeroValueDefaults` — старый state.json без новых полей → корректный load с zero-value.
 
-**AC-21 (migration test):** `TestLoadEscalationState_OldFormat_DiagnosticDoneTrue_ResetToFalse` — load state.json с `{"diagnostic_done": true, "recovery_attempts": 0}` (zero-value indicator старого формата) → after load `DiagnosticDone==false`. Лог содержит `migrating old state`.
+**AC-21 (migration test):** `TestLoadEscalationState_PreV32_StateVersionZero_ResetsDiagnosticDone` — load state.json без `state_version` (или с `state_version: 0`) и `diagnostic_done: true` → after load `DiagnosticDone==false`, `StateVersion==1`. Лог содержит `migrating pre-v3.2 state`.
 
-**AC-22:** `TestLoadEscalationState_NewFormat_DiagnosticDoneTrue_Preserved` — load state.json с `{"diagnostic_done": true, "recovery_attempts": 2}` (явный non-zero — current format) → after load `DiagnosticDone==true` (НЕ сбрасывается).
+**AC-22:** `TestLoadEscalationState_V32_DiagnosticDoneTrue_Preserved` — load state.json с `{"state_version": 1, "diagnostic_done": true, "recovery_attempts": 0}` (legitimate состояние после verdict=continue/retry) → after load `DiagnosticDone==true` (НЕ сбрасывается). Это закрывает race condition выявленный в re-review NEW #3.
+
+**AC-22.5:** `TestPersistEscalation_AlwaysSetsStateVersion` — `persistEscalation` устанавливает `StateVersion=CurrentEscalationStateVersion=1` независимо от исходного значения `taskEsc.StateVersion`. Verify через round-trip: persist → load → `StateVersion==1`.
 
 **AC-23:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
 
@@ -246,6 +266,12 @@ if loaded.RecoveryAttempts == 0 && loaded.DiagnosticDone {
 **Counter в 4 callsites (CRITICAL #2 v3.2):** retro Story D.3 («Enum switch completeness across ALL callsites») напоминает что enum-handling fixes должны быть симметричны. `escalationRewrite`/`escalationEpicRegen` могут вернуться из ЧЕТЫРЁХ обработчиков, не только `handleExhausted`. Helper `applyRecoveryReset` обеспечивает симметрию by construction — call site проще пропустить чем inline-копию.
 
 **Migration для in-flight runs (CRITICAL #4 v3.2):** пользователь обновляющий ralph во время recovery loop'а имеет в state.json `DiagnosticDone=true` от pre-v3.2 кода. Без migration логики (AC-9) — N1 баг (одноразовая диагностика) не закрыт для уже-запущенных задач.
+
+**Breaking change для FILTER_TO_ZERO chains (v3.2 patch implication):** до v3.2 ветка FILTER_TO_ZERO возвращала `escalationRewrite`/`escalationEpicRegen` без counter-инкремента — теоретически могла цепочкой rewrite'ить ad infinitum. После v3.2 patch эти возвраты вызывают `applyRecoveryReset`, поэтому FILTER_TO_ZERO chains тоже под economic budget (≤ MaxRecoveryAttempts). Это **намеренная** часть convergence proof; для типичного случая поведение неизменно (chains обычно сходятся за 1-2 действия), но крайне-патологические FILTER_TO_ZERO loops теперь корректно halt'ятся через emergency gate. Зафиксировано как convergence guarantee.
+
+**Helper composition (NEW #6 v3.3):** `applyRecoveryReset` (Story 31-1) и `runDiagnosticAndRoute` (Story 31-3) — два разных helper'а с непересекающимися обязанностями. `runDiagnosticAndRoute` **возвращает** action; counter-инкремент происходит в Execute loop callsite через `applyRecoveryReset` уже **после** возврата action'а. Helper'ы НЕ вызывают друг друга. Это явно зафиксировано чтобы разработчик не вложил их рекурсивно.
+
+**DRY economic guard (NEW #7 v3.3):** `RecoveryAttempts >= MaxRecoveryAttempts` guard сейчас в двух функциях (`handleExhausted` Story 31-1 AC-8, `handleStuck` Story 31-3 AC-3). Дублирование логики ограничено и оправдано (только 2 location, обе — entry-point handlers). Если в будущем появится третий callsite — extract в helper `checkRecoveryBudget` рекомендован, **но не в скоупе Эпика 31** (преждевременное обобщение per CLAUDE.md «Don't add features beyond what the task requires»).
 
 ---
 
@@ -412,7 +438,7 @@ So that STUCK recovery has the same convergence guarantee and benefits from rich
 
 #### Acceptance Criteria
 
-**AC-1:** Новый приватный helper `(r *Runner) runDiagnosticAndRoute(ctx, taskEsc, stepName string) (escalationAction, error)` в `runner/escalation.go`. Параметр `stepName` — идентификатор пути откуда helper вызван (`"EXHAUSTED_DIAGNOSTIC"` или `"STUCK_DIAGNOSTIC"`); используется для append `EscalationStep{StepName: stepName, Verdict: result.Action}` в `taskEsc.EscalationHistory` **до** возврата action'а. Содержит логику: append EscalationHistory entry → gather context (Story 31-2 fields) → RunDiagnostic → switch на 6 verdict'ов → escalationHalt fallback.
+**AC-1:** Новый приватный helper `(r *Runner) runDiagnosticAndRoute(ctx, taskEsc, stepName string) (escalationAction, error)` в `runner/escalation.go`. Параметр `stepName` — идентификатор пути откуда helper вызван (`"EXHAUSTED_DIAGNOSTIC"` или `"STUCK_DIAGNOSTIC"`); используется для append записи в `taskEsc.EscalationHistory` **до** возврата action'а. Используются existing поля `EscalationStep` (`escalation.go:117-121` — `StepName string`, `Action string`, `Result string`) — пишем как `EscalationStep{StepName: stepName, Action: "diagnostic", Result: result.Action}` (где `Result` хранит выбранный verdict). Содержит логику: append EscalationHistory entry → gather context (Story 31-2 fields) → RunDiagnostic → switch на 6 verdict'ов → escalationHalt fallback.
 
 **AC-2:** Существующий `handleExhausted` (`escalation.go:552`) переписан для использования `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")` (DRY-фикс — извлечение общей логики из `handleExhausted` body).
 
@@ -459,9 +485,9 @@ WasRewritten bool `json:"was_rewritten"`
 
 **AC-10:** `TestHandleStuck_MaxRecoveryReached_ReturnsHalt` — при `RecoveryAttempts >= 3`, helper НЕ вызывается, return `escalationHalt`.
 
-**AC-11 (telemetry symmetry, CRITICAL #3 v3.2):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath` — `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")` дополняет `taskEsc.EscalationHistory` записью с `StepName: "EXHAUSTED_DIAGNOSTIC"` и `Verdict: <returned-verdict>`.
+**AC-11 (telemetry symmetry, CRITICAL #3 v3.2):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath` — `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")` дополняет `taskEsc.EscalationHistory` записью с `StepName: "EXHAUSTED_DIAGNOSTIC"`, `Action: "diagnostic"`, `Result: <returned-verdict>` (например `"rewrite"`).
 
-**AC-12 (telemetry symmetry):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath` — аналогично с `StepName: "STUCK_DIAGNOSTIC"`.
+**AC-12 (telemetry symmetry):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath` — аналогично с `StepName: "STUCK_DIAGNOSTIC"`, `Action: "diagnostic"`, `Result: <returned-verdict>`.
 
 **AC-13:** `TestRunDiagnosticAndRoute_AllSixVerdicts` — табличный тест для всех 6 verdict'ов (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test) — корректное routing на handle*-функции.
 
@@ -554,15 +580,15 @@ ModelName        string  // имя текущей модели (e.g. "claude-son
 PreviousModel    string  // имя предыдущей модели (e.g. "claude-haiku-4-5")
 ```
 
-**AC-7:** `prompts/diagnostic.md` содержит условную секцию (рендерится только при `IsEscalatedTier=true`). Template использует **полные** имена полей `TemplateData`, синхронизированные с struct fields: `{{.ModelName}}`, `{{.PreviousModel}}`, `{{.LastDiagnosticVerdict}}` (НЕ сокращённое `{{.LastVerdict}}` — иначе `text/template` с `missingkey=error` panic'ит при render):
+**AC-7:** `prompts/diagnostic.md` содержит условную секцию (рендерится только при `IsEscalatedTier=true`). Существующий `diagnostic.md` использует **гибридный** rendering: conditional gating через `text/template` (`{{- if .HasX }}...{{- end }}`), content substitution через **placeholder pattern** (`__TASK_TEXT__`, `__VERIFY_OUTPUT__` etc., заменяются `strings.Replace` в template-replacement map). Новая секция Tier следует тому же pattern'у:
 
 ```markdown
 {{- if .IsEscalatedTier }}
 
 ## Diagnostic Tier
 
-This is an **escalated diagnostic** ({{.ModelName}}) — previous diagnostic
-on {{.PreviousModel}} chose `{{.LastDiagnosticVerdict}}` and that did not
+This is an **escalated diagnostic** (__MODEL_NAME__) — previous diagnostic
+on __PREVIOUS_MODEL__ chose `__LAST_DIAGNOSTIC_VERDICT__` and that did not
 resolve the issue.
 
 Apply your stronger reasoning capabilities to **critically re-examine** the
@@ -576,7 +602,11 @@ reasoning**, not new information.
 {{- end }}
 ```
 
-**Fallback при пустом `LastDiagnosticVerdict`:** если `IsEscalatedTier=true` (counter ≥ 1) но `LastDiagnosticVerdict==""` (corner-case: первая diagnostic упала с error и не была persist'нута), `handleExhausted`/helper подставляют sentinel значение `"<unknown>"` в `params.LastDiagnosticVerdict` перед template render — секция остаётся читаемой («chose `<unknown>`»), template не панcicует.
+**Placeholder mapping (NEW #5 v3.3 fix):** `__MODEL_NAME__` → `params.ModelName`, `__PREVIOUS_MODEL__` → `params.PreviousModel`, `__LAST_DIAGNOSTIC_VERDICT__` → `params.LastDiagnosticVerdict` (полное имя, согласовано с Story 31-2 placeholder'ами `__LAST_VERDICT__` для Previous Recovery секции — обе секции используют **тот же** field, разные placeholder'ы из читаемости). Унификация с existing `diagnostic.md` pipeline (template для conditionals + placeholders для content) — обсуждалось в re-review NEW #5.
+
+**Замечание про placeholder naming:** Story 31-2 AC-3 уже декларирует `__LAST_VERDICT__` для секции Previous Recovery. Story 31-4 использует `__LAST_DIAGNOSTIC_VERDICT__` (более длинное имя для disambiguation в Diagnostic Tier секции, где нужно подчеркнуть что это именно diagnostic verdict). Оба placeholder'а маппят на `params.LastDiagnosticVerdict` — разные имена в template, один источник.
+
+**Fallback при пустом `LastDiagnosticVerdict`:** если `IsEscalatedTier=true` (counter ≥ 1) но `LastDiagnosticVerdict==""` (corner-case: первая diagnostic упала с error и не была persist'нута), `handleExhausted`/helper подставляют sentinel значение `"<unknown>"` в `params.LastDiagnosticVerdict` перед render — секция остаётся читаемой («chose `<unknown>`»), placeholder заменяется без панcicования.
 
 **AC-8:** Backward compat — если `DiagnosticModelEscalation: []` (пустой массив), `DiagnosticModelForAttempt` возвращает `cfg.DiagnosticModel` для любого attempt'а; `IsEscalatedTier=false` всегда; секция `## Diagnostic Tier` не рендерится.
 
