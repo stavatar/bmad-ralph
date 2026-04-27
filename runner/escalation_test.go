@@ -3529,6 +3529,75 @@ func TestEscalationPersistence_TaskCompletion(t *testing.T) {
 	}
 }
 
+// TestApplyRecoveryReset_RoundTrip covers Story 31-1 AC-10: the helper mutates
+// the in-memory TaskEscalation (DiagnosticDone=false, RecoveryAttempts++,
+// LastDiagnosticVerdict, LastDiagnosticReason) AND persists the change so a
+// subsequent LoadEscalationState returns identical state with StateVersion
+// bumped to CurrentEscalationStateVersion.
+func TestApplyRecoveryReset_RoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:         dir,
+			MaxRecoveryAttempts: 3,
+		},
+	}
+
+	taskText := "round-trip-task"
+	te := &TaskEscalation{
+		DiagnosticDone:        true,
+		RecoveryAttempts:      0,
+		LastDiagnosticVerdict: "",
+		LastDiagnosticReason:  "",
+	}
+
+	r.applyRecoveryReset(te, taskText, "rewrite", "approach was wrong")
+
+	// In-memory mutations.
+	if te.DiagnosticDone {
+		t.Errorf("in-memory DiagnosticDone = true, want false")
+	}
+	if te.RecoveryAttempts != 1 {
+		t.Errorf("in-memory RecoveryAttempts = %d, want 1", te.RecoveryAttempts)
+	}
+	if te.LastDiagnosticVerdict != "rewrite" {
+		t.Errorf("in-memory LastDiagnosticVerdict = %q, want %q",
+			te.LastDiagnosticVerdict, "rewrite")
+	}
+	if te.LastDiagnosticReason != "approach was wrong" {
+		t.Errorf("in-memory LastDiagnosticReason = %q, want %q",
+			te.LastDiagnosticReason, "approach was wrong")
+	}
+
+	// Persistence round-trip.
+	loaded, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState after applyRecoveryReset: %v", err)
+	}
+	got, ok := loaded[TaskHash(taskText)]
+	if !ok {
+		t.Fatalf("persisted state missing for taskText=%q", taskText)
+	}
+	if got.DiagnosticDone {
+		t.Errorf("persisted DiagnosticDone = true, want false")
+	}
+	if got.RecoveryAttempts != 1 {
+		t.Errorf("persisted RecoveryAttempts = %d, want 1", got.RecoveryAttempts)
+	}
+	if got.LastDiagnosticVerdict != "rewrite" {
+		t.Errorf("persisted LastDiagnosticVerdict = %q, want %q",
+			got.LastDiagnosticVerdict, "rewrite")
+	}
+	if got.LastDiagnosticReason != "approach was wrong" {
+		t.Errorf("persisted LastDiagnosticReason = %q, want %q",
+			got.LastDiagnosticReason, "approach was wrong")
+	}
+	if got.StateVersion != CurrentEscalationStateVersion {
+		t.Errorf("persisted StateVersion = %d, want %d (persistEscalation must bump)",
+			got.StateVersion, CurrentEscalationStateVersion)
+	}
+}
+
 // runnerForRecoveryResetTest builds a minimal Runner with a stub logger and a
 // throwaway project root so applyRecoveryReset can persist state without
 // failing on a missing .ralph directory. Returns the Runner plus the resolved

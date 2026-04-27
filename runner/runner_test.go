@@ -9190,16 +9190,23 @@ func TestRunner_Execute_SpinningCounterReset(t *testing.T) {
 
 // TestRunner_Execute_ExhaustedDiagnosticContinue verifies the EXHAUSTED trigger integration:
 // when execute attempts exhaust with dirty files changed, handleExhausted is called. If diagnostic
-// returns "continue", executeAttempts resets and the loop retries. Second exhaustion with
-// DiagnosticDone=true falls through to the existing error return (AC-1, AC-2).
+// returns "continue", DiagnosticContinueCount increments and executeAttempts resets.
+//
+// Story 31-1 (Epic 31): the prior "DiagnosticDone set once permanently" invariant is removed.
+// Diagnostic now fires on each exhaustion until RecoveryAttempts >= MaxRecoveryAttempts (economic
+// budget). With "continue" verdict the helper applyRecoveryReset is NOT called (AC-7) — counter
+// stays at 0, but DiagnosticContinueCount caps at 1 (M-1 invariant). Second "continue" hits the
+// cap → handleDecompose → escalationRetry, and the run halts via the escalation-halt path with
+// the cumulative diagnostic invocations recorded.
 func TestRunner_Execute_ExhaustedDiagnosticContinue(t *testing.T) {
 	tmpDir := t.TempDir()
 	initGitRepo(t, tmpDir)
 	t.Setenv("MOCK_CLAUDE_PROJECT_ROOT", tmpDir)
 
 	// 2 execute steps: both produce dirty files but no commit.
-	// Step 1: creates file1 → executeAttempts=1 >= MaxIterations=1 → dirty changed → EXHAUSTED → "continue" → reset.
-	// Step 2: creates file2 → executeAttempts=1 >= 1 → DiagnosticDone=true → fall through → error.
+	// Step 1: creates file1 → executeAttempts=1 >= MaxIterations=1 → dirty changed → EXHAUSTED → "continue" → reset (counter=0, DiagnosticContinueCount=1).
+	// Step 2: creates file2 → executeAttempts=1 >= 1 → EXHAUSTED → "continue" again, but DiagnosticContinueCount already 1 → handleDecompose path → escalationRetry.
+	// Story 31-1 (Epic 31): diagnostic re-fires on each exhaustion now (no permanent DiagnosticDone latch).
 	scenario := testutil.Scenario{
 		Name: "exhausted-continue",
 		Steps: []testutil.ScenarioStep{
@@ -9221,16 +9228,14 @@ func TestRunner_Execute_ExhaustedDiagnosticContinue(t *testing.T) {
 	}
 
 	_, err := r.Execute(context.Background())
-	// Second exhaustion: DiagnosticDone=true → no EXHAUSTED trigger → fall through → error.
 	if err == nil {
 		t.Fatal("Execute: want error (exhausted after diagnostic), got nil")
 	}
-	if !errors.Is(err, config.ErrMaxRetries) {
-		t.Errorf("errors.Is(err, ErrMaxRetries): want true; err = %v", err)
-	}
-	// Diagnostic called exactly once (DiagnosticDone prevents second call).
-	if diagnosticCount != 1 {
-		t.Errorf("diagnosticCount = %d, want 1", diagnosticCount)
+	// Story 31-1: diagnostic fires on every exhaustion now. With 2 exhaustions and "continue"
+	// returned by the spy, count is 2 (was 1 pre-31-1 due to DiagnosticDone latch).
+	if diagnosticCount != 2 {
+		t.Errorf("diagnosticCount = %d, want 2 (Story 31-1 removed DiagnosticDone permanent set)",
+			diagnosticCount)
 	}
 }
 

@@ -2209,7 +2209,14 @@ func (r *Runner) execute(ctx context.Context) error {
 								if escErr != nil {
 									return fmt.Errorf("runner: handle exhausted: %w", escErr)
 								}
-								taskEsc.DiagnosticDone = true
+								// Story 31-1 (Epic 31): DiagnosticDone is now managed by applyRecoveryReset
+								// (which clears the flag on rewrite/epic_regen). For escalationRetry the
+								// flag remains in its prior state (no recovery action took place);
+								// for rewrite/epic_regen the helper resets it to false so the next
+								// exhaustion re-triggers diagnostic within the MaxRecoveryAttempts budget.
+								// Old code (pre-31-1) set DiagnosticDone=true here to make the diagnostic
+								// fire only once per task — that line is removed; convergence is now bounded
+								// by RecoveryAttempts >= MaxRecoveryAttempts in handleExhausted (AC-8).
 								r.persistEscalation(TaskHash(taskText), &taskEsc)
 								if r.Metrics != nil {
 									r.Metrics.RecordRetry("exhausted")
@@ -2223,12 +2230,11 @@ func (r *Runner) execute(ctx context.Context) error {
 									consecutiveNoCommit = 0
 									prevFindingsHash = ""
 									hallucCount = 0 // Story 27.2: reset P3 state
-									// Story 31-1 (Epic 31): record recovery action and reset DiagnosticDone
-									// for the next exhaustion. LastDiagnosticReason is empty here because
-									// handleExhausted has already mutated taskEsc internally; future stories
-									// will plumb the reason through. For 31-1 the verdict is sufficient
-									// for the economic-budget counter to advance.
-									r.applyRecoveryReset(&taskEsc, taskText, "rewrite", taskEsc.LastDiagnosticReason)
+									// Story 31-1 (Epic 31): record recovery action under economic budget.
+									// reason is "" here because handleExhausted does not return it; the
+									// reason will be plumbed in Story 31-3 when runDiagnosticAndRoute is
+									// extracted. Until then LastDiagnosticReason stays empty in state.json.
+									r.applyRecoveryReset(&taskEsc, taskText, "rewrite", "")
 									continue
 								case escalationEpicRegen:
 									// Epic regen overwrites sprint-tasks.md — reset counters for new tasks.
@@ -2236,7 +2242,7 @@ func (r *Runner) execute(ctx context.Context) error {
 									consecutiveNoCommit = 0
 									prevFindingsHash = ""
 									hallucCount = 0 // Story 27.2: reset P3 state
-									r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", taskEsc.LastDiagnosticReason)
+									r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", "")
 									continue
 								case escalationHalt:
 									if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
@@ -2558,14 +2564,15 @@ func (r *Runner) execute(ctx context.Context) error {
 					prevFindingsHash = ""
 					hallucCount = 0
 					// Story 31-1 (Epic 31): record recovery action under economic budget.
-					r.applyRecoveryReset(&taskEsc, taskText, "rewrite", taskEsc.LastDiagnosticReason)
+					// `reason` is the local variable populated from ftzDiag.Reason above.
+					r.applyRecoveryReset(&taskEsc, taskText, "rewrite", reason)
 					continue
 				case escalationEpicRegen:
 					reviewCycles = 0
 					consecutiveNoCommit = 0
 					prevFindingsHash = ""
 					hallucCount = 0
-					r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", taskEsc.LastDiagnosticReason)
+					r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", reason)
 					continue
 				case escalationSkipFindings:
 					r.acceptAsClean(ctx, taskText, "HIGH_FILL_PCT", &taskEsc, log)
@@ -2941,14 +2948,15 @@ func (r *Runner) execute(ctx context.Context) error {
 						prevFindingsHash = ""
 						hallucCount = 0
 						// Story 31-1 (Epic 31): record recovery action under economic budget.
-						r.applyRecoveryReset(&taskEsc, taskText, "rewrite", taskEsc.LastDiagnosticReason)
+						// `reason` is the local variable populated from ftzDiag.Reason above.
+						r.applyRecoveryReset(&taskEsc, taskText, "rewrite", reason)
 						continue
 					case escalationEpicRegen:
 						reviewCycles = 0
 						consecutiveNoCommit = 0
 						prevFindingsHash = ""
 						hallucCount = 0
-						r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", taskEsc.LastDiagnosticReason)
+						r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", reason)
 						continue
 					case escalationSkipFindings:
 						// Smoke-test disagreed with reviewer — accept as clean (cf. handleSpinning case).
@@ -3064,8 +3072,10 @@ func (r *Runner) execute(ctx context.Context) error {
 					consecutiveNoCommit = 0
 					prevFindingsHash = ""
 					hallucCount = 0 // Story 27.2: reset P3 state
-					// Story 31-1 (Epic 31): record recovery action under economic budget.
-					r.applyRecoveryReset(&taskEsc, taskText, "rewrite", taskEsc.LastDiagnosticReason)
+					// Story 31-1 (Epic 31): record recovery action under economic budget. handleSpinning
+					// does not return diagnostic reason — pass "" (Variant A; Story 31-3 will plumb it
+					// through when runDiagnosticAndRoute is extracted).
+					r.applyRecoveryReset(&taskEsc, taskText, "rewrite", "")
 					continue // restart review cycle loop
 
 				case escalationEpicRegen:
@@ -3074,7 +3084,7 @@ func (r *Runner) execute(ctx context.Context) error {
 					consecutiveNoCommit = 0
 					prevFindingsHash = ""
 					hallucCount = 0 // Story 27.2: reset P3 state
-					r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", taskEsc.LastDiagnosticReason)
+					r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", "")
 					continue // retry with regenerated tasks
 
 				case escalationRetry:

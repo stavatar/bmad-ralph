@@ -1177,6 +1177,7 @@ func TestConfig_Validate_HappyPath(t *testing.T) {
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
 		TailReplanMax:       1,
+		MaxRecoveryAttempts: 3,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: unexpected error: %v", err)
@@ -1201,6 +1202,7 @@ func TestConfig_Validate_Errors(t *testing.T) {
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
 		TailReplanMax:       1,
+		MaxRecoveryAttempts: 3,
 	}
 
 	tests := []struct {
@@ -1485,6 +1487,7 @@ func TestConfig_Validate_R1Limits(t *testing.T) {
 		ReviewLightMaxFiles:   5,
 		ReviewLightMaxLines:   50,
 		TailReplanMax:         1,
+		MaxRecoveryAttempts:   3,
 		HighFillPctThreshold:  DefaultHighFillPctThreshold,
 		HighFillPctRetryLimit: DefaultHighFillPctRetryLimit,
 	}
@@ -1563,6 +1566,7 @@ func TestConfig_Validate_EnvFallbackCallLimit(t *testing.T) {
 		ReviewLightMaxFiles:   5,
 		ReviewLightMaxLines:   50,
 		TailReplanMax:         1,
+		MaxRecoveryAttempts:   3,
 		HighFillPctThreshold:  DefaultHighFillPctThreshold,
 		HighFillPctRetryLimit: DefaultHighFillPctRetryLimit,
 		EnvFallbackCallLimit:  DefaultEnvFallbackCallLimit,
@@ -1619,6 +1623,7 @@ func TestConfig_Validate_SimilarityDisabledSkipsThresholdValidation(t *testing.T
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
 		TailReplanMax:       1,
+		MaxRecoveryAttempts: 3,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: similarity disabled should skip threshold validation, got: %v", err)
@@ -1643,6 +1648,7 @@ func TestConfig_Validate_SimilarityEnabledValid(t *testing.T) {
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
 		TailReplanMax:       1,
+		MaxRecoveryAttempts: 3,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: valid similarity config should pass, got: %v", err)
@@ -1667,6 +1673,7 @@ func TestConfig_Validate_EmptySeverity(t *testing.T) {
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
 		TailReplanMax:       1,
+		MaxRecoveryAttempts: 3,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: empty severity should be valid, got: %v", err)
@@ -1691,6 +1698,7 @@ func TestConfig_Validate_SerenaSyncTrigger(t *testing.T) {
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
 		TailReplanMax:       1,
+		MaxRecoveryAttempts: 3,
 	}
 
 	tests := []struct {
@@ -1745,6 +1753,7 @@ func TestConfig_Validate_SerenaSyncMaxTurns(t *testing.T) {
 		ReviewLightMaxFiles: 5,
 		ReviewLightMaxLines: 50,
 		TailReplanMax:       1,
+		MaxRecoveryAttempts: 3,
 	}
 
 	tests := []struct {
@@ -2362,11 +2371,11 @@ func TestConfig_Defaults_MaxRecoveryAttempts(t *testing.T) {
 	}
 }
 
-// TestConfig_Validate_MaxRecoveryAttemptsLimits verifies range validation for the
-// economic-budget bound on diagnostic recovery actions per task — covers Story
-// 31-1 AC-19. Zero is accepted as "not set" (applyEscalationDefaults will
-// substitute the default in Load); negative and > 10 values are rejected as
-// explicit user errors. Mirrors the MaxDecomposeDepth zero-as-default pattern.
+// TestConfig_Validate_MaxRecoveryAttemptsLimits verifies strict range validation
+// [1, 10] for the economic-budget bound on diagnostic recovery actions per task
+// — covers Story 31-1 AC-20. Zero, negative, and > 10 values are rejected;
+// applyEscalationDefaults substitutes DefaultMaxRecoveryAttempts before Validate
+// runs in Load, so user-set zero never reaches Validate in production.
 func TestConfig_Validate_MaxRecoveryAttemptsLimits(t *testing.T) {
 	baseCfg := func() *Config {
 		c := defaultConfig()
@@ -2381,7 +2390,7 @@ func TestConfig_Validate_MaxRecoveryAttemptsLimits(t *testing.T) {
 		wantErrSubstr string
 	}{
 		{"negative -1 rejected", -1, "max_recovery_attempts must be in [1, 10]"},
-		{"zero accepted (deferred to applyEscalationDefaults)", 0, ""},
+		{"zero rejected (strict lower bound)", 0, "max_recovery_attempts must be in [1, 10]"},
 		{"one accepted (lower boundary)", 1, ""},
 		{"three accepted (default)", 3, ""},
 		{"ten accepted (upper boundary)", 10, ""},
@@ -2523,6 +2532,7 @@ func TestConfig_Validate_ValidEscalationFields(t *testing.T) {
 		EscalationBudgetUSD:   2.0,
 		MaxDecomposeDepth:     3,
 		DecomposeBranchFactor: 4,
+		MaxRecoveryAttempts:   3,
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate: unexpected error: %v", err)

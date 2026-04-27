@@ -657,12 +657,6 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 
 	log.Info("[escalation] diagnostic", "action", result.Action, "reason", result.Reason)
 
-	// Story 31-1 (Epic 31): record diagnostic reason on the escalation state so
-	// the Execute-loop callsite can pass it through to applyRecoveryReset for
-	// memory of the previous verdict (Story 31-2 will read this in subsequent
-	// diagnostic prompts). Stored before delegation so it survives the return path.
-	taskEsc.LastDiagnosticReason = result.Reason
-
 	switch result.Action {
 	case "continue":
 		if taskEsc.DiagnosticContinueCount >= 1 {
@@ -722,10 +716,6 @@ func (r *Runner) handleSpinning(ctx context.Context, taskEsc *TaskEscalation) (e
 	}
 
 	log.Info("[escalation] spinning diagnostic", "action", diag.Action, "reason", diag.Reason)
-
-	// Story 31-1 (Epic 31): record diagnostic reason on the escalation state so
-	// the SPINNING callsite in Execute can pass it through applyRecoveryReset.
-	taskEsc.LastDiagnosticReason = diag.Reason
 
 	switch diag.Action {
 	case "continue":
@@ -788,11 +778,6 @@ func (r *Runner) handleFilterToZero(ctx context.Context, taskEsc *TaskEscalation
 	}
 
 	log.Info("[escalation] filter-to-zero diagnostic", "action", diag.Action, "reason", diag.Reason)
-
-	// Story 31-1 (Epic 31): record diagnostic reason on the escalation state so
-	// the FILTER_TO_ZERO / HIGH_FILL_PCT callsites in Execute can pass it through
-	// applyRecoveryReset.
-	taskEsc.LastDiagnosticReason = diag.Reason
 
 	switch diag.Action {
 	case "continue":

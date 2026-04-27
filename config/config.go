@@ -498,13 +498,13 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: validate: decompose_branch_factor must be in [0, 5], got %d", c.DecomposeBranchFactor)
 	}
 	// Story 31-1 (Epic 31): economic bound on diagnostic recovery actions per
-	// task. Allowed range [1, 10] (1 = diagnostic runs once and halts on first
-	// verdict requiring action; 10 = upper bound mirroring MaxIterations practical
-	// max). Zero is treated as "not set" and substituted by applyEscalationDefaults
-	// before Validate runs in production (Load); hand-built test Configs that
-	// leave the field at zero pass Validate (mirrors MaxDecomposeDepth pattern).
-	// Negative values and values above 10 are explicit user errors.
-	if c.MaxRecoveryAttempts < 0 || c.MaxRecoveryAttempts > 10 {
+	// task. Strict range [1, 10] per AC-20: 1 = diagnostic runs once and halts
+	// on first verdict requiring action; 10 = upper bound mirroring MaxIterations
+	// practical max. Production code path Load → applyEscalationDefaults
+	// substitutes DefaultMaxRecoveryAttempts before Validate, so zero is rejected
+	// here only via hand-built test Configs that skip applyEscalationDefaults —
+	// those tests must set MaxRecoveryAttempts explicitly to a valid value (3).
+	if c.MaxRecoveryAttempts < 1 || c.MaxRecoveryAttempts > 10 {
 		return fmt.Errorf("config: validate: max_recovery_attempts must be in [1, 10], got %d", c.MaxRecoveryAttempts)
 	}
 	return nil
