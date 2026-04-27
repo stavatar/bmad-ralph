@@ -148,9 +148,10 @@ type TaskEscalation struct {
 	// after that, handleStuck delegates to runDiagnosticAndRoute.
 	ErrorInjectionRetries int `json:"error_injection_retries"`
 	// WasRewritten — informational flag, set after handleRewrite succeeds
-	// (escalation.go:1293). Preserved on the struct for EscalationHistory
-	// post-mortem analysis. Story 31-3: NOT used for routing — was M-2 fast-path
-	// trigger in handleStuck before; that fast path is removed.
+	// (see handleRewrite in this file for the setter). Preserved on the struct
+	// for EscalationHistory post-mortem analysis. Story 31-3: NOT used for
+	// routing — was M-2 fast-path trigger in handleStuck before; that fast
+	// path is removed.
 	WasRewritten bool `json:"was_rewritten"`
 	DiagnosticDone          bool             `json:"diagnostic_done"`
 	DiagnosticContinueCount int              `json:"diagnostic_continue_count"`
@@ -518,7 +519,7 @@ func GenerateEnvFixTask(ctx context.Context, cfg *config.Config, issue EnvIssue,
 //     runDiagnosticAndRoute("STUCK_DIAGNOSTIC") — symmetric with EXHAUSTED/SPINNING.
 //
 // WasRewritten field is no longer used for routing decisions; setter in
-// handleRewrite (escalation.go:1293) is preserved for informational logging.
+// handleRewrite (see this file) is preserved for informational logging.
 func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
 	log := r.logger()
 
