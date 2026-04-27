@@ -576,10 +576,10 @@ func (r *Runner) retryEscalationCall(ctx context.Context, stepName string, fn fu
 //	FILTER_TO_ZERO  (runner.go ~line 2919)
 //	SPINNING        (runner.go ~line 3038)
 //
-// Does NOT increment for escalationRetry/escalationContinue (the task context
-// did not change) or escalationDecompose (the parent task is replaced by
-// subtasks via InsertSubtasks; convergence for decomposition is bounded by
-// MaxDecomposeDepth, not MaxRecoveryAttempts).
+// Does NOT increment for escalationRetry (handler returned retry — task
+// context unchanged, e.g. continue verdict or decompose handled internally
+// where parent is replaced by subtasks; convergence for decomposition is
+// bounded by MaxDecomposeDepth, not MaxRecoveryAttempts).
 func (r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, taskText, verdict, reason string) {
 	taskEsc.DiagnosticDone = false
 	taskEsc.RecoveryAttempts++

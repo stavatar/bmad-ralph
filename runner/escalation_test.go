@@ -3652,71 +3652,62 @@ func assertRecoveryReset(t *testing.T, r *Runner, projectRoot, taskText, wantVer
 	_ = r // kept for future logger-spy assertions
 }
 
-// TestExecute_DiagnosticDoneReset_AfterRewrite_FromExhausted covers AC-10:
-// EXHAUSTED branch returns escalationRewrite → applyRecoveryReset clears
-// DiagnosticDone, increments RecoveryAttempts, records verdict "rewrite".
-func TestExecute_DiagnosticDoneReset_AfterRewrite_FromExhausted(t *testing.T) {
-	r, root := runnerForRecoveryResetTest(t)
-	taskText := "exhausted-rewrite-task"
-	te := &TaskEscalation{DiagnosticDone: true} // simulates handleExhausted having set the flag
-	r.applyRecoveryReset(te, taskText, "rewrite", "approach wrong")
-	if te.DiagnosticDone {
-		t.Errorf("in-memory DiagnosticDone = true, want false")
+// TestApplyRecoveryReset_FromAllCallsites covers Story 31-1 AC-10..AC-14: the
+// helper invariant (DiagnosticDone=false, RecoveryAttempts++, verdict+reason
+// stored, state persisted) holds for every Execute-loop callsite × verdict
+// combination. Case names encode <callsite>/<verdict> for trace-ability with
+// the four call sites in runner.go (EXHAUSTED ~2212, HIGH_FILL_PCT ~2539,
+// FILTER_TO_ZERO ~2919, SPINNING ~3038) — Story D.3 enum-switch-completeness.
+//
+// Helper itself is location-agnostic (it does not branch on call site), so the
+// table proves uniform behaviour by exercising the 5 production combinations
+// with distinct taskText/reason payloads to defeat false-positive determinism.
+func TestApplyRecoveryReset_FromAllCallsites(t *testing.T) {
+	tests := []struct {
+		name     string // <callsite>/<verdict>
+		taskText string
+		verdict  string
+		reason   string
+	}{
+		{"exhausted/rewrite", "exhausted-rewrite-task", "rewrite", "approach wrong"},
+		{"exhausted/epic_regen", "exhausted-epicregen-task", "epic_regen", "plan-level conflict"},
+		{"spinning/rewrite", "spinning-rewrite-task", "rewrite", "spinning rewrite reason"},
+		{"filter_to_zero/rewrite", "filtertozero-rewrite-task", "rewrite", "filter-to-zero rewrite reason"},
+		{"high_fill_pct/rewrite", "highfillpct-rewrite-task", "rewrite", "high-fill-pct rewrite reason"},
 	}
-	if te.RecoveryAttempts != 1 {
-		t.Errorf("in-memory RecoveryAttempts = %d, want 1", te.RecoveryAttempts)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r, root := runnerForRecoveryResetTest(t)
+			te := &TaskEscalation{DiagnosticDone: true} // simulates handler having set the flag
+			r.applyRecoveryReset(te, tc.taskText, tc.verdict, tc.reason)
+
+			// In-memory mutations.
+			if te.DiagnosticDone {
+				t.Errorf("in-memory DiagnosticDone = true, want false")
+			}
+			if te.RecoveryAttempts != 1 {
+				t.Errorf("in-memory RecoveryAttempts = %d, want 1", te.RecoveryAttempts)
+			}
+
+			// Persistence + StateVersion bump (cross-cut with AC-22.5).
+			assertRecoveryReset(t, r, root, tc.taskText, tc.verdict, tc.reason, 1)
+		})
 	}
-	assertRecoveryReset(t, r, root, taskText, "rewrite", "approach wrong", 1)
 }
 
-// TestExecute_DiagnosticDoneReset_AfterEpicRegen_FromExhausted covers AC-11:
-// EXHAUSTED branch returns escalationEpicRegen → counter advances, verdict
-// stored as "epic_regen".
-func TestExecute_DiagnosticDoneReset_AfterEpicRegen_FromExhausted(t *testing.T) {
-	r, root := runnerForRecoveryResetTest(t)
-	taskText := "exhausted-epicregen-task"
-	te := &TaskEscalation{DiagnosticDone: true}
-	r.applyRecoveryReset(te, taskText, "epic_regen", "plan-level conflict")
-	assertRecoveryReset(t, r, root, taskText, "epic_regen", "plan-level conflict", 1)
-}
-
-// TestExecute_DiagnosticDoneReset_AfterRewrite_FromSpinning covers AC-12:
-// SPINNING callsite returns escalationRewrite → counter advances symmetrically
-// with the EXHAUSTED branch (Story D.3 enum-switch-completeness invariant).
-func TestExecute_DiagnosticDoneReset_AfterRewrite_FromSpinning(t *testing.T) {
-	r, root := runnerForRecoveryResetTest(t)
-	taskText := "spinning-rewrite-task"
-	te := &TaskEscalation{DiagnosticDone: true}
-	r.applyRecoveryReset(te, taskText, "rewrite", "spinning rewrite reason")
-	assertRecoveryReset(t, r, root, taskText, "rewrite", "spinning rewrite reason", 1)
-}
-
-// TestExecute_DiagnosticDoneReset_AfterRewrite_FromFilterToZero covers AC-13:
-// FILTER_TO_ZERO callsite returns escalationRewrite → counter advances.
-func TestExecute_DiagnosticDoneReset_AfterRewrite_FromFilterToZero(t *testing.T) {
-	r, root := runnerForRecoveryResetTest(t)
-	taskText := "filtertozero-rewrite-task"
-	te := &TaskEscalation{DiagnosticDone: true}
-	r.applyRecoveryReset(te, taskText, "rewrite", "filter-to-zero rewrite reason")
-	assertRecoveryReset(t, r, root, taskText, "rewrite", "filter-to-zero rewrite reason", 1)
-}
-
-// TestExecute_DiagnosticDoneReset_AfterRewrite_FromHighFillPct covers AC-14:
-// HIGH_FILL_PCT callsite returns escalationRewrite → counter advances.
-func TestExecute_DiagnosticDoneReset_AfterRewrite_FromHighFillPct(t *testing.T) {
-	r, root := runnerForRecoveryResetTest(t)
-	taskText := "highfillpct-rewrite-task"
-	te := &TaskEscalation{DiagnosticDone: true}
-	r.applyRecoveryReset(te, taskText, "rewrite", "high-fill-pct rewrite reason")
-	assertRecoveryReset(t, r, root, taskText, "rewrite", "high-fill-pct rewrite reason", 1)
-}
-
-// TestExecute_DiagnosticDoneNotReset_AfterRetry covers AC-15: when the verdict
-// is escalationRetry/escalationContinue (handled inline in handleExhausted by
-// incrementing DiagnosticContinueCount, NOT calling applyRecoveryReset), the
-// counter and flag remain unchanged. The test simulates the no-op by NOT
-// invoking the helper and asserting the state is untouched after persist.
-func TestExecute_DiagnosticDoneNotReset_AfterRetry(t *testing.T) {
+// TestPersistEscalation_DoesNotMutateRecoveryFields_AfterRetry covers Story
+// 31-1 AC-15: when the diagnostic verdict is "continue", handleExhausted
+// returns escalationRetry without invoking applyRecoveryReset. The Execute
+// loop then persists state via the existing persistEscalation call — this
+// test verifies the persist step preserves DiagnosticDone, RecoveryAttempts,
+// and LastDiagnosticVerdict at their pre-call values (defense-in-depth
+// against a future regression where persistEscalation might inadvertently
+// touch counter fields). The static invariant "applyRecoveryReset is NOT
+// called on the retry path" is enforced by the Execute loop switch
+// structure in runner.go and is exercised end-to-end by
+// TestRunner_Execute_ExhaustedDiagnosticContinue (runner_test.go).
+func TestPersistEscalation_DoesNotMutateRecoveryFields_AfterRetry(t *testing.T) {
 	r, root := runnerForRecoveryResetTest(t)
 	taskText := "retry-task"
 	te := &TaskEscalation{
@@ -3724,7 +3715,6 @@ func TestExecute_DiagnosticDoneNotReset_AfterRetry(t *testing.T) {
 		RecoveryAttempts:        0,
 		DiagnosticContinueCount: 1,
 	}
-	// Mirror handleExhausted's "continue" branch: persist the unchanged state.
 	r.persistEscalation(TaskHash(taskText), te)
 
 	loaded, err := LoadEscalationState(root)
@@ -3736,29 +3726,33 @@ func TestExecute_DiagnosticDoneNotReset_AfterRetry(t *testing.T) {
 		t.Fatalf("missing persisted state for taskText=%q", taskText)
 	}
 	if !got.DiagnosticDone {
-		t.Errorf("DiagnosticDone = false, want true (retry must NOT reset the flag)")
+		t.Errorf("DiagnosticDone = false, want true (persist must preserve flag on retry path)")
 	}
 	if got.RecoveryAttempts != 0 {
-		t.Errorf("RecoveryAttempts = %d, want 0 (retry must NOT increment)", got.RecoveryAttempts)
+		t.Errorf("RecoveryAttempts = %d, want 0 (persist must NOT increment counter)", got.RecoveryAttempts)
 	}
 	if got.LastDiagnosticVerdict != "" {
 		t.Errorf("LastDiagnosticVerdict = %q, want empty", got.LastDiagnosticVerdict)
 	}
 }
 
-// TestExecute_DiagnosticDoneNotReset_AfterDecompose covers AC-16: handleDecompose
-// returns escalationRetry from inside handleExhausted; no applyRecoveryReset
-// callsite fires for decompose. The parent task's RecoveryAttempts stays at 0
-// because the parent is replaced by subtasks (new TaskHash); convergence for
-// the subtasks is bounded by MaxDecomposeDepth, not MaxRecoveryAttempts.
-func TestExecute_DiagnosticDoneNotReset_AfterDecompose(t *testing.T) {
+// TestPersistEscalation_DoesNotMutateRecoveryFields_AfterDecompose covers
+// Story 31-1 AC-16: when handleExhausted internally routes to
+// handleDecompose, decomposition replaces the parent task with subtasks via
+// InsertSubtasks (new TaskHash), and the parent's escalationRetry return
+// from the helper does NOT trigger applyRecoveryReset in the Execute loop.
+// This test exercises the persist step with parent-task state to confirm
+// that RecoveryAttempts on the parent stays at 0 — convergence for the
+// new subtasks is bounded by MaxDecomposeDepth (Story D.1), not by
+// MaxRecoveryAttempts (Story 31-1). The Execute-loop end-to-end behaviour
+// for the decompose path is covered by tests in runner_test.go.
+func TestPersistEscalation_DoesNotMutateRecoveryFields_AfterDecompose(t *testing.T) {
 	r, root := runnerForRecoveryResetTest(t)
 	taskText := "decompose-task"
 	te := &TaskEscalation{
 		DiagnosticDone:   true,
 		RecoveryAttempts: 0,
 	}
-	// handleDecompose mutates state internally but does NOT call applyRecoveryReset.
 	r.persistEscalation(TaskHash(taskText), te)
 
 	loaded, err := LoadEscalationState(root)
