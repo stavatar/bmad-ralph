@@ -65,8 +65,11 @@ Production smoke-test 2026-04-27 на codeLearnPlatform: задача `app.ts re
 **AC-1 (helper RunCommandCapture):** Создан новый файл `runner/exec_helper.go`. Содержит:
 ```go
 // RunCommandCapture executes cmd, capturing stdout and stderr separately into
-// in-memory buffers. Stderr is ALWAYS returned (even when err == nil) — callers
-// pass it into WrapExecError or DEBUG-level logs.
+// in-memory buffers and measuring wall-clock duration. Stderr is ALWAYS
+// returned (even when err == nil) — callers pass it into WrapExecError or
+// DEBUG-level logs. Duration is ALWAYS returned (zero only when cmd.Run() did
+// not start) — callers log it as `duration_ms` to satisfy AC-4 timing
+// observability without per-callsite time.Now() bookkeeping.
 //
 // Stderr is truncated only when total bytes written to the pipe exceed
 // MaxCapturedStderrSize (1 MB). Truncation appends a marker
@@ -79,9 +82,9 @@ Production smoke-test 2026-04-27 на codeLearnPlatform: задача `app.ts re
 // whose stderr is diagnostic signal (git, claude CLI, sh -c verify, etc.).
 // Counter-example: session/session.go:97-105 already captures stderr via
 // per-call buffer and is the canonical pattern this helper generalizes.
-func RunCommandCapture(ctx context.Context, cmd *exec.Cmd) (stdout []byte, stderr []byte, err error)
+func RunCommandCapture(ctx context.Context, cmd *exec.Cmd) (stdout []byte, stderr []byte, duration time.Duration, err error)
 ```
-Реализация: настраивает `cmd.Stdout = &stdoutBuf` и `cmd.Stderr = <truncating writer>` где truncating writer ограничивает запись `MaxCapturedStderrSize` байт и проставляет marker при overflow. Запускает `cmd.Run()`. Возвращает `(stdoutBuf.Bytes(), stderrBytes, err)`. Контракт: stderr возвращается **всегда**, даже при `err == nil` или `err == nil && cmd.Run` exit=0. Контекст `ctx` — не используется внутри (cmd уже создан с CommandContext); параметр оставлен для consistency и будущей telemetry.
+Реализация: настраивает `cmd.Stdout = &stdoutBuf` и `cmd.Stderr = <truncating writer>` где truncating writer ограничивает запись `MaxCapturedStderrSize` байт и проставляет marker при overflow. Засекает `start := time.Now()` перед `cmd.Run()`, вычисляет `duration := time.Since(start)` после. Возвращает `(stdoutBuf.Bytes(), stderrBytes, duration, err)`. Контракт: stderr и duration возвращаются **всегда**, даже при `err == nil` или `err == nil && cmd.Run` exit=0. Контекст `ctx` — не используется внутри (cmd уже создан с CommandContext); параметр оставлен для consistency и будущей telemetry. **Duration в return tuple** закрывает AC-4 «логирование длительности» без per-callsite `time.Now()` обвязки.
 
 **AC-1b (helper RunCommandCapture без context):** Реализация `RunCommandCapture` ДОЛЖНА работать корректно когда `cmd` создан через обычный `exec.Command` (без context) — `cmd/ralph/plan.go:587 createWaveTag` использует именно такой паттерн. AC-1 контракт допускает оба варианта.
 
@@ -270,7 +273,7 @@ Helper `RunCommandCapture` — простая функция, не интерф�
 
 `runner/git.go:HealthCheck` возвращает `ErrDirtyTree`/`ErrDetachedHead`/`ErrMergeInProgress` через `fmt.Errorf("...: %w", sentinel)`. После AC-2 рефакторинга:
 ```go
-out, stderr, err := RunCommandCapture(ctx, cmd)
+out, stderr, _, err := RunCommandCapture(ctx, cmd) // duration discarded inside HealthCheck (no logging here)
 if err != nil {
     var exitErr *exec.ExitError
     if errors.As(err, &exitErr) {
