@@ -1088,7 +1088,14 @@ func TestHandleStuck_InjectsVerifyOutput(t *testing.T) {
 	}
 }
 
-// TestHandleStuck_RetriesIncrement verifies ErrorInjectionRetries is incremented (AC-2).
+// TestHandleStuck_RetriesIncrement verifies ErrorInjectionRetries is incremented
+// once on the first stuck call (Step 1 path).
+//
+// Story 31-3: Step 1 only fires when ErrorInjectionRetries < 1. Subsequent
+// stuck calls delegate to runDiagnosticAndRoute and do NOT increment the
+// counter (semantic change from pre-31-3 where Step 1 ran up to 2 times).
+// This test verifies the new single-increment semantics; the diagnostic
+// delegation path is covered by TestHandleStuck_AfterErrorInjection_CallsDiagnostic.
 func TestHandleStuck_RetriesIncrement(t *testing.T) {
 	r := &Runner{Cfg: &config.Config{}}
 	te := &TaskEscalation{}
@@ -1099,20 +1106,22 @@ func TestHandleStuck_RetriesIncrement(t *testing.T) {
 	if te.ErrorInjectionRetries != 1 {
 		t.Errorf("after first call: ErrorInjectionRetries = %d, want 1", te.ErrorInjectionRetries)
 	}
-
-	if _, err := r.handleStuck(context.Background(), te); err != nil {
-		t.Fatalf("second call error: %v", err)
-	}
-	if te.ErrorInjectionRetries != 2 {
-		t.Errorf("after second call: ErrorInjectionRetries = %d, want 2", te.ErrorInjectionRetries)
-	}
 }
 
-// TestHandleStuck_EscalatesToRewrite verifies ErrorInjectionRetries>=2 escalates to handleRewrite (AC-3).
+// TestHandleStuck_EscalatesToRewrite verifies that after the first stuck call
+// (ErrorInjectionRetries >= 1) handleStuck delegates to runDiagnosticAndRoute
+// and routes to handleRewrite when the diagnostic verdict is "rewrite".
+//
+// Story 31-3 rewrite: pre-31-3 hardcoded "ErrorInjectionRetries >= 2 → handleRewrite"
+// is removed; routing is now driven by the diagnostic verdict via the helper.
 func TestHandleStuck_EscalatesToRewrite(t *testing.T) {
 	r := &Runner{
 		Cfg: &config.Config{
 			ProjectRoot: t.TempDir(),
+		},
+		Git: &exhaustedGitClient{},
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+			return &DiagnosticResult{Action: "rewrite", Reason: "stuck"}, nil
 		},
 		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
 			return "rewritten", nil
@@ -1121,24 +1130,27 @@ func TestHandleStuck_EscalatesToRewrite(t *testing.T) {
 			return nil
 		},
 	}
-	te := &TaskEscalation{ErrorInjectionRetries: 2, CurrentTaskText: "stuck task"}
+	te := &TaskEscalation{ErrorInjectionRetries: 1, CurrentTaskText: "stuck task"}
 
 	action, err := r.handleStuck(context.Background(), te)
 	if err != nil {
 		t.Fatalf("handleStuck returned error: %v", err)
 	}
-	// handleRewrite succeeds → escalationRewrite.
+	// Diagnostic returns "rewrite" → handleRewrite succeeds → escalationRewrite.
 	if action != escalationRewrite {
 		t.Errorf("action = %d, want escalationRewrite (%d)", action, escalationRewrite)
 	}
-	// ErrorInjectionRetries should NOT be incremented (delegation path).
-	if te.ErrorInjectionRetries != 2 {
-		t.Errorf("ErrorInjectionRetries = %d, want 2 (unchanged after delegation)", te.ErrorInjectionRetries)
+	// ErrorInjectionRetries should NOT be incremented on the diagnostic delegation path.
+	if te.ErrorInjectionRetries != 1 {
+		t.Errorf("ErrorInjectionRetries = %d, want 1 (unchanged after delegation)", te.ErrorInjectionRetries)
 	}
 }
 
-// TestHandleStuck_M2FastPath verifies WasRewritten=true escalates directly to handleEpicRegen (AC-4).
-func TestHandleStuck_M2FastPath(t *testing.T) {
+// TestHandleStuck_NoMoreM2FastPath inverts the pre-31-3 M-2 fast-path test
+// (Story 31-3 AC-4): WasRewritten=true must NOT short-circuit to handleEpicRegen
+// — the routing decision now flows through runDiagnosticAndRoute regardless of
+// the WasRewritten flag (which is informational-only after Story 31-3).
+func TestHandleStuck_NoMoreM2FastPath(t *testing.T) {
 	tmpDir := t.TempDir()
 	tasksFile := filepath.Join(tmpDir, "tasks.md")
 	if err := os.WriteFile(tasksFile, []byte("- [ ] stuck task\n"), 0644); err != nil {
@@ -1146,25 +1158,49 @@ func TestHandleStuck_M2FastPath(t *testing.T) {
 	}
 
 	r := &Runner{
-		Cfg:       &config.Config{ProjectRoot: tmpDir},
-		TasksFile: tasksFile,
-		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
-			return "- [ ] Regenerated task", nil
+		Cfg: &config.Config{
+			ProjectRoot:         tmpDir,
+			MaxRecoveryAttempts: 3,
 		},
+		TasksFile: tasksFile,
+		Git:       &exhaustedGitClient{},
+		// Diagnostic returns "rewrite" — independent of WasRewritten flag.
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+			return &DiagnosticResult{Action: "rewrite", Reason: "still stuck"}, nil
+		},
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
+			return "rewritten", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error { return nil },
 	}
-	te := &TaskEscalation{WasRewritten: true, CurrentTaskText: "stuck task"}
+	// WasRewritten=true used to short-circuit to handleEpicRegen (M-2 fast path).
+	// Story 31-3: that path is removed; diagnostic verdict drives routing.
+	te := &TaskEscalation{
+		WasRewritten:          true,
+		ErrorInjectionRetries: 1, // past Step 1 — into diagnostic delegation
+		CurrentTaskText:       "stuck task",
+	}
 
 	action, err := r.handleStuck(context.Background(), te)
 	if err != nil {
 		t.Fatalf("handleStuck returned error: %v", err)
 	}
-	// handleEpicRegen delegates to RegenEpicFn → returns escalationEpicRegen.
-	if action != escalationEpicRegen {
-		t.Errorf("action = %d, want escalationEpicRegen (delegated to handleEpicRegen)", action)
+	// Diagnostic verdict "rewrite" → handleRewrite → escalationRewrite (NOT
+	// escalationEpicRegen via M-2 fast path).
+	if action != escalationRewrite {
+		t.Errorf("action = %d, want escalationRewrite (diagnostic-driven, NOT M-2 fast path)", action)
 	}
-	// ErrorInjectionRetries should NOT be incremented (M-2 fast path skips Step 1).
-	if te.ErrorInjectionRetries != 0 {
-		t.Errorf("ErrorInjectionRetries = %d, want 0 (M-2 fast path)", te.ErrorInjectionRetries)
+	// EscalationHistory must contain the STUCK_DIAGNOSTIC entry — proving the
+	// helper was reached even with WasRewritten=true.
+	foundStuckDiagnostic := false
+	for _, step := range te.EscalationHistory {
+		if step.StepName == "STUCK_DIAGNOSTIC" && step.Action == "diagnostic" {
+			foundStuckDiagnostic = true
+			break
+		}
+	}
+	if !foundStuckDiagnostic {
+		t.Errorf("EscalationHistory missing STUCK_DIAGNOSTIC entry, got: %+v", te.EscalationHistory)
 	}
 }
 
@@ -1188,35 +1224,11 @@ func TestHandleStuck_EmptyVerifyCommand(t *testing.T) {
 	}
 }
 
-// TestHandleStuck_M2BeforeRetryCheck verifies M-2 takes priority over ErrorInjectionRetries>=2 (AC-4).
-func TestHandleStuck_M2BeforeRetryCheck(t *testing.T) {
-	tmpDir := t.TempDir()
-	tasksFile := filepath.Join(tmpDir, "tasks.md")
-	if err := os.WriteFile(tasksFile, []byte("- [ ] priority task\n"), 0644); err != nil {
-		t.Fatalf("write tasks file: %v", err)
-	}
-
-	r := &Runner{
-		Cfg:       &config.Config{ProjectRoot: tmpDir},
-		TasksFile: tasksFile,
-		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
-			return "- [ ] New task", nil
-		},
-	}
-	te := &TaskEscalation{WasRewritten: true, ErrorInjectionRetries: 5, CurrentTaskText: "priority task"}
-
-	action, err := r.handleStuck(context.Background(), te)
-	if err != nil {
-		t.Fatalf("handleStuck returned error: %v", err)
-	}
-	if action != escalationEpicRegen {
-		t.Errorf("action = %d, want escalationEpicRegen", action)
-	}
-	// M-2 fast path should NOT increment retries.
-	if te.ErrorInjectionRetries != 5 {
-		t.Errorf("ErrorInjectionRetries = %d, want 5 (unchanged)", te.ErrorInjectionRetries)
-	}
-}
+// Story 31-3: TestHandleStuck_M2BeforeRetryCheck deleted — the M-2 fast path
+// (WasRewritten → handleEpicRegen) and Step 2 hardcoded escalation
+// (ErrorInjectionRetries >= 2 → handleRewrite) are both removed; their
+// "priority" relationship no longer exists. TestHandleStuck_NoMoreM2FastPath
+// covers the inverted invariant for WasRewritten=true.
 
 // --- Story 24.6: retryEscalationCall tests ---
 
@@ -3799,6 +3811,360 @@ func TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt(t *testing.T) {
 	action, err := r.handleExhausted(context.Background(), te)
 	if err != nil {
 		t.Fatalf("handleExhausted: unexpected error: %v", err)
+	}
+	if action != escalationHalt {
+		t.Errorf("action = %d, want escalationHalt (%d)", action, escalationHalt)
+	}
+}
+
+// =============================================================================
+// Story 31-3: runDiagnosticAndRoute helper + handleStuck symmetric tests
+// =============================================================================
+
+// runnerForDiagnosticRouterTest builds a minimal Runner for runDiagnosticAndRoute
+// tests. Includes the injectable handlers needed by the 6-verdict switch
+// (handleRewrite, handleEpicRegen, handleDecompose, handleSmokeTest fall-through).
+func runnerForDiagnosticRouterTest(t *testing.T) *Runner {
+	t.Helper()
+	dir := t.TempDir()
+	tasksFile := filepath.Join(dir, "tasks.md")
+	// task text matches CurrentTaskText="task" used by tests so extractEpicID
+	// (called by handleEpicRegen) can resolve a "default" epic in this single-epic file.
+	if err := os.WriteFile(tasksFile, []byte("- [ ] task\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:           dir,
+			MaxRecoveryAttempts:   3,
+			MaxDecomposeDepth:     3,
+			DecomposeBranchFactor: 4,
+		},
+		Git:       &exhaustedGitClient{},
+		TasksFile: tasksFile,
+		RewriteTaskFn: func(_ context.Context, _ *config.Config, _ RewriteParams) (string, error) {
+			return "rewritten", nil
+		},
+		ReplaceTaskFn: func(_, _, _ string) error { return nil },
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+			return "regen", nil
+		},
+		DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+			return []Subtask{{Text: "sub", AC: []string{"a"}}}, nil
+		},
+		InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error { return nil },
+		CrossModelSmokeTestFn: func(_ context.Context, _ *config.Config, _ SmokeTestParams) (*SmokeTestResult, error) {
+			return &SmokeTestResult{Verdict: "agree", Reason: "test"}, nil
+		},
+	}
+}
+
+// TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel covers
+// Story 31-3 AC-1.6 (STUCK path): when RecoveryAttempts >= 1 and
+// LastDiagnosticVerdict is empty, the helper applies the "<unknown>" sentinel
+// to params before invoking RunDiagnostic. STUCK is one of three calling paths
+// — symmetric coverage with EXHAUSTED ensures sentinel placement protects all
+// callers (per MEDIUM #1 v3.4 fix).
+func TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	var captured DiagnosticParams
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, p DiagnosticParams) (*DiagnosticResult, error) {
+		captured = p
+		return &DiagnosticResult{Action: "decompose", Reason: "test"}, nil
+	}
+	te := &TaskEscalation{
+		RecoveryAttempts:      1,
+		LastDiagnosticVerdict: "",
+		CurrentTaskText:       "stuck-task",
+	}
+
+	_, err := r.runDiagnosticAndRoute(context.Background(), te, "STUCK_DIAGNOSTIC")
+	if err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if captured.LastDiagnosticVerdict != "<unknown>" {
+		t.Errorf("LastDiagnosticVerdict = %q, want %q (sentinel)",
+			captured.LastDiagnosticVerdict, "<unknown>")
+	}
+	if !captured.IsEscalatedTier {
+		t.Errorf("IsEscalatedTier = false, want true (RecoveryAttempts >= 1)")
+	}
+}
+
+// TestRunDiagnosticAndRoute_EmptyLastVerdict_ExhaustedPath_AppliesSentinel
+// covers Story 31-3 AC-1.6 EXHAUSTED — symmetric with STUCK to prove sentinel
+// placement is path-agnostic (lives in helper, not in caller).
+func TestRunDiagnosticAndRoute_EmptyLastVerdict_ExhaustedPath_AppliesSentinel(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	var captured DiagnosticParams
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, p DiagnosticParams) (*DiagnosticResult, error) {
+		captured = p
+		return &DiagnosticResult{Action: "decompose", Reason: "test"}, nil
+	}
+	te := &TaskEscalation{
+		RecoveryAttempts:      1,
+		LastDiagnosticVerdict: "",
+		CurrentTaskText:       "exhausted-task",
+	}
+
+	_, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC")
+	if err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if captured.LastDiagnosticVerdict != "<unknown>" {
+		t.Errorf("LastDiagnosticVerdict = %q, want %q (sentinel)",
+			captured.LastDiagnosticVerdict, "<unknown>")
+	}
+	if !captured.IsEscalatedTier {
+		t.Errorf("IsEscalatedTier = false, want true")
+	}
+}
+
+// TestRunDiagnosticAndRoute_FirstCall_NoSentinel covers Story 31-3 AC-1.6
+// negative case: RecoveryAttempts=0 → IsEscalatedTier=false → sentinel NOT
+// applied (LastDiagnosticVerdict stays empty). Protects against false-positive
+// sentinel application on the first diagnostic call.
+func TestRunDiagnosticAndRoute_FirstCall_NoSentinel(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	var captured DiagnosticParams
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, p DiagnosticParams) (*DiagnosticResult, error) {
+		captured = p
+		return &DiagnosticResult{Action: "decompose", Reason: "test"}, nil
+	}
+	te := &TaskEscalation{
+		RecoveryAttempts:      0,
+		LastDiagnosticVerdict: "",
+		CurrentTaskText:       "first-call-task",
+	}
+
+	_, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC")
+	if err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if captured.LastDiagnosticVerdict != "" {
+		t.Errorf("LastDiagnosticVerdict = %q, want empty (no sentinel on first call)",
+			captured.LastDiagnosticVerdict)
+	}
+	if captured.IsEscalatedTier {
+		t.Errorf("IsEscalatedTier = true, want false (RecoveryAttempts == 0)")
+	}
+}
+
+// assertEscalationStepAppended walks taskEsc.EscalationHistory looking for an
+// entry whose StepName equals wantStepName, Action equals "diagnostic", and
+// Result equals wantResult. Fails the test when no such entry exists.
+func assertEscalationStepAppended(t *testing.T, te *TaskEscalation, wantStepName, wantResult string) {
+	t.Helper()
+	for _, step := range te.EscalationHistory {
+		if step.StepName == wantStepName && step.Action == "diagnostic" && step.Result == wantResult {
+			return
+		}
+	}
+	t.Errorf("EscalationHistory missing entry {StepName:%q, Action:diagnostic, Result:%q}; got: %+v",
+		wantStepName, wantResult, te.EscalationHistory)
+}
+
+// TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath covers Story
+// 31-3 AC-11 (CRITICAL #3 v3.2 fix): EXHAUSTED path appends a telemetry entry
+// to taskEsc.EscalationHistory before the verdict switch fires.
+func TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+		return &DiagnosticResult{Action: "rewrite", Reason: "test"}, nil
+	}
+	te := &TaskEscalation{CurrentTaskText: "task"}
+
+	_, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC")
+	if err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	assertEscalationStepAppended(t, te, "EXHAUSTED_DIAGNOSTIC", "rewrite")
+}
+
+// TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath covers Story 31-3
+// AC-12: STUCK path appends a telemetry entry symmetrically with EXHAUSTED.
+func TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+		return &DiagnosticResult{Action: "rewrite", Reason: "test"}, nil
+	}
+	te := &TaskEscalation{CurrentTaskText: "task"}
+
+	_, err := r.runDiagnosticAndRoute(context.Background(), te, "STUCK_DIAGNOSTIC")
+	if err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	assertEscalationStepAppended(t, te, "STUCK_DIAGNOSTIC", "rewrite")
+}
+
+// TestRunDiagnosticAndRoute_AppendEscalationHistory_SpinningPath covers Story
+// 31-3 AC-12.5: SPINNING path appends a telemetry entry symmetrically with
+// EXHAUSTED and STUCK (closes pre-31-3 gap where SPINNING did not record
+// diagnostic invocations in EscalationHistory).
+func TestRunDiagnosticAndRoute_AppendEscalationHistory_SpinningPath(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+		return &DiagnosticResult{Action: "rewrite", Reason: "test"}, nil
+	}
+	te := &TaskEscalation{CurrentTaskText: "task"}
+
+	_, err := r.runDiagnosticAndRoute(context.Background(), te, "SPINNING_DIAGNOSTIC")
+	if err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	assertEscalationStepAppended(t, te, "SPINNING_DIAGNOSTIC", "rewrite")
+}
+
+// TestRunDiagnosticAndRoute_AllSixVerdicts covers Story 31-3 AC-13 (table-driven):
+// the 6-verdict rubric (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test)
+// routes to the expected handler and returns the expected escalationAction.
+//
+// Mock injection points (RewriteTaskFn / RegenEpicFn / DecomposeTaskFn /
+// CrossModelSmokeTestFn) deterministically resolve each handler's outcome.
+func TestRunDiagnosticAndRoute_AllSixVerdicts(t *testing.T) {
+	tests := []struct {
+		name       string
+		verdict    string
+		wantAction escalationAction
+	}{
+		{"continue", "continue", escalationRetry},
+		{"rewrite", "rewrite", escalationRewrite},
+		{"prerequisite", "prerequisite", escalationEpicRegen},
+		{"decompose", "decompose", escalationRetry}, // handleDecompose returns escalationRetry after InsertSubtasks
+		{"epic_regen", "epic_regen", escalationEpicRegen},
+		{"smoke_test", "smoke_test", escalationRetry}, // handleSmokeTest with "agree" → handleDecompose → escalationRetry
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runnerForDiagnosticRouterTest(t)
+			r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+				return &DiagnosticResult{Action: tc.verdict, Reason: "test"}, nil
+			}
+			te := &TaskEscalation{CurrentTaskText: "task"}
+
+			action, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC")
+			if err != nil {
+				t.Fatalf("runDiagnosticAndRoute: %v", err)
+			}
+			if action != tc.wantAction {
+				t.Errorf("verdict %q: action = %d, want %d", tc.verdict, action, tc.wantAction)
+			}
+		})
+	}
+}
+
+// TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose covers Story
+// 31-3 AC-14: when DiagnosticContinueCount >= 1 and verdict is "continue", the
+// helper falls through to handleDecompose — preserves M-1 invariant inside the
+// shared helper.
+func TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+		return &DiagnosticResult{Action: "continue", Reason: "still trying"}, nil
+	}
+	te := &TaskEscalation{
+		CurrentTaskText:         "task",
+		DiagnosticContinueCount: 1, // already at M-1 limit
+	}
+
+	action, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC")
+	if err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (handleDecompose success)", action)
+	}
+	if te.DiagnosticContinueCount != 1 {
+		t.Errorf("DiagnosticContinueCount = %d, want 1 (NOT incremented at M-1 limit)",
+			te.DiagnosticContinueCount)
+	}
+}
+
+// TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose covers Story 31-3
+// AC-15: RunDiagnostic returns an error → helper falls back to handleDecompose
+// AND appends an EscalationStep with Result="error" (operational extension —
+// post-mortem can distinguish "diagnostic skipped" from "diagnostic failed").
+func TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+		return nil, errors.New("API timeout")
+	}
+	te := &TaskEscalation{CurrentTaskText: "task"}
+
+	action, err := r.runDiagnosticAndRoute(context.Background(), te, "STUCK_DIAGNOSTIC")
+	if err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	// handleDecompose with mock InsertSubtasks success → escalationRetry.
+	if action != escalationRetry {
+		t.Errorf("action = %d, want escalationRetry (handleDecompose fallback)", action)
+	}
+	assertEscalationStepAppended(t, te, "STUCK_DIAGNOSTIC", "error")
+}
+
+// =============================================================================
+// Story 31-3 handleStuck callsite tests (AC-8, AC-9, AC-10)
+// =============================================================================
+
+// TestHandleStuck_AfterErrorInjection_CallsDiagnostic covers Story 31-3 AC-8:
+// once ErrorInjectionRetries >= 1 (Step 1 already fired), handleStuck delegates
+// to runDiagnosticAndRoute and the diagnostic verdict drives the returned action.
+func TestHandleStuck_AfterErrorInjection_CallsDiagnostic(t *testing.T) {
+	r := runnerForDiagnosticRouterTest(t)
+	diagCount := 0
+	r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+		diagCount++
+		return &DiagnosticResult{Action: "rewrite", Reason: "stuck"}, nil
+	}
+	te := &TaskEscalation{
+		ErrorInjectionRetries: 1, // Step 1 already fired
+		RecoveryAttempts:      0,
+		CurrentTaskText:       "stuck-task",
+	}
+
+	action, err := r.handleStuck(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleStuck: %v", err)
+	}
+	if diagCount != 1 {
+		t.Errorf("diagnostic call count = %d, want 1", diagCount)
+	}
+	if action != escalationRewrite {
+		t.Errorf("action = %d, want escalationRewrite (verdict=rewrite → handleRewrite)", action)
+	}
+	assertEscalationStepAppended(t, te, "STUCK_DIAGNOSTIC", "rewrite")
+}
+
+// TestHandleStuck_NoMoreFastPathBypass — covered by TestHandleStuck_NoMoreM2FastPath
+// above (Story 31-3 AC-9). The two test names map to the same invariant; the
+// version above is the canonical one.
+
+// TestHandleStuck_MaxRecoveryReached_ReturnsHalt covers Story 31-3 AC-10: when
+// RecoveryAttempts >= cfg.MaxRecoveryAttempts the economic-budget guard in
+// handleStuck returns escalationHalt without invoking RunDiagnostic (symmetric
+// with handleExhausted Story 31-1 AC-17).
+func TestHandleStuck_MaxRecoveryReached_ReturnsHalt(t *testing.T) {
+	dir := t.TempDir()
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:         dir,
+			MaxRecoveryAttempts: 3,
+		},
+		Git: &exhaustedGitClient{},
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+			t.Fatalf("RunDiagnostic must NOT be invoked when STUCK budget is exhausted")
+			return nil, nil
+		},
+	}
+	te := &TaskEscalation{
+		CurrentTaskText:       "budget-exhausted-stuck-task",
+		RecoveryAttempts:      3, // == MaxRecoveryAttempts
+		LastDiagnosticVerdict: "rewrite",
+	}
+
+	action, err := r.handleStuck(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleStuck: %v", err)
 	}
 	if action != escalationHalt {
 		t.Errorf("action = %d, want escalationHalt (%d)", action, escalationHalt)

@@ -140,8 +140,18 @@ var ErrEnvFixLimit = errors.New("env fix limit reached")
 // returned by handle*-functions; handleExhausted halts on RecoveryAttempts >=
 // cfg.MaxRecoveryAttempts (economic-budget convergence guarantee).
 type TaskEscalation struct {
-	ErrorInjectionRetries   int              `json:"error_injection_retries"`
-	WasRewritten            bool             `json:"was_rewritten"`
+	// ErrorInjectionRetries — per-task accumulator of stuck-detection error
+	// injections. Incremented by handleStuck Step 1; NOT reset by
+	// applyRecoveryReset (counter persists across rewrite/epic_regen recovery
+	// actions, mirroring pre-Story-31-1 semantics). Story 31-3: gate for
+	// "Step 1 only on first stuck occurrence" (ErrorInjectionRetries < 1) —
+	// after that, handleStuck delegates to runDiagnosticAndRoute.
+	ErrorInjectionRetries int `json:"error_injection_retries"`
+	// WasRewritten — informational flag, set after handleRewrite succeeds
+	// (escalation.go:1293). Preserved on the struct for EscalationHistory
+	// post-mortem analysis. Story 31-3: NOT used for routing — was M-2 fast-path
+	// trigger in handleStuck before; that fast path is removed.
+	WasRewritten bool `json:"was_rewritten"`
 	DiagnosticDone          bool             `json:"diagnostic_done"`
 	DiagnosticContinueCount int              `json:"diagnostic_continue_count"`
 	EnvFixCount             int              `json:"env_fix_count"`
@@ -336,13 +346,20 @@ func RewriteTask(ctx context.Context, cfg *config.Config, params RewriteParams) 
 }
 
 // DiagnosticParams holds parameters for the Haiku diagnostic session.
+//
+// Story 31-3 added LastDiagnosticVerdict and IsEscalatedTier — populated by
+// runDiagnosticAndRoute helper before invoking RunDiagnostic. Story 31-2 will
+// read LastDiagnosticVerdict in the prompt's Previous Recovery Attempt section;
+// Story 31-4 will read IsEscalatedTier to render the Diagnostic Tier section.
 type DiagnosticParams struct {
-	TaskText       string // task description
-	VerifyOutput   string // verify command output (optional)
-	Learnings      string // accumulated learnings (optional)
-	FileTree       string // project file tree (optional)
-	DirtyFiles     string // uncommitted file list (optional)
-	RecentFindings string // review-findings.md content (optional, AC-D3.5)
+	TaskText              string // task description
+	VerifyOutput          string // verify command output (optional)
+	Learnings             string // accumulated learnings (optional)
+	FileTree              string // project file tree (optional)
+	DirtyFiles            string // uncommitted file list (optional)
+	LastDiagnosticVerdict string // Story 31-3: sentinel-protected previous verdict; Story 31-2 reads in prompt
+	IsEscalatedTier       bool   // Story 31-3: RecoveryAttempts >= 1; Story 31-4 reads for tier section
+	RecentFindings        string // review-findings.md content (optional, AC-D3.5)
 }
 
 // RunDiagnostic runs a Haiku diagnostic session to determine the best recovery action.
@@ -484,40 +501,58 @@ func GenerateEnvFixTask(ctx context.Context, cfg *config.Config, issue EnvIssue,
 }
 
 // handleStuck processes a stuck task (no progress detected).
-// Escalation order: M-2 fast path → Step 2 (rewrite) → Step 1 (error injection).
-// Step 1 injects verify_command errors into nextAppendSysPrompt for the next session.
-// When VerifyCommand is empty, uses generic "task is stuck" feedback.
-// Increments ErrorInjectionRetries and signals the caller to reset consecutiveNoCommit.
+//
+// Story 31-3: STUCK path now uses diagnostic-driven recovery symmetrically with
+// EXHAUSTED/SPINNING via runDiagnosticAndRoute helper. The old M-2 fast path
+// (WasRewritten short-circuit to handleEpicRegen) and the hardcoded Step 2
+// escalation (retry-counter threshold to handleRewrite) are removed; routing
+// is now driven by Haiku diagnostic verdicts within the MaxRecoveryAttempts budget.
+//
+// Flow:
+//  1. Economic-budget guard (symmetric с handleExhausted Story 31-1).
+//  2. Step 1 (error injection): only on first stuck occurrence
+//     (ErrorInjectionRetries < 1) — injects verify_command output (or generic
+//     feedback when VerifyCommand is empty) into nextAppendSysPrompt for the
+//     next session, increments ErrorInjectionRetries, returns escalationRetry.
+//  3. After Step 1 (ErrorInjectionRetries >= 1): delegate to
+//     runDiagnosticAndRoute("STUCK_DIAGNOSTIC") — symmetric with EXHAUSTED/SPINNING.
+//
+// WasRewritten field is no longer used for routing decisions; setter in
+// handleRewrite (escalation.go:1293) is preserved for informational logging.
 func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
-	// M-2 fast path: task was already rewritten and is stuck again → skip Steps 1-2.
-	if taskEsc.WasRewritten {
-		return r.handleEpicRegen(ctx, taskEsc)
+	log := r.logger()
+
+	// Story 31-3: economic-budget guard (symmetric с handleExhausted Story 31-1).
+	if r.Cfg.MaxRecoveryAttempts > 0 && taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
+		log.Warn("[escalation] max recovery attempts reached in STUCK path, halting",
+			"attempts", fmt.Sprintf("%d", taskEsc.RecoveryAttempts),
+			"last_verdict", taskEsc.LastDiagnosticVerdict,
+		)
+		return escalationHalt, nil
 	}
 
-	// Step 2: error injection retries exhausted → escalate to rewrite.
-	if taskEsc.ErrorInjectionRetries >= 2 {
-		return r.handleRewrite(ctx, taskEsc)
-	}
-
-	// Step 1: inject verify_command errors (or generic feedback).
-	var injection string
-	if r.Cfg.VerifyCommand != "" {
-		verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
-		if verifyErr != nil {
-			r.logger().Warn("verify command error during stuck handling", "error", verifyErr.Error())
+	// Story 31-3: Step 1 (error injection) — only on first stuck occurrence.
+	if taskEsc.ErrorInjectionRetries < 1 {
+		var injection string
+		if r.Cfg.VerifyCommand != "" {
+			verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+			if verifyErr != nil {
+				log.Warn("verify command error during stuck handling", "error", verifyErr.Error())
+			}
+			if verifyOutput != "" {
+				injection = "[KNOWN ERRORS from verify_command:]\n" + verifyOutput
+			}
 		}
-		if verifyOutput != "" {
-			injection = "[KNOWN ERRORS from verify_command:]\n" + verifyOutput
+		if injection == "" {
+			injection = "Task is stuck — no commit in recent attempts. Try a fundamentally different approach."
 		}
-	}
-	if injection == "" {
-		injection = fmt.Sprintf("Task is stuck — no commit in recent attempts. Try a fundamentally different approach.")
+		r.nextAppendSysPrompt = injection
+		taskEsc.ErrorInjectionRetries++
+		return escalationRetry, nil
 	}
 
-	r.nextAppendSysPrompt = injection
-	taskEsc.ErrorInjectionRetries++
-
-	return escalationRetry, nil
+	// Story 31-3: delegate to diagnostic-driven routing (symmetric EXHAUSTED/SPINNING).
+	return r.runDiagnosticAndRoute(ctx, taskEsc, "STUCK_DIAGNOSTIC")
 }
 
 // escalationRetryBackoff is the delay between retry attempts for escalation calls.
@@ -589,25 +624,20 @@ func (r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, taskText, verdict, 
 }
 
 // handleExhausted processes a task that exhausted all execute attempts (Step 0).
-// Calls RunDiagnostic to determine recovery action, then routes per the 6-verdict
-// rubric introduced in D.3 (AC-D3.1):
-//   - "continue":     increment DiagnosticContinueCount, return escalationRetry
-//     (M-1: max 1 continue per task; at the limit fall through to handleDecompose).
-//   - "rewrite":      delegate to handleRewrite.
-//   - "prerequisite": delegate to handleEpicRegen.
-//   - "decompose":    delegate to handleDecompose (D.2).
-//   - "epic_regen":   delegate to handleEpicRegen.
-//   - "smoke_test":   delegate to handleSmokeTest (D.4 stub for now).
+// Story 31-3 refactor: economic-budget guard (Story 31-1) + delegate to the
+// shared runDiagnosticAndRoute helper which performs context gathering, the
+// 6-verdict switch, telemetry append, and sentinel handling. This shrinks the
+// inline body from ~70 lines to ~12 and gains RecentFindings (review-findings.md)
+// in the diagnostic context — pre-31-3 inline body did not read that file
+// (closure of validator R6 «асимметрия context coverage»).
 //
-// On RunDiagnostic error, M-1 limit exceeded, or unknown verdict: fall back to
-// handleDecompose (AC-D3.3: decompose is the only action with a convergence
-// guarantee, same default as RunDiagnostic's unparseable branch and handleSpinning).
+// 6-verdict rubric (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test)
+// and AC-D3.3 fallback to handleDecompose (RunDiagnostic error / unknown verdict)
+// are now centralized in runDiagnosticAndRoute.
 //
-// Story 31-1 (Epic 31) added an economic-budget guard at the top of the function:
-// if RecoveryAttempts >= cfg.MaxRecoveryAttempts the function returns escalationHalt
-// without invoking RunDiagnostic. This bounds total recovery actions per task
-// independent of which verdict Haiku chooses (Haiku is free to repeat verdicts
-// within the budget — convergence is enforced by the budget, not by progression rules).
+// Story 31-1 economic-budget guard remains at the top of this function: when
+// RecoveryAttempts >= cfg.MaxRecoveryAttempts the function returns escalationHalt
+// without invoking the helper, saving the Haiku spend after the budget is exhausted.
 func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
 	log := r.logger()
 
@@ -623,122 +653,24 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 		return escalationHalt, nil
 	}
 
-	// Gather context for diagnostic prompt.
-	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
-	if verifyErr != nil {
-		log.Warn("[escalation] verify command error during diagnostic", "error", verifyErr.Error())
-	}
-
-	fileTree := getFileTree(ctx, r.Cfg.ProjectRoot)
-	learnings := getLearningsContent(r.Cfg.ProjectRoot)
-
-	var dirtyFiles string
-	if dirty, dErr := r.Git.DirtyFiles(ctx); dErr == nil && len(dirty) > 0 {
-		dirtyFiles = strings.Join(dirty, "\n")
-	}
-
-	params := DiagnosticParams{
-		TaskText:     taskEsc.CurrentTaskText,
-		VerifyOutput: verifyOutput,
-		Learnings:    learnings,
-		FileTree:     fileTree,
-		DirtyFiles:   dirtyFiles,
-	}
-
-	diagFn := RunDiagnostic
-	if r.RunDiagnosticFn != nil {
-		diagFn = r.RunDiagnosticFn
-	}
-	result, diagErr := diagFn(ctx, r.Cfg, params)
-	if diagErr != nil {
-		log.Warn("[escalation] diagnostic failed, defaulting to decompose", "error", diagErr.Error())
-		return r.handleDecompose(ctx, taskEsc)
-	}
-
-	log.Info("[escalation] diagnostic", "action", result.Action, "reason", result.Reason)
-
-	switch result.Action {
-	case "continue":
-		if taskEsc.DiagnosticContinueCount >= 1 {
-			log.Warn("[escalation] continue limit reached, forcing decompose")
-			return r.handleDecompose(ctx, taskEsc)
-		}
-		taskEsc.DiagnosticContinueCount++
-		return escalationRetry, nil
-	case "rewrite":
-		return r.handleRewrite(ctx, taskEsc)
-	case "prerequisite":
-		return r.handleEpicRegen(ctx, taskEsc)
-	case "decompose":
-		return r.handleDecompose(ctx, taskEsc)
-	case "epic_regen":
-		return r.handleEpicRegen(ctx, taskEsc)
-	case "smoke_test":
-		return r.handleSmokeTest(ctx, taskEsc)
-	default:
-		log.Warn("[escalation] unknown diagnostic action, defaulting to decompose", "action", result.Action)
-		return r.handleDecompose(ctx, taskEsc)
-	}
+	// Story 31-3: delegate to extended helper (DRY-fix; gains RecentFindings).
+	return r.runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")
 }
 
 // handleSpinning routes a spinning task (no meaningful progress despite activity)
 // using diagnostic-driven routing (AC-D2.4, AC-D2.6).
 //
-// Flow:
-//  1. callDiagnosticRouter invokes Haiku (RunDiagnostic) to classify the failure.
-//  2. Route on DiagnosticResult.Action — symmetric with handleExhausted (AC-D3.1):
-//     - "continue":     increment DiagnosticContinueCount, return escalationRetry
-//     (M-1: max 1 continue per task; at limit fall through to handleDecompose).
-//     - "rewrite":      delegate to handleRewrite.
-//     - "prerequisite": delegate to handleEpicRegen.
-//     - "decompose":    delegate to handleDecompose (AC-D2.5).
-//     - "epic_regen":   delegate to handleEpicRegen.
-//     - "smoke_test":   delegate to handleSmokeTest (D.4 stub).
-//  3. Default (unknown or error) → log.Warn + handleDecompose.
+// Story 31-3 refactor: the inline router-call + 6-verdict switch is replaced by
+// a single delegation to runDiagnosticAndRoute. Behavior is preserved (same
+// 6-verdict rubric continue/rewrite/prerequisite/decompose/epic_regen/smoke_test
+// + default → handleDecompose + M-1 continue-limit invariant — all now centralized
+// in the helper). The helper also appends an EscalationStep entry with
+// StepName="SPINNING_DIAGNOSTIC" — closing the pre-31-3 telemetry asymmetry where
+// SPINNING did not record diagnostic invocations in EscalationHistory.
 //
-// The default branch logs to expose misconfigured diagnostic.md rubric — silent
-// fallthrough would hide router bugs. decompose is the default fallback because it
-// is the only action with a convergence guarantee (AC-D3.3).
-//
-// D-1 fix (codeLearnPlatform run 2026-04-21): added "continue" and "prerequisite"
-// cases that were silently funneled to default→decompose. Symmetric with
-// handleExhausted; restores enum-switch-completeness invariant.
-//
-// WasRewritten (previously used for routing) is no longer read — kept on the struct
-// for EscalationHistory only (AC-D2.6).
+// WasRewritten remains an informational struct field (no longer used for routing).
 func (r *Runner) handleSpinning(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
-	log := r.logger()
-
-	diag, err := r.callDiagnosticRouter(ctx, taskEsc)
-	if err != nil {
-		log.Warn("[escalation] diagnostic router failed, defaulting to decompose", "error", err.Error())
-		return r.handleDecompose(ctx, taskEsc)
-	}
-
-	log.Info("[escalation] spinning diagnostic", "action", diag.Action, "reason", diag.Reason)
-
-	switch diag.Action {
-	case "continue":
-		if taskEsc.DiagnosticContinueCount >= 1 {
-			log.Warn("[escalation] continue limit reached in spinning, forcing decompose")
-			return r.handleDecompose(ctx, taskEsc)
-		}
-		taskEsc.DiagnosticContinueCount++
-		return escalationRetry, nil
-	case "rewrite":
-		return r.handleRewrite(ctx, taskEsc)
-	case "prerequisite":
-		return r.handleEpicRegen(ctx, taskEsc)
-	case "decompose":
-		return r.handleDecompose(ctx, taskEsc)
-	case "epic_regen":
-		return r.handleEpicRegen(ctx, taskEsc)
-	case "smoke_test":
-		return r.handleSmokeTest(ctx, taskEsc)
-	default:
-		log.Warn("[escalation] unknown diagnostic verdict, defaulting to decompose", "verdict", diag.Action, "reason", diag.Reason)
-		return r.handleDecompose(ctx, taskEsc)
-	}
+	return r.runDiagnosticAndRoute(ctx, taskEsc, "SPINNING_DIAGNOSTIC")
 }
 
 // handleFilterToZero routes a filter-to-zero escalation (Story 28.3): the
@@ -806,14 +738,148 @@ func (r *Runner) handleFilterToZero(ctx context.Context, taskEsc *TaskEscalation
 	}
 }
 
-// callDiagnosticRouter is a thin wrapper around RunDiagnostic that gathers context
-// (verify output, file tree, learnings, dirty files, recent review findings) and
-// returns the typed DiagnosticResult (AC-D3.5).
+// runDiagnosticAndRoute is the unified diagnostic-driven recovery router (Story 31-3).
+// Replaces and extends pre-31-3 callDiagnosticRouter (which only gathered context
+// and returned *DiagnosticResult) — now it also performs the 6-verdict switch
+// and returns the resolved escalationAction.
 //
-// Review findings are read from <ProjectRoot>/review-findings.md when present — this
-// gives the router the same evidence that triggered SPINNING. A missing file is
-// expected and produces an empty RecentFindings (no error); other read errors are
-// logged as warnings but do not abort the call (graceful degradation).
+// stepName identifies the calling path for EscalationHistory telemetry — must be
+// one of: "EXHAUSTED_DIAGNOSTIC", "STUCK_DIAGNOSTIC", "SPINNING_DIAGNOSTIC".
+// (FILTER_TO_ZERO continues to use the FTZ-specific path because EscalationHistory
+// append happens on the runner.go caller side with FTZ-specific verdict logging.)
+//
+// Behavior:
+//  1. Gather context (verify_output, file_tree, learnings, dirty_files,
+//     recent_findings) — same as pre-31-3 callDiagnosticRouter.
+//  2. Compute IsEscalatedTier = (RecoveryAttempts >= 1) and apply sentinel
+//     <unknown> on params.LastDiagnosticVerdict when IsEscalatedTier && empty.
+//     Sentinel placement here (not in caller handlers) ensures symmetric
+//     protection for ALL three calling paths (AC-1.5 / MEDIUM #1 v3.4 fix).
+//  3. Call RunDiagnostic (or r.RunDiagnosticFn injected mock).
+//  4. Append EscalationStep{StepName: stepName, Action: "diagnostic", Result: ...}
+//     to taskEsc.EscalationHistory — telemetry-symmetric for all callers
+//     (CRITICAL #3 v3.2 fix; closes retro Story D.4 «Asymmetric telemetry on
+//     parallel code paths»). On RunDiagnostic error: append with Result: "error".
+//  5. Switch on result.Action — same 6-verdict rubric as pre-31-3 handleSpinning
+//     (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test). M-1
+//     invariant preserved: continue with DiagnosticContinueCount >= 1 → fall
+//     through to handleDecompose.
+//  6. RunDiagnostic error or unknown verdict → handleDecompose (AC-D3.3 fallback).
+//
+// NOTE (helper composition, NEW #6 v3.3): runDiagnosticAndRoute does NOT call
+// applyRecoveryReset. Counter-increment happens in Execute loop callsite via
+// applyRecoveryReset AFTER this helper's caller (handleExhausted/handleStuck/
+// handleSpinning) returns the recovery action.
+//
+// Covered by TestRunDiagnosticAndRoute_AllSixVerdicts,
+// TestRunDiagnosticAndRoute_AppendEscalationHistory_*Path,
+// TestRunDiagnosticAndRoute_EmptyLastVerdict_*Path_AppliesSentinel.
+func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalation, stepName string) (escalationAction, error) {
+	log := r.logger()
+
+	// Gather context (preserved from pre-31-3 callDiagnosticRouter).
+	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+	if verifyErr != nil {
+		log.Warn("[escalation] verify command error during diagnostic router", "error", verifyErr.Error())
+	}
+	fileTree := getFileTree(ctx, r.Cfg.ProjectRoot)
+	learnings := getLearningsContent(r.Cfg.ProjectRoot)
+
+	var dirtyFiles string
+	if dirty, dErr := r.Git.DirtyFiles(ctx); dErr == nil && len(dirty) > 0 {
+		dirtyFiles = strings.Join(dirty, "\n")
+	}
+
+	recentFindings := r.readRecentFindings()
+
+	// Story 31-3 AC-1.5: sentinel <unknown> for empty verdict on EscalatedTier.
+	// Sentinel placement here (not in caller handlers) ensures symmetric
+	// protection across EXHAUSTED/STUCK/SPINNING paths.
+	isEscalatedTier := taskEsc.RecoveryAttempts >= 1
+	lastVerdict := taskEsc.LastDiagnosticVerdict
+	if isEscalatedTier && lastVerdict == "" {
+		lastVerdict = "<unknown>"
+	}
+
+	params := DiagnosticParams{
+		TaskText:              taskEsc.CurrentTaskText,
+		VerifyOutput:          verifyOutput,
+		Learnings:             learnings,
+		FileTree:              fileTree,
+		DirtyFiles:            dirtyFiles,
+		RecentFindings:        recentFindings,
+		LastDiagnosticVerdict: lastVerdict,
+		IsEscalatedTier:       isEscalatedTier,
+	}
+
+	diagFn := RunDiagnostic
+	if r.RunDiagnosticFn != nil {
+		diagFn = r.RunDiagnosticFn
+	}
+	result, diagErr := diagFn(ctx, r.Cfg, params)
+	if diagErr != nil {
+		// Story 31-3 (operational extension of Epic AC-15): telemetry-symmetric
+		// EscalationHistory append even on error path so post-mortem analysis
+		// sees that diagnostic was attempted and failed.
+		taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+			StepName: stepName,
+			Action:   "diagnostic",
+			Result:   "error",
+		})
+		log.Warn("[escalation] diagnostic failed, defaulting to decompose",
+			"step", stepName, "error", diagErr.Error())
+		return r.handleDecompose(ctx, taskEsc)
+	}
+
+	log.Info("[escalation] diagnostic", "step", stepName, "action", result.Action, "reason", result.Reason)
+
+	// Story 31-3 AC-11/AC-12/AC-12.5: telemetry-symmetric append (CRITICAL #3 v3.2 fix).
+	taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+		StepName: stepName,
+		Action:   "diagnostic",
+		Result:   result.Action,
+	})
+
+	switch result.Action {
+	case "continue":
+		if taskEsc.DiagnosticContinueCount >= 1 {
+			log.Warn("[escalation] continue limit reached, forcing decompose", "step", stepName)
+			return r.handleDecompose(ctx, taskEsc)
+		}
+		taskEsc.DiagnosticContinueCount++
+		return escalationRetry, nil
+	case "rewrite":
+		return r.handleRewrite(ctx, taskEsc)
+	case "prerequisite":
+		return r.handleEpicRegen(ctx, taskEsc)
+	case "decompose":
+		return r.handleDecompose(ctx, taskEsc)
+	case "epic_regen":
+		return r.handleEpicRegen(ctx, taskEsc)
+	case "smoke_test":
+		return r.handleSmokeTest(ctx, taskEsc)
+	default:
+		log.Warn("[escalation] unknown diagnostic action, defaulting to decompose",
+			"step", stepName, "action", result.Action)
+		return r.handleDecompose(ctx, taskEsc)
+	}
+}
+
+// callDiagnosticRouter is a FTZ-specific lite version of the diagnostic router
+// (Story 31-3 Variant A): it gathers context and returns *DiagnosticResult so
+// the FILTER_TO_ZERO / HIGH_FILL_PCT callers in runner.go can append a
+// FTZ-specific EscalationStep entry on the caller side using ftzDiag.Reason.
+// The primary diagnostic-driven path (EXHAUSTED/STUCK/SPINNING) uses
+// runDiagnosticAndRoute which is signature-compatible with handle* — but FTZ
+// retains this lite version because its caller-side EscalationHistory append
+// pattern depends on the *DiagnosticResult return shape (StepName="FILTER_TO_ZERO"
+// / "HIGH_FILL_PCT" with custom verdict-derived Action/Result fields not produced
+// by runDiagnosticAndRoute's centralized telemetry).
+//
+// Review findings are read from <ProjectRoot>/review-findings.md when present —
+// this gives the router the same evidence that triggered the FTZ. A missing file
+// is expected and produces an empty RecentFindings (no error); other read errors
+// are logged as warnings but do not abort the call (graceful degradation).
 //
 // Uses r.RunDiagnosticFn when set (test injection), otherwise the real RunDiagnostic.
 func (r *Runner) callDiagnosticRouter(ctx context.Context, taskEsc *TaskEscalation) (*DiagnosticResult, error) {
