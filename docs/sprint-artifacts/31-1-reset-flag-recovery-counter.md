@@ -197,11 +197,11 @@ Migration логирует через `fmt.Fprintf(os.Stderr)` (LoadEscalationSt
 
 **AC-24:** `TestPersistEscalation_AlwaysSetsStateVersion` (`:3876`) — round-trip с force-bump: создать TaskEscalation с `StateVersion=0` (pre-v3.2 simulation), persist, load → `StateVersion == 1`.
 
-**AC-25 (FILTER_TO_ZERO regression):** existing 4 теста `TestHandleFilterToZero_*` в `runner/filter_to_zero_test.go` PASS без изменений (handler body не содержит counter-логику; counter-инкремент в Execute callsite — отдельный layer). Подтверждено: build и `go test ./runner/...` зелёные на HEAD `4e23f40`.
+**AC-25 (FILTER_TO_ZERO regression):** existing 4 теста `TestHandleFilterToZero_*` в `runner/filter_to_zero_test.go` PASS без изменений (handler body не содержит counter-логику; counter-инкремент в Execute callsite — отдельный layer). Подтверждено: build и `go test ./runner/...` зелёные на HEAD `29b1ac7`.
 
 ### Build/test green (AC-26)
 
-**AC-26:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все 8+ пакетов PASS на HEAD `4e23f40`. Подтверждено developer'ом в commit message и validator clean-checkout verification.
+**AC-26:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все 8+ пакетов PASS на HEAD `29b1ac7`. Подтверждено developer'ом в commit message и validator clean-checkout verification.
 
 ## Tasks / Subtasks (gating-checks)
 
@@ -210,8 +210,8 @@ Migration логирует через `fmt.Fprintf(os.Stderr)` (LoadEscalationSt
 - [x] **T1 (read prior art):** Прочитать целиком (для понимания контекста):
   - `runner/escalation.go:104-160` — enum + EscalationStep + TaskEscalation struct (HEAD).
   - `runner/escalation.go:583-589` — applyRecoveryReset helper.
-  - `runner/escalation.go:611-625` — handleExhausted с economic guard.
-  - `runner/escalation.go:1849-1889` — LoadEscalationState с migration.
+  - `runner/escalation.go:611-624` — handleExhausted с economic guard.
+  - `runner/escalation.go:1840-1872` — LoadEscalationState с migration.
   - `runner/runner.go:954-977` — persistEscalation с StateVersion mutation.
   - `runner/runner.go:2200-2245` / `:2520-2575` / `:2900-2960` / `:3025-3085` — четыре Execute switch'а.
   - `config/config.go:95-115, 155-175, 235-244, 494-510` — Config struct + Default + applyEscalationDefaults + Validate.
@@ -222,9 +222,9 @@ Migration логирует через `fmt.Fprintf(os.Stderr)` (LoadEscalationSt
 
 - [x] **T2 (gating: TaskEscalation extension):** Verify `runner/escalation.go:142-160` содержит 4 новых поля + `runner/escalation.go:127` const `CurrentEscalationStateVersion = 1`. JSON tags: `state_version`, `recovery_attempts`, `last_diagnostic_verdict`, `last_diagnostic_reason`. Doc-comments на каждое поле упоминают Story 31-1.
 
-- [x] **T3 (gating: config):** Verify `config/config.go:110` (struct field), `:159` (const), `:241-243` (applyEscalationDefaults), `:506-508` (Validate). Range фактически `[0, 10]` (см. Decision A).
+- [x] **T3 (gating: config):** Verify `config/config.go:110` (struct field), `:159` (const), `:241-243` (applyEscalationDefaults), `:507-508` (Validate). Range strict `[1, 10]` per Epic spec (HEAD `29b1ac7` после fix-commit'а).
 
-- [x] **T4 (gating: defaults.yaml):** Verify `config/defaults.yaml:48` — `max_recovery_attempts: 3`.
+- [x] **T4 (gating: defaults.yaml):** Verify `config/defaults.yaml:47` — `max_recovery_attempts: 3`.
 
 - [x] **T5 (gating: helper applyRecoveryReset):** Verify `runner/escalation.go:583-589` body соответствует AC-5. Doc-comment (`runner/escalation.go:559-582`) перечисляет 4 callsite и semantics для escalationDecompose.
 
@@ -249,13 +249,13 @@ Migration логирует через `fmt.Fprintf(os.Stderr)` (LoadEscalationSt
   - `go test ./runner/... -count=1` — PASS (включая 4 existing FilterToZero handler-теста).
   - `go test ./config/... -count=1` — PASS.
   - `go test ./... -count=1` — все 8+ пакетов PASS.
-  - **Финальный grep audit:**
-    - `grep -c "applyRecoveryReset" runner/runner.go` → **8** ✓
-    - `grep -c "applyRecoveryReset" runner/escalation.go` → **2** (declaration + 1 doc-comment self-reference) ✓
-    - `grep -c "RecoveryAttempts" runner/escalation.go` → **≥4** (struct field comment + body access + doc-comments + applyRecoveryReset body) ✓
-    - `grep -c "StateVersion" runner/escalation.go` → **≥6** (const + struct field + helper-doc + Load migration + comments) ✓
+  - **Финальный grep audit (использует `≥` чтобы быть устойчивым к doc-comment расширениям):**
+    - `grep -c "applyRecoveryReset" runner/runner.go` → **≥8** (8 callsite + comment block упоминание на line 2212)
+    - `grep -c "applyRecoveryReset" runner/escalation.go` → **≥2** (declaration + doc-comment self-references)
+    - `grep -c "RecoveryAttempts" runner/escalation.go` → **≥4** (struct field comment + body access + doc-comments + applyRecoveryReset body)
+    - `grep -c "StateVersion" runner/escalation.go` → **≥6** (const + struct field + helper-doc + Load migration + comments)
     - `grep -c "max_recovery_attempts" config/defaults.yaml` → **1** ✓
-    - `grep -c "MaxRecoveryAttempts" config/config.go` → **5** ✓ (struct field + const + applyDefaults + Validate + comment)
+    - `grep -c "MaxRecoveryAttempts" config/config.go` → **≥5** (struct field + const + applyDefaults + Validate + comment + possibly more)
 
 ## Dev Notes
 
@@ -290,14 +290,14 @@ Convergence для decompose-цепочек гарантирует existing `Max
 
 - handleExhausted verdict `continue`: `taskEsc.DiagnosticContinueCount++; return escalationRetry, nil`.
 - Execute loop возвращается в новый attempt **без** вызова applyRecoveryReset (AC-7).
-- Состояние persist'ится: `DiagnosticDone=true` (был установлен ранее на runner.go:2212), `RecoveryAttempts=0`, `StateVersion=1` (persistEscalation всегда set'ит).
+- Состояние persist'ится: `DiagnosticDone=true` (был установлен ранее в pre-31-1 коде на runner.go:2212; **в HEAD `29b1ac7` эта строка удалена** — флаг preserved через handler-internal logic либо managed exclusively через `applyRecoveryReset`), `RecoveryAttempts=0`, `StateVersion=1` (persistEscalation всегда set'ит).
 - Crash → restart → load → condition `RecoveryAttempts==0 && DiagnosticDone` истинна → migration **ошибочно** сбрасывает DiagnosticDone → следующее исчерпание вызывает повторную диагностику без recovery action между ними → ломается convergence proof.
 
 `StateVersion==0` sentinel надёжно отличает pre-v3.2 (нет ключа в JSON, unmarshal даёт zero) от v3.2+ legitimate-fresh (persistEscalation бил bump'нул).
 
 ### FILTER_TO_ZERO breaking change
 
-До Story 31-1 FILTER_TO_ZERO ветка возвращала `escalationRewrite`/`escalationEpicRegen` БЕЗ counter-инкремента — теоретически могла rewrite'ить ad infinitum. После Story 31-1 эти возвраты вызывают `applyRecoveryReset` (`runner.go:2944`/`:2951`) → counter растёт → economic guard в `handleExhausted` (вызываемый из другой ветки на следующем исчерпании) после 3 действий halt'ит.
+До Story 31-1 FILTER_TO_ZERO ветка возвращала `escalationRewrite`/`escalationEpicRegen` БЕЗ counter-инкремента — теоретически могла rewrite'ить ad infinitum. После Story 31-1 эти возвраты вызывают `applyRecoveryReset` (`runner.go:2952`/`:2959`) → counter растёт → economic guard в `handleExhausted` (вызываемый из другой ветки на следующем исчерпании) после 3 действий halt'ит.
 
 Это намеренная часть convergence proof. AC-25 фиксирует regression-check: 4 existing handler-тесты в `runner/filter_to_zero_test.go` не зависят от counter-логики и PASS без изменений.
 
@@ -407,8 +407,8 @@ Reviewer обязан **открыть файлы** и независимо по
 | `config/config.go` | struct field + const + applyEscalationDefaults case + Validate case | +23 строк |
 | `config/config_test.go` | 2 новых теста (Defaults + Validate табличный) | +70 строк |
 | `config/defaults.yaml` | 1 новый ключ | +1 строка |
-| `runner/escalation.go` | const + 4 struct fields + helper applyRecoveryReset + economic guard + 3× LastDiagnosticReason populate + migration block | +112 строк |
-| `runner/escalation_test.go` | 2 helper'а + 14 unit тестов + adaptation existing persistence tests | +387 строк |
-| `runner/runner.go` | persistEscalation 1-line + 8 callsite (4 ветки × 2 verdict) | +29 / -2 строк |
+| `runner/escalation.go` | const + 4 struct fields + helper applyRecoveryReset + economic guard + 3× LastDiagnosticReason populate (удалены fix-commit'ом 29b1ac7) + migration block | +112 / -15 net |
+| `runner/escalation_test.go` | 2 helper'а + 14 unit тестов + adaptation existing persistence tests + TestApplyRecoveryReset_RoundTrip (added 29b1ac7) | +387 + 69 |
+| `runner/runner.go` | persistEscalation 1-line + 8 callsite (4 ветки × 2 verdict) + DiagnosticDone=true line removal (29b1ac7) | +29 / -2 (4e23f40) + 29b1ac7 deltas |
 
-**Total commit:** 6 файлов, +620 / -2 строк.
+**Total cumulative:** `4e23f40` (6 файлов, +620 / -2) + `29b1ac7` (7 файлов, +134 / -55) = strict spec compliance в HEAD `29b1ac7`.
