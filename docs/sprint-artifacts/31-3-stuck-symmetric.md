@@ -1,114 +1,157 @@
 # Story 31-3: STUCK path symmetric coverage
 
-Status: drafted
+Status: drafted (round 2 — extends existing `callDiagnosticRouter`)
+
+> **Note про итерации.** Round 1 spec (`c7853aa`) предлагал создать **новый** helper `runDiagnosticAndRoute` параллельно с existing `callDiagnosticRouter` (`escalation.go:819`) — DRY violation, асимметричный context (STUCK не получит `RecentFindings`). Validator round 1 вернул CHANGES-REQUIRED с 2 CRITICAL + 1 HIGH + 4 MEDIUM. Round 2 переписан per Variant b: **extend existing helper** — переименовать `callDiagnosticRouter` в `runDiagnosticAndRoute`, изменить return type на `(escalationAction, error)`, добавить telemetry append + sentinel placement в params + 6-verdict switch внутри. Все 4 caller'а (handleExhausted/handleSpinning/handleFilterToZero/handleStuck) рефакторятся.
 
 ## Story
 
 Как пользователь Ralph, у которого задача застряла без commit'а (no-commit detected, не EXHAUSTED по attempts),
-я хочу чтобы STUCK путь восстановления использовал тот же diagnostic-driven mechanism что и EXHAUSTED — через extracted helper `runDiagnosticAndRoute` с фактическим контекстом из Story 31-2 и economic budget guard из Story 31-1, а не hardcoded fast-paths (`if WasRewritten { handleEpicRegen }`),
-чтобы STUCK recovery имела ту же сходимость и преимущества причинного анализа Haiku, что и EXHAUSTED, без архитектурной асимметрии и без silent bypass'ов диагностики.
+я хочу чтобы STUCK путь восстановления использовал тот же diagnostic-driven mechanism что и EXHAUSTED — через **extended** existing `callDiagnosticRouter` (переименованный в `runDiagnosticAndRoute`) с фактическим контекстом (включая `RecentFindings`) и economic budget guard из Story 31-1, а не hardcoded fast-paths (`if WasRewritten { handleEpicRegen }`),
+чтобы STUCK recovery имела ту же сходимость, тот же context coverage, и symmetric telemetry (`EscalationHistory` append) что и EXHAUSTED/SPINNING/FILTER_TO_ZERO ветки.
 
 ## Контекст
 
 ### Триггер story (из Epic 31 Final v3.4)
 
-Архитектурный недостаток №4 design doc'а: **STUCK path игнорирует диагностику**. Существующий `handleStuck` (`runner/escalation.go:491-521` в HEAD `29b1ac7`) при `WasRewritten=true` через **M-2 fast path** уходит сразу в `handleEpicRegen` без вызова `RunDiagnostic`. Если задача попала в STUCK ветку (no-commit) после `handleRewrite` — наша диагностическая memory из Story 31-1/31-2 не применяется, и сходимость не гарантирована economic budget'ом.
+Архитектурный недостаток №4: **STUCK path игнорирует диагностику**. Существующий `handleStuck` (`runner/escalation.go:491-521`) при `WasRewritten=true` через **M-2 fast path** уходит сразу в `handleEpicRegen` без `RunDiagnostic`. После Story 31-3 STUCK ветка работает symmetrically с EXHAUSTED/SPINNING/FILTER_TO_ZERO через **общий extended helper**.
 
-После Story 31-3 STUCK ветка работает симметрично с EXHAUSTED:
-1. Economic budget guard (`RecoveryAttempts >= MaxRecoveryAttempts → escalationHalt`).
-2. Step 1 — error injection при первом срабатывании stuck'а (existing logic, преимущественно contextual feedback).
-3. После первой error-injection попытки — диагностика через extracted `runDiagnosticAndRoute` helper.
+### Существующая структура HEAD `29b1ac7` (prior art)
 
-### Что уже существует в HEAD `29b1ac7` (prior art)
+**Текущий `callDiagnosticRouter` (`runner/escalation.go:819-848`)** — thin wrapper над `RunDiagnostic`:
 
-**`runner/escalation.go`:**
+```go
+func (r *Runner) callDiagnosticRouter(ctx context.Context, taskEsc *TaskEscalation) (*DiagnosticResult, error) {
+    verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+    if verifyErr != nil {
+        r.logger().Warn("[escalation] verify command error during diagnostic router", ...)
+    }
+    fileTree := getFileTree(ctx, r.Cfg.ProjectRoot)
+    learnings := getLearningsContent(r.Cfg.ProjectRoot)
+    var dirtyFiles string
+    if dirty, dErr := r.Git.DirtyFiles(ctx); dErr == nil && len(dirty) > 0 {
+        dirtyFiles = strings.Join(dirty, "\n")
+    }
+    recentFindings := r.readRecentFindings()  // <-- Important: STUCK path должен получить тоже
+    params := DiagnosticParams{
+        TaskText:       taskEsc.CurrentTaskText,
+        VerifyOutput:   verifyOutput,
+        Learnings:      learnings,
+        FileTree:       fileTree,
+        DirtyFiles:     dirtyFiles,
+        RecentFindings: recentFindings,
+    }
+    diagFn := RunDiagnostic
+    if r.RunDiagnosticFn != nil { diagFn = r.RunDiagnosticFn }
+    return diagFn(ctx, r.Cfg, params)
+}
+```
 
-- **`runner/escalation.go:339`** — `type DiagnosticParams struct` (используется в `handleExhausted` body, расширяется в Story 31-2 — но Story 31-3 НЕ блокирована Story 31-2: helper будет работать с current minimal struct).
-- **`runner/escalation.go:486-521`** — `func (r *Runner) handleStuck(ctx, taskEsc)` body:
-  - Doc-comment (lines 486-490): «Escalation order: M-2 fast path → Step 2 (rewrite) → Step 1 (error injection).»
-  - Line 493-495: **M-2 fast path** — `if taskEsc.WasRewritten { return r.handleEpicRegen(ctx, taskEsc) }`. **Удаляется (AC-4).**
-  - Line 498-500: **Step 2 hardcoded** — `if taskEsc.ErrorInjectionRetries >= 2 { return r.handleRewrite(ctx, taskEsc) }`. **Удаляется (AC-5).**
-  - Line 502-520: Step 1 — error injection logic (`r.nextAppendSysPrompt`, `taskEsc.ErrorInjectionRetries++`, return `escalationRetry, nil`). **Сохраняется** в новой архитектуре (AC-3).
-- **`runner/escalation.go:583-589`** — Helper `applyRecoveryReset` (Story 31-1). **НЕ вызывается** из `handleStuck`/`runDiagnosticAndRoute` напрямую — counter-инкремент происходит в Execute loop callsite (helper composition NEW #6 v3.3).
-- **`runner/escalation.go:611-682`** — `handleExhausted` body:
-  - `:614-624` — economic guard (Story 31-1). **Сохраняется** в `handleExhausted` (НЕ переезжает в helper, чтобы не выполнять `RunDiagnostic` вызов до budget check'а — это критично для AC-D5.1 «no Haiku spend on exceeded budget»).
-  - `:626-646` — gather context (verify_output, file_tree, learnings, dirty_files) + DiagnosticParams. **Извлекается в helper.**
-  - `:648-656` — `RunDiagnostic` call + diagErr fallback на handleDecompose. **Извлекается в helper.**
-  - `:658` — `log.Info` диагностика. **Извлекается в helper.**
-  - `:660-681` — switch на 6 verdict'ов (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test) + default → handleDecompose. **Извлекается в helper.**
+**Текущие caller'ы (3 + handleExhausted с inline дубликатом):**
 
-**`runner/runner.go`:**
+1. **`handleSpinning` (`escalation.go:709-742`):**
+   ```go
+   diag, err := r.callDiagnosticRouter(ctx, taskEsc)
+   if err != nil {
+       log.Warn("[escalation] diagnostic router failed, defaulting to decompose", ...)
+       return r.handleDecompose(ctx, taskEsc)
+   }
+   log.Info("[escalation] spinning diagnostic", "action", diag.Action, ...)
+   switch diag.Action {
+   case "continue":
+       if taskEsc.DiagnosticContinueCount >= 1 { ... return r.handleDecompose(ctx, taskEsc) }
+       taskEsc.DiagnosticContinueCount++
+       return escalationRetry, nil
+   case "rewrite":      return r.handleRewrite(ctx, taskEsc)
+   case "prerequisite": return r.handleEpicRegen(ctx, taskEsc)
+   case "decompose":    return r.handleDecompose(ctx, taskEsc)
+   case "epic_regen":   return r.handleEpicRegen(ctx, taskEsc)
+   case "smoke_test":   return r.handleSmokeTest(ctx, taskEsc)
+   default:             return r.handleDecompose(ctx, taskEsc)
+   }
+   ```
 
-- **`runner/runner.go:1043`** — `taskEsc.WasRewritten = false` (фрагмент cleanup при task completion).
-- **`runner/runner.go:1566`** — `taskEsc.WasRewritten = prev.WasRewritten` (сохранение поля при crash recovery).
-- **`runner/escalation.go:1293`** — `taskEsc.WasRewritten = true` в `handleRewrite` (продолжает писаться — informational, не влияет на routing после Story 31-3).
+2. **`handleFilterToZero` (`escalation.go:771-807`)** — особая сигнатура `(escalationAction, *DiagnosticResult, error)` потому что **caller** (Execute loop на `runner.go:2536, 2918`) использует `ftzDiag.Reason` для `EscalationHistory` append на caller side с `StepName: "FILTER_TO_ZERO" / "HIGH_FILL_PCT"`. Default case — `escalationHalt` (не `handleDecompose` как в spinning).
 
-**Existing tests (для regression):**
+3. **`handleExhausted` (`escalation.go:611-682`)** — **inline дубликат** gather-context + RunDiagnostic (НЕ использует `callDiagnosticRouter`). Story 31-1 добавил economic guard в начале функции (`:614-624`), inline body не был рефакторен. **Это DRY violation замеченный validator round 1 R6** — `handleExhausted` пропускает `RecentFindings` (которые `callDiagnosticRouter` возвращает).
 
-- **`runner/escalation_test.go:1067-1192`** — 6 tests на `handleStuck`:
-  - `TestHandleStuck_InjectsVerifyOutput` (`:1067`) — Step 1 path; PASS без adaptation.
-  - `TestHandleStuck_RetriesIncrement` (`:1092`) — Step 1 path; PASS без adaptation.
-  - `TestHandleStuck_EscalatesToRewrite` (`:1112`) — **`ErrorInjectionRetries >= 2 → handleRewrite`**; **REQUIRES ADAPTATION** (Story 31-3 удаляет Step 2 hardcoded; новое поведение — диагностика после Step 1).
-  - `TestHandleStuck_M2FastPath` (`:1141`) — **`WasRewritten=true → handleEpicRegen`**; **REQUIRES ADAPTATION** (Story 31-3 удаляет M-2 fast path; новое поведение — диагностика).
-  - `TestHandleStuck_EmptyVerifyCommand` (`:1172`) — Step 1 generic feedback; PASS без adaptation.
-  - `TestHandleStuck_M2BeforeRetryCheck` (`:1192`) — приоритет M-2 над Step 2; **REQUIRES DELETION** (оба механизма удаляются).
-- **`runner/escalation_test.go:2938-4033`** — 4 tests на `handleExhausted`:
-  - `TestHandleExhausted_Scenarios` (`:2938`) — happy path с RunDiagnostic mock; PASS без adaptation (helper extraction = pure refactoring).
-  - `TestHandleExhausted_NoVerifyCommand` (`:3104`) — empty verify_command path; PASS без adaptation.
-  - `TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt` (`:3779`) — Story 31-1 economic guard; PASS без adaptation (guard остаётся в handleExhausted).
-  - `TestHandleExhausted_DirtyFilesPassedToParams` (`:4033`) — gather context check; PASS без adaptation (logic переезжает в helper, но behavior идентичен).
-- **`runner/runner_test.go:9115-9432`** — 4+ runner-level tests упоминают `WasRewritten=true → handleEpicRegen`. После Story 31-3 эти scenario вызовут диагностику (mock'и потребуют adaptation либо marked as legacy).
+4. **`handleStuck` (`escalation.go:491-521`)** — **НЕ вызывает диагностику вообще.** M-2 fast path + Step 2 hardcoded + Step 1 (error injection).
+
+**Caller-side EscalationHistory append (telemetry asymmetry pre-31-3):**
+- `handleSpinning`/`handleExhausted` — **НЕ append'ят** EscalationHistory entry для diagnostic вызова.
+- `handleFilterToZero` caller (`runner.go:2526-2530, 2904-2908`) — append'ит entry с `StepName: "FILTER_TO_ZERO"` / `"HIGH_FILL_PCT"`.
+
+**Это retro Story D.4 «Asymmetric telemetry on parallel code paths»** — Story 31-3 закрывает gap by-construction через `stepName` параметр в helper'е.
 
 ### Что меняется в Story 31-3
 
-1. **Новый helper `runDiagnosticAndRoute(ctx, taskEsc, stepName)` в `runner/escalation.go`** — extract из `handleExhausted` body. Содержит: append `EscalationHistory` entry → gather context → RunDiagnostic → switch на 6 verdict'ов → default fallback.
-2. **`handleExhausted` rewrite (`escalation.go:611+`)** — оставляет economic guard (Story 31-1) + delegate в `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")`.
-3. **`handleStuck` rewrite (`escalation.go:486+`)** — economic guard (symmetric) + Step 1 (error injection) + delegate в `runDiagnosticAndRoute(ctx, taskEsc, "STUCK_DIAGNOSTIC")`.
-4. **Удаляется M-2 fast path** (`escalation.go:493-495`) и **Step 2 hardcoded escalation** (`escalation.go:498-500`).
-5. **Sentinel `<unknown>` placement** в helper'е до `RunDiagnostic` (для symmetric protection обоих вызовов когда `IsEscalatedTier=true && LastDiagnosticVerdict==""`).
-6. **`WasRewritten` field остаётся** (для logs/persistence/tests), но routing на нём убран; doc-comment обновлён.
-7. **Lifecycle `ErrorInjectionRetries` неизменен** — per-task accumulator, не сбрасывается при recovery actions.
+1. **Rename + signature change** существующего `callDiagnosticRouter` → `runDiagnosticAndRoute`:
+   - Add `stepName string` parameter.
+   - Return type `*DiagnosticResult, error` → `(escalationAction, error)`.
+   - Internal 6-verdict switch (extracted из handleSpinning).
+   - Telemetry-symmetric `EscalationHistory` append с `StepName: stepName, Action: "diagnostic", Result: result.Action`.
+   - Sentinel `<unknown>` placement в `params.LastDiagnosticVerdict` для `IsEscalatedTier && empty verdict`.
+
+2. **`DiagnosticParams` struct extension (`escalation.go:339`)** — 2 новых поля:
+   ```go
+   LastDiagnosticVerdict string  // Story 31-3 AC-1.5: sentinel-protected; Story 31-2 will populate
+   IsEscalatedTier       bool    // Story 31-3 AC-1.5: RecoveryAttempts >= 1; Story 31-4 reads
+   ```
+
+3. **`handleExhausted` rewrite** — economic guard (Story 31-1 retained) + delegate в `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")`. Inline gather+switch удалён (~70 строк → ~10).
+
+4. **`handleStuck` rewrite** — economic guard + Step 1 (error injection при `ErrorInjectionRetries < 1`) + delegate в `runDiagnosticAndRoute(ctx, taskEsc, "STUCK_DIAGNOSTIC")`. Удаляются M-2 fast path + Step 2 hardcoded.
+
+5. **`handleSpinning` rewrite** — заменить router-call+switch на `runDiagnosticAndRoute(ctx, taskEsc, "SPINNING_DIAGNOSTIC")`. Body shrinks с ~33 до ~5 строк.
+
+6. **`handleFilterToZero` особый case:**
+   - **Вариант A (preferred):** оставить отдельный helper `callDiagnosticRouter` для FTZ specifically — он возвращает `*DiagnosticResult` нужный caller'у на runner.go для `ftzDiag.Reason` в EscalationHistory append. Тогда `runDiagnosticAndRoute` — для 3 caller'ов (EXHAUSTED/STUCK/SPINNING), а FTZ продолжает использовать lighter `callDiagnosticRouter`.
+   - **Вариант B:** переделать `handleFilterToZero` сигнатуру на `(escalationAction, error)` + переписать caller logic чтобы EscalationHistory append'илась в helper, не в runner.go callsite. Полный refactor 2 callsite'ов в runner.go — out of Story 31-3 scope.
+   - **Drafter recommends Variant A.** FTZ EscalationHistory append с custom StepName (`"FILTER_TO_ZERO"`/`"HIGH_FILL_PCT"`) делается на caller side в runner.go и зависит от FTZ-specific verdict variable (`reason`). Story 31-3 не должен ломать существующую FTZ telemetry semantic. `callDiagnosticRouter` остаётся как backing function для FTZ, но new `runDiagnosticAndRoute` использует его внутри (либо inline gather-context).
+
+7. **`WasRewritten` field** — остаётся (informational + setter в handleRewrite сохраняется); routing на нём убран в handleStuck.
+
+8. **`ErrorInjectionRetries` lifecycle** preserved.
 
 ## Acceptance Criteria
 
-### Helper extraction (AC-1..AC-2)
+### Helper rename + extension (AC-1, AC-1.5, AC-1.6)
 
-**AC-1 (новый helper):** В `runner/escalation.go` (рядом с `applyRecoveryReset` или перед `handleExhausted`) добавляется приватный helper:
+**AC-1 (extend существующего helper):** Существующая функция `callDiagnosticRouter` (`runner/escalation.go:819-848`) переименовывается в **`runDiagnosticAndRoute`**, расширяется параметром `stepName string` и обновлённой signature `(escalationAction, error)`:
 
 ```go
-// runDiagnosticAndRoute invokes the Haiku diagnostic and routes the result to
-// the appropriate handle*-function. Story 31-3 extracts this from handleExhausted
-// body so handleStuck (and any future stuck-like flow) can reuse the same
-// diagnostic-with-memory mechanism with telemetry-symmetric EscalationHistory.
+// runDiagnosticAndRoute is the unified diagnostic-driven recovery router (Story 31-3).
+// Replaces and extends pre-31-3 callDiagnosticRouter (escalation.go:819) which only
+// gathered context and returned *DiagnosticResult — now it also performs the
+// 6-verdict switch and returns the resolved escalationAction.
 //
-// stepName identifies the calling path for telemetry — must be one of:
-//   - "EXHAUSTED_DIAGNOSTIC"  — called from handleExhausted (post-economic-guard)
-//   - "STUCK_DIAGNOSTIC"      — called from handleStuck (post-Step-1 error injection)
+// stepName identifies the calling path for EscalationHistory telemetry — must be
+// one of: "EXHAUSTED_DIAGNOSTIC", "STUCK_DIAGNOSTIC", "SPINNING_DIAGNOSTIC".
+// (FILTER_TO_ZERO continues to use the FTZ-specific path because EscalationHistory
+// append happens on the runner.go caller side with FTZ-specific verdict logging.)
 //
 // Behavior:
-//  1. Sentinel `<unknown>` is set on params.LastDiagnosticVerdict when
-//     IsEscalatedTier=true && taskEsc.LastDiagnosticVerdict=="" — symmetric
-//     for both calling paths so prompt rendering does not crash on empty
-//     placeholder. NOT applied for first-call (RecoveryAttempts==0) where
-//     LastDiagnosticVerdict is legitimately empty and prompt section is gated
-//     by HasPreviousVerdict (Story 31-2).
-//  2. Gather context: verify_output, file_tree, learnings, dirty_files
-//     (current minimal DiagnosticParams; Story 31-2 will extend).
-//  3. Append EscalationHistory entry: EscalationStep{StepName: stepName,
-//     Action: "diagnostic", Result: result.Action} BEFORE returning the action,
-//     so post-mortem analysis sees both paths' diagnostic invocations.
-//  4. RunDiagnostic call (or r.RunDiagnosticFn injected mock).
-//  5. Route per result.Action — same 6-verdict switch as pre-extraction
-//     handleExhausted (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test).
-//  6. On RunDiagnostic error or unknown verdict — default to handleDecompose
-//     (existing AC-D3.3 fallback preserved).
-//  7. M-1 invariant preserved: continue verdict → DiagnosticContinueCount++;
-//     at limit (>=1) fall through to handleDecompose.
+//  1. Gather context (verify_output, file_tree, learnings, dirty_files,
+//     recent_findings) — same as pre-31-3 callDiagnosticRouter.
+//  2. Compute IsEscalatedTier = (RecoveryAttempts >= 1) and apply sentinel
+//     <unknown> on params.LastDiagnosticVerdict when IsEscalatedTier && empty.
+//     Sentinel placement here (not in caller handlers) ensures symmetric
+//     protection for ALL three calling paths (AC-1.5 / MEDIUM #1 v3.4 fix).
+//  3. Call RunDiagnostic (or r.RunDiagnosticFn injected mock).
+//  4. Append EscalationStep{StepName: stepName, Action: "diagnostic", Result: ...}
+//     to taskEsc.EscalationHistory — telemetry-symmetric for all callers
+//     (CRITICAL #3 v3.2 fix; closes retro Story D.4 «Asymmetric telemetry on
+//     parallel code paths»). On RunDiagnostic error: append with Result: "error".
+//  5. Switch on result.Action — same 6-verdict rubric as pre-31-3 handleSpinning
+//     (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test). M-1
+//     invariant preserved: continue with DiagnosticContinueCount >= 1 → fall
+//     through to handleDecompose.
+//  6. RunDiagnostic error or unknown verdict → handleDecompose (AC-D3.3 fallback).
 //
 // NOTE (helper composition, NEW #6 v3.3): runDiagnosticAndRoute does NOT call
 // applyRecoveryReset. Counter-increment happens in Execute loop callsite via
-// applyRecoveryReset AFTER this helper returns the recovery action. The two
-// helpers have non-overlapping responsibilities and never invoke each other.
+// applyRecoveryReset AFTER this helper's caller (handleExhausted/handleStuck/
+// handleSpinning) returns the recovery action.
 //
 // Covered by TestRunDiagnosticAndRoute_AllSixVerdicts,
 // TestRunDiagnosticAndRoute_AppendEscalationHistory_*Path,
@@ -116,22 +159,11 @@ Status: drafted
 func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalation, stepName string) (escalationAction, error) {
     log := r.logger()
 
-    // Story 31-3 AC-1.5: sentinel <unknown> placement BEFORE RunDiagnostic to
-    // protect prompt rendering on EscalatedTier paths where LastDiagnosticVerdict
-    // is empty (e.g. STUCK path called before any EXHAUSTED diagnostic ran).
-    isEscalatedTier := taskEsc.RecoveryAttempts >= 1
-    lastVerdict := taskEsc.LastDiagnosticVerdict
-    if isEscalatedTier && lastVerdict == "" {
-        lastVerdict = "<unknown>"
-    }
-
-    // Gather context (extracted from handleExhausted:626-646). Story 31-2 will
-    // extend DiagnosticParams with EscalationHistory + RecentCommits + memory fields.
+    // Gather context (preserved from pre-31-3 callDiagnosticRouter).
     verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
     if verifyErr != nil {
-        log.Warn("[escalation] verify command error during diagnostic", "error", verifyErr.Error())
+        log.Warn("[escalation] verify command error during diagnostic router", "error", verifyErr.Error())
     }
-
     fileTree := getFileTree(ctx, r.Cfg.ProjectRoot)
     learnings := getLearningsContent(r.Cfg.ProjectRoot)
 
@@ -140,18 +172,25 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
         dirtyFiles = strings.Join(dirty, "\n")
     }
 
-    params := DiagnosticParams{
-        TaskText:     taskEsc.CurrentTaskText,
-        VerifyOutput: verifyOutput,
-        Learnings:    learnings,
-        FileTree:     fileTree,
-        DirtyFiles:   dirtyFiles,
-        // Story 31-2 will populate LastDiagnosticVerdict (using lastVerdict
-        // computed above), LastDiagnosticReason, RecoveryAttempts, EscalationHistory,
-        // RecentCommits. The lastVerdict variable is computed here for symmetric
-        // sentinel application when 31-2 lands.
+    recentFindings := r.readRecentFindings()
+
+    // Story 31-3 AC-1.5: sentinel <unknown> for empty verdict on EscalatedTier.
+    isEscalatedTier := taskEsc.RecoveryAttempts >= 1
+    lastVerdict := taskEsc.LastDiagnosticVerdict
+    if isEscalatedTier && lastVerdict == "" {
+        lastVerdict = "<unknown>"
     }
-    _ = lastVerdict // currently unused; consumed by Story 31-2 params extension
+
+    params := DiagnosticParams{
+        TaskText:              taskEsc.CurrentTaskText,
+        VerifyOutput:          verifyOutput,
+        Learnings:             learnings,
+        FileTree:              fileTree,
+        DirtyFiles:            dirtyFiles,
+        RecentFindings:        recentFindings,
+        LastDiagnosticVerdict: lastVerdict,        // Story 31-3 AC-1.5
+        IsEscalatedTier:       isEscalatedTier,    // Story 31-3 AC-1.5
+    }
 
     diagFn := RunDiagnostic
     if r.RunDiagnosticFn != nil {
@@ -159,23 +198,22 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
     }
     result, diagErr := diagFn(ctx, r.Cfg, params)
     if diagErr != nil {
-        log.Warn("[escalation] diagnostic failed, defaulting to decompose",
-            "step", stepName, "error", diagErr.Error())
-        // Append telemetry even on error — symmetric with happy path.
+        // Story 31-3 (operational extension of Epic AC-15): telemetry-symmetric
+        // EscalationHistory append even on error path so post-mortem analysis
+        // sees that diagnostic was attempted and failed.
         taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
             StepName: stepName,
             Action:   "diagnostic",
             Result:   "error",
         })
+        log.Warn("[escalation] diagnostic failed, defaulting to decompose",
+            "step", stepName, "error", diagErr.Error())
         return r.handleDecompose(ctx, taskEsc)
     }
 
     log.Info("[escalation] diagnostic", "step", stepName, "action", result.Action, "reason", result.Reason)
 
-    // Story 31-3 AC-11/AC-12: telemetry-symmetric EscalationHistory append for
-    // both EXHAUSTED_DIAGNOSTIC and STUCK_DIAGNOSTIC paths. Result holds the
-    // chosen verdict; Action is fixed "diagnostic" to distinguish from
-    // existing SPINNING/HIGH_FILL_PCT/FILTER_TO_ZERO entries.
+    // Story 31-3 AC-11/AC-12: telemetry-symmetric append (CRITICAL #3 v3.2 fix).
     taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
         StepName: stepName,
         Action:   "diagnostic",
@@ -185,8 +223,7 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
     switch result.Action {
     case "continue":
         if taskEsc.DiagnosticContinueCount >= 1 {
-            log.Warn("[escalation] continue limit reached, forcing decompose",
-                "step", stepName)
+            log.Warn("[escalation] continue limit reached, forcing decompose", "step", stepName)
             return r.handleDecompose(ctx, taskEsc)
         }
         taskEsc.DiagnosticContinueCount++
@@ -209,18 +246,44 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
 }
 ```
 
-**AC-1.5 (sentinel placement, MEDIUM #1 v3.4 fix):** Sentinel `"<unknown>"` устанавливается **в helper'е, не в `handleExhausted`/`handleStuck`** — гарантирует симметрию для обоих путей вызова. Реальное использование sentinel'а — Story 31-2 (когда `params.LastDiagnosticVerdict` будет добавлен в `DiagnosticParams`); в Story 31-3 sentinel computed но stored в локальной переменной с TODO для 31-2 (`_ = lastVerdict` placeholder). Это **не code smell**, а явный Story 31-2 hand-off — drafter рекомендует developer'у оставить вычисление + комментарий, не удалять.
+**`callDiagnosticRouter` функция:** существующая старая функция **остаётся для FTZ caller** (Variant A). Renaming целевой функции в `runDiagnosticAndRoute` фактически создаёт новую implementation; старый `callDiagnosticRouter` body **сохраняется** под прежним именем для use'а из `handleFilterToZero`. Это compromise — позволяет не ломать FTZ EscalationHistory caller-side append. Drafter рекомендует developer'у **зафиксировать в коде doc-comment** на `callDiagnosticRouter` что это «FTZ-specific lite version; primary path использует runDiagnosticAndRoute».
 
-**AC-1.6:** `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` — `taskEsc.RecoveryAttempts=1, LastDiagnosticVerdict=""`, helper вызван с `stepName="STUCK_DIAGNOSTIC"`. Verify через subspec: `lastVerdict` локальная переменная == `"<unknown>"` (test может проверить через decorator pattern на helper или через прямой call со spy на DiagnosticParams). **Note:** AC-1.6 — пока test проверяет вычисление, не render, потому что `params.LastDiagnosticVerdict` поле появится только в Story 31-2. Drafter рекомендует тест **через spy на runDiagnostic'е** — verify что mock получил params с правильно вычисленным sentinel'ом, либо отложить полное тестирование до Story 31-2 и оставить unit test'ом на изолированный sentinel-helper. **Implementation note для developer'а:** если developer считает что AC-1.6 требует поле в DiagnosticParams — pre-emptively добавить `LastDiagnosticVerdict string` в struct (Story 31-2 всё равно добавит).
+**AC-1.5 (sentinel placement в params):** В helper'е `runDiagnosticAndRoute` **до** вызова `RunDiagnostic`:
+```go
+isEscalatedTier := taskEsc.RecoveryAttempts >= 1
+lastVerdict := taskEsc.LastDiagnosticVerdict
+if isEscalatedTier && lastVerdict == "" {
+    lastVerdict = "<unknown>"
+}
+params := DiagnosticParams{
+    ...
+    LastDiagnosticVerdict: lastVerdict,
+    IsEscalatedTier:       isEscalatedTier,
+}
+```
 
-**AC-2 (handleExhausted rewrite):** `runner/escalation.go:611-682` `handleExhausted` body переписан:
+`DiagnosticParams` struct (`escalation.go:339`) расширяется:
+```go
+LastDiagnosticVerdict string // Story 31-3: sentinel-protected previous verdict; Story 31-2 reads in prompt
+IsEscalatedTier       bool   // Story 31-3: RecoveryAttempts >= 1; Story 31-4 reads for tier section
+```
 
+**AC-1.6:** `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` — `taskEsc.RecoveryAttempts=1, LastDiagnosticVerdict=""`, helper вызван с `stepName="STUCK_DIAGNOSTIC"`. Spy на `r.RunDiagnosticFn` capture'ит `params` argument. Verify:
+- `params.LastDiagnosticVerdict == "<unknown>"`
+- `params.IsEscalatedTier == true`
+
+Symmetric assertion в EXHAUSTED path для AC coverage:
+- `TestRunDiagnosticAndRoute_EmptyLastVerdict_ExhaustedPath_AppliesSentinel` — analogous, `stepName="EXHAUSTED_DIAGNOSTIC"`.
+- Negative case `TestRunDiagnosticAndRoute_FirstCall_NoSentinel` — `RecoveryAttempts=0, LastDiagnosticVerdict=""` → `params.LastDiagnosticVerdict == ""`, `params.IsEscalatedTier == false`. (Symmetric coverage защищает invariant что sentinel НЕ применяется на первом call'е.)
+
+### Caller refactoring (AC-2, AC-2.5, AC-2.6, AC-3)
+
+**AC-2 (handleExhausted rewrite):** `runner/escalation.go:611-682` body переписан:
 ```go
 func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
     log := r.logger()
 
-    // Story 31-1: economic-budget guard. RETAINED in handleExhausted (NOT moved
-    // to runDiagnosticAndRoute) — guard prevents Haiku spend when budget exhausted.
+    // Story 31-1: economic-budget guard (RETAINED in handleExhausted).
     if r.Cfg.MaxRecoveryAttempts > 0 && taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
         log.Warn("[escalation] max recovery attempts reached, halting for human review",
             "attempts", fmt.Sprintf("%d", taskEsc.RecoveryAttempts),
@@ -229,42 +292,41 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
         return escalationHalt, nil
     }
 
-    // Story 31-3: delegate to extracted helper (DRY-fix; symmetric with handleStuck).
+    // Story 31-3: delegate to extended helper (DRY-fix; gains RecentFindings).
     return r.runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")
 }
 ```
+Body shrinks с ~70 до ~12 строк. **Side effect:** EXHAUSTED path теперь получает `RecentFindings` — pre-31-3 inline body НЕ читал `review-findings.md` (это closure validator R6 «асимметрия context coverage»).
 
-Body сжимается с ~70 строк до ~10. Pure refactoring — behavior identical (verified by AC-16 regression).
+**AC-2.5 (handleSpinning rewrite):** `runner/escalation.go:709-742` body переписан:
+```go
+func (r *Runner) handleSpinning(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
+    return r.runDiagnosticAndRoute(ctx, taskEsc, "SPINNING_DIAGNOSTIC")
+}
+```
+Body shrinks с ~33 строк до ~3. Doc-comment обновлён для отражения delegation. **Behavior preserved:** все 6 verdict cases + default → handleDecompose + continue limit M-1 invariant — все теперь в helper'е.
 
-### handleStuck rewrite (AC-3..AC-7)
+**AC-2.6 (handleFilterToZero unchanged signature, internal call updated):** `runner/escalation.go:771-807` `handleFilterToZero` сохраняет особую signature `(escalationAction, *DiagnosticResult, error)` — caller (`runner.go:2526, 2904`) использует `*DiagnosticResult` для FTZ-specific EscalationHistory append на caller side. **Внутри `handleFilterToZero` сохраняется вызов** старого `callDiagnosticRouter` (который остаётся как FTZ-specific helper). Story 31-3 НЕ ломает FTZ-specific telemetry pattern. Doc-comment на `handleFilterToZero` упоминает что это **намеренное** исключение из общего helper pattern.
 
-**AC-3 (handleStuck rewrite):** `runner/escalation.go:486-521` `handleStuck` body переписан:
-
+**AC-3 (handleStuck rewrite):** `runner/escalation.go:491-521` body переписан:
 ```go
 // handleStuck processes a stuck task (no progress detected).
 // Story 31-3: STUCK path now uses diagnostic-driven recovery symmetrically with
-// EXHAUSTED. Old M-2 fast path (WasRewritten → handleEpicRegen) and Step 2
-// hardcoded escalation (ErrorInjectionRetries >= 2 → handleRewrite) are
-// removed — routing is now driven by RunDiagnostic via runDiagnosticAndRoute.
+// EXHAUSTED/SPINNING via runDiagnosticAndRoute helper. Old M-2 fast path
+// (WasRewritten → handleEpicRegen) and Step 2 hardcoded escalation
+// (ErrorInjectionRetries >= 2 → handleRewrite) are removed.
 //
 // Flow:
-//  1. Economic-budget guard (symmetric with handleExhausted): halt if
-//     RecoveryAttempts >= MaxRecoveryAttempts.
-//  2. Step 1 (error injection): only on first stuck occurrence
-//     (ErrorInjectionRetries < 1) — inject verify_command errors as
-//     contextual feedback, increment counter, return escalationRetry.
-//  3. After Step 1 has been tried: delegate to runDiagnosticAndRoute with
-//     stepName="STUCK_DIAGNOSTIC" — diagnostic with memory + telemetry-symmetric
-//     EscalationHistory entry.
+//  1. Economic-budget guard (symmetric с handleExhausted).
+//  2. Step 1 (error injection): only on first stuck occurrence.
+//  3. After Step 1: delegate to runDiagnosticAndRoute("STUCK_DIAGNOSTIC").
 //
-// WasRewritten field is no longer used for routing decisions (was M-2 fast-path
-// trigger before Story 31-3). It is still set by handleRewrite (escalation.go:1293)
-// for informational logging and persistence; doc-comment on the field reflects
-// this in TaskEscalation struct.
+// WasRewritten field is no longer used for routing decisions; setter in
+// handleRewrite (escalation.go:1293) preserved for informational logging.
 func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
     log := r.logger()
 
-    // Story 31-3: economic-budget guard (symmetric with handleExhausted Story 31-1).
+    // Story 31-3: economic-budget guard (symmetric с handleExhausted Story 31-1).
     if r.Cfg.MaxRecoveryAttempts > 0 && taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
         log.Warn("[escalation] max recovery attempts reached in STUCK path, halting",
             "attempts", fmt.Sprintf("%d", taskEsc.RecoveryAttempts),
@@ -274,7 +336,6 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
     }
 
     // Story 31-3: Step 1 (error injection) — only on first stuck occurrence.
-    // Existing logic from pre-31-3 handleStuck:502-520, preserved verbatim.
     if taskEsc.ErrorInjectionRetries < 1 {
         var injection string
         if r.Cfg.VerifyCommand != "" {
@@ -289,36 +350,35 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
         if injection == "" {
             injection = fmt.Sprintf("Task is stuck — no commit in recent attempts. Try a fundamentally different approach.")
         }
-
         r.nextAppendSysPrompt = injection
         taskEsc.ErrorInjectionRetries++
-
         return escalationRetry, nil
     }
 
-    // Story 31-3: after Step 1, delegate to diagnostic-driven routing.
+    // Story 31-3: delegate to diagnostic-driven routing (symmetric EXHAUSTED/SPINNING).
     return r.runDiagnosticAndRoute(ctx, taskEsc, "STUCK_DIAGNOSTIC")
 }
 ```
 
-**AC-4 (M-2 fast path removed):** `runner/escalation.go:493-495` (`if taskEsc.WasRewritten { return r.handleEpicRegen(...) }`) **удалён** из `handleStuck` body. Verify: `grep -c "WasRewritten" runner/escalation.go` → НЕ должен содержать routing-условия (только struct field declaration + handleRewrite setter + doc-comment).
+### Удаление obsolete logic (AC-4, AC-5)
 
-**AC-5 (Step 2 hardcoded removed):** `runner/escalation.go:498-500` (`if taskEsc.ErrorInjectionRetries >= 2 { return r.handleRewrite(...) }`) **удалён** из `handleStuck` body. Verify: `grep -c "ErrorInjectionRetries >= 2" runner/escalation.go` → 0.
+**AC-4 (M-2 fast path removed):** `runner/escalation.go:493-495` (`if taskEsc.WasRewritten { return r.handleEpicRegen(...) }`) **удалён**. Verify: `grep -c "if taskEsc.WasRewritten" runner/escalation.go` → **0**.
 
-**AC-6 (WasRewritten doc-comment update):** `runner/escalation.go:142-160` `TaskEscalation` struct — обновить doc-comment на `WasRewritten` поле. Текущий: `WasRewritten bool` (без явного comment). Новое:
+**AC-5 (Step 2 hardcoded removed):** `runner/escalation.go:498-500` (`if taskEsc.ErrorInjectionRetries >= 2 { return r.handleRewrite(...) }`) **удалён**. Verify: `grep -c "ErrorInjectionRetries >= 2" runner/escalation.go` → **0**.
 
+### Field semantics preservation (AC-6, AC-7)
+
+**AC-6 (WasRewritten doc-comment update):** `runner/escalation.go:142-160` `TaskEscalation` struct — обновить doc-comment на `WasRewritten` поле:
 ```go
-// WasRewritten — informational flag, set after handleRewrite succeeds.
-// Used in EscalationHistory dump for post-mortem analysis. Story 31-3:
-// no longer drives routing decisions (was M-2 fast-path trigger in
-// handleStuck before).
+// WasRewritten — informational flag, set after handleRewrite succeeds
+// (escalation.go:1293). Preserved on the struct for EscalationHistory
+// post-mortem analysis. Story 31-3: NOT used for routing — was M-2 fast-path
+// trigger in handleStuck before; that fast path is removed.
 WasRewritten bool `json:"was_rewritten"`
 ```
+Setter (`escalation.go:1293`) и crash-recovery (`runner.go:1566`) сохраняются unchanged.
 
-Setter (`runner/escalation.go:1293` в `handleRewrite`) **сохраняется** unchanged. Crash recovery (`runner/runner.go:1566`) и cleanup (`runner.go:1043`) **сохраняются** unchanged.
-
-**AC-7 (ErrorInjectionRetries lifecycle):** `runner/escalation.go:142-160` `TaskEscalation.ErrorInjectionRetries` — doc-comment расширен явным указанием:
-
+**AC-7 (ErrorInjectionRetries doc-comment):** `runner/escalation.go:142-160` — doc-comment расширен:
 ```go
 // ErrorInjectionRetries — per-task accumulator of stuck-detection error
 // injections. Incremented by handleStuck Step 1; NOT reset by
@@ -327,273 +387,306 @@ Setter (`runner/escalation.go:1293` в `handleRewrite`) **сохраняется
 ErrorInjectionRetries int `json:"error_injection_retries"`
 ```
 
-`applyRecoveryReset` (Story 31-1, `escalation.go:583-589`) **не сбрасывает** `ErrorInjectionRetries` — это уже факт текущего HEAD (helper мутирует только `DiagnosticDone`, `RecoveryAttempts`, `LastDiagnosticVerdict`, `LastDiagnosticReason`).
+### handleStuck callsite tests (AC-8, AC-9, AC-10)
 
-### Тесты на handleStuck (AC-8..AC-10)
-
-**AC-8 (`TestHandleStuck_AfterErrorInjection_CallsDiagnostic`):** `taskEsc.ErrorInjectionRetries = 1`, `WasRewritten=false`, `RecoveryAttempts=0`. Mock `r.RunDiagnosticFn` returns `DiagnosticResult{Action: "rewrite"}`. После `handleStuck(ctx, taskEsc)`:
-- diagFn called exactly **once**.
-- Returned action == `escalationRewrite` (через `r.handleRewrite(...)` который Story 31-3 не трогает; mock `r.HandleRewriteFn` если есть, иначе default behavior).
+**AC-8 (`TestHandleStuck_AfterErrorInjection_CallsDiagnostic`):** `taskEsc.ErrorInjectionRetries = 1, RecoveryAttempts = 0`. Mock `r.RunDiagnosticFn` returns `DiagnosticResult{Action: "rewrite"}`. После `handleStuck`:
+- diagFn called exactly once (`callCount == 1`).
+- Returned action == то что возвращает `r.handleRewrite` (mock injection или default behavior).
 - `taskEsc.EscalationHistory` содержит entry `{StepName: "STUCK_DIAGNOSTIC", Action: "diagnostic", Result: "rewrite"}`.
 
-**AC-9 (`TestHandleStuck_NoMoreFastPathBypass`):** `taskEsc.WasRewritten = true`, `ErrorInjectionRetries = 1`, `RecoveryAttempts = 0`. После `handleStuck` — диагностика вызывается (mock RunDiagnostic spy.callCount == 1), **НЕ** вызывается `handleEpicRegen` напрямую (без RunDiagnostic между). Verify через mock counter spies на `r.RunDiagnosticFn` (вызвано) и `r.HandleEpicRegenFn` (если есть injection field — не вызвано до RunDiagnostic).
+**AC-9 (`TestHandleStuck_NoMoreFastPathBypass`):** `taskEsc.WasRewritten = true, ErrorInjectionRetries = 1, RecoveryAttempts = 0`. После `handleStuck`:
+- `r.RunDiagnosticFn` called (counter == 1) — диагностика прошла.
+- `taskEsc.EscalationHistory` содержит entry `{StepName: "STUCK_DIAGNOSTIC", ...}`.
+- `WasRewritten=true` НЕ короткозамыкает на `handleEpicRegen` (старое поведение M-2 fast path удалено).
 
-**AC-10 (`TestHandleStuck_MaxRecoveryReached_ReturnsHalt`):** `taskEsc.RecoveryAttempts = 3`, `r.Cfg.MaxRecoveryAttempts = 3`. После `handleStuck`:
+**AC-10 (`TestHandleStuck_MaxRecoveryReached_ReturnsHalt`):** `taskEsc.RecoveryAttempts = 3, r.Cfg.MaxRecoveryAttempts = 3`. После `handleStuck`:
 - Returned action == `escalationHalt`.
 - Mock `r.RunDiagnosticFn` НЕ вызвана (`callCount == 0`).
 - `taskEsc.EscalationHistory` НЕ дополнена (guard срабатывает до helper'а).
 
-### Тесты на helper (AC-11..AC-15)
+### Helper unit tests (AC-11..AC-15)
 
-**AC-11 (telemetry symmetry, CRITICAL #3 v3.2):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath` — helper вызван с `stepName = "EXHAUSTED_DIAGNOSTIC"`, mock RunDiagnostic returns `DiagnosticResult{Action: "rewrite", Reason: "AC incomplete"}`. После вызова `taskEsc.EscalationHistory` содержит ровно одну новую entry `{StepName: "EXHAUSTED_DIAGNOSTIC", Action: "diagnostic", Result: "rewrite"}`. `Result == result.Action` (хранит verdict, не reason).
+**AC-11 (telemetry symmetry, EXHAUSTED path, CRITICAL #3 v3.2):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath` — helper вызван с `stepName="EXHAUSTED_DIAGNOSTIC"`, mock RunDiagnostic returns `Action: "rewrite"`. После вызова `taskEsc.EscalationHistory` содержит ровно одну новую entry `{StepName: "EXHAUSTED_DIAGNOSTIC", Action: "diagnostic", Result: "rewrite"}`.
 
-**AC-12 (telemetry symmetry):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath` — symmetric с AC-11, но `stepName = "STUCK_DIAGNOSTIC"`. Закрывает CRITICAL #3 v3.2 «STUCK путь обходит EscalationHistory append».
+**AC-12 (telemetry symmetry, STUCK path):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath` — symmetric с AC-11, `stepName="STUCK_DIAGNOSTIC"`.
 
-**AC-13 (`TestRunDiagnosticAndRoute_AllSixVerdicts`):** Табличный тест — 6 verdict'ов:
-| Verdict | Expected action | Expected handler invoked |
-|---|---|---|
-| `continue` (DiagnosticContinueCount=0) | `escalationRetry` | DiagnosticContinueCount++ (no handler) |
-| `rewrite` | через `handleRewrite` returns `escalationRewrite` | `r.handleRewrite` |
-| `prerequisite` | через `handleEpicRegen` returns `escalationEpicRegen` | `r.handleEpicRegen` |
-| `decompose` | через `handleDecompose` returns `escalationRetry` (post-InsertSubtasks) | `r.handleDecompose` |
-| `epic_regen` | через `handleEpicRegen` returns `escalationEpicRegen` | `r.handleEpicRegen` |
-| `smoke_test` | через `handleSmokeTest` returns variable | `r.handleSmokeTest` |
+**AC-12.5 (telemetry symmetry, SPINNING path):** `TestRunDiagnosticAndRoute_AppendEscalationHistory_SpinningPath` — `stepName="SPINNING_DIAGNOSTIC"`. Closes telemetry asymmetry для всех **трёх** caller'ов helper'а (FTZ — отдельно, см. AC-2.6).
 
-Mock injection через injectable `r.HandleRewriteFn`/`r.HandleEpicRegenFn`/`r.HandleDecomposeFn`/`r.HandleSmokeTestFn` если они существуют, иначе через subprocess mocks (`testutil.SetupMockClaude`).
+**AC-13 (`TestRunDiagnosticAndRoute_AllSixVerdicts`):** Табличный для 6 verdict'ов:
 
-**AC-14 (M-1 invariant):** `TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose` — `DiagnosticContinueCount = 1`, mock RunDiagnostic returns `Action: "continue"`. После helper:
-- НЕ инкрементирован `DiagnosticContinueCount` (already at limit).
-- Returned action == `escalationRetry` (через `handleDecompose` → `escalationRetry` after InsertSubtasks).
-- `r.handleDecompose` mock вызван ровно один раз.
+| Verdict | Expected behavior |
+|---|---|
+| `continue` (DiagnosticContinueCount=0) | counter++, return `escalationRetry` |
+| `rewrite` | через `r.handleRewrite` |
+| `prerequisite` | через `r.handleEpicRegen` |
+| `decompose` | через `r.handleDecompose` |
+| `epic_regen` | через `r.handleEpicRegen` |
+| `smoke_test` | через `r.handleSmokeTest` |
+
+Mock injection через `r.HandleRewriteFn`/etc. если существует, иначе через `testutil.SetupMockClaude`.
+
+**AC-14 (M-1 invariant):** `TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose` — `DiagnosticContinueCount = 1`, mock returns `Action: "continue"`. После helper:
+- counter НЕ инкрементирован (already at limit).
+- Returned action == то что возвращает `r.handleDecompose` (default `escalationRetry` после InsertSubtasks).
 
 **AC-15 (`TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose`):** Mock `r.RunDiagnosticFn` returns `error`. После helper:
-- Returned action — то что возвращает `r.handleDecompose` (как правило `escalationRetry`).
-- `taskEsc.EscalationHistory` содержит entry `{StepName: <stepName>, Action: "diagnostic", Result: "error"}` (telemetry даже на error path — symmetric).
+- Returned action — то что возвращает `r.handleDecompose`.
+- `taskEsc.EscalationHistory` содержит entry `{StepName: <stepName>, Action: "diagnostic", Result: "error"}` (operational extension Story 31-3 — see Dev Notes).
 - log Warn message содержит `diagnostic failed, defaulting to decompose`.
 
-### Sentinel coverage (AC-1.6 повторно — отмечено выше)
+### Sentinel coverage (AC-1.6 повторно с symmetric pair)
 
-**AC-1.6 fully (consolidated с AC-1.5):** `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` — verify что local variable `lastVerdict == "<unknown>"` когда `RecoveryAttempts >= 1 && taskEsc.LastDiagnosticVerdict == ""`. Test может использовать either:
-- (a) public-method spy if developer добавил `LastDiagnosticVerdict` в `DiagnosticParams` pre-emptively (Story 31-2 hand-off).
-- (b) testable indirect через doc-asserted invariant (no production-visible side-effect в Story 31-3 без 31-2 fields).
-**Drafter рекомендует (a)** — pre-emptive расширение DiagnosticParams не блокирует Story 31-2, упрощает тестирование sentinel'а сейчас.
+Detailed выше в AC-1.5 / AC-1.6 секции. Тесты:
+- `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` (AC-1.6 STUCK).
+- `TestRunDiagnosticAndRoute_EmptyLastVerdict_ExhaustedPath_AppliesSentinel` (AC-1.6 EXHAUSTED — symmetric).
+- `TestRunDiagnosticAndRoute_FirstCall_NoSentinel` (negative — `RecoveryAttempts=0` → no sentinel).
 
 ### Regression / build (AC-16..AC-18)
 
-**AC-16:** Все existing `TestHandleExhausted_*` тесты PASS без adaptation:
-- `TestHandleExhausted_Scenarios` (`escalation_test.go:2938`)
-- `TestHandleExhausted_NoVerifyCommand` (`:3104`)
-- `TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt` (`:3779`)
-- `TestHandleExhausted_DirtyFilesPassedToParams` (`:4033`)
+**AC-16 (handleExhausted regression):** Все existing `TestHandleExhausted_*` тесты PASS либо адаптированы:
+- `TestHandleExhausted_Scenarios` (`escalation_test.go:2938`) — adaptation возможно нужна (now via helper; mock RunDiagnostic injection same).
+- `TestHandleExhausted_NoVerifyCommand` (`:3104`) — PASS (verify_output empty path сохранён в helper).
+- `TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt` (`:3779`) — PASS (Story 31-1 economic guard остаётся в `handleExhausted`).
+- `TestHandleExhausted_DirtyFilesPassedToParams` (`:4033`) — adaptation: now params populate'ятся в helper, не в handleExhausted body.
 
-Helper extraction = pure refactoring; behavior идентичен. Если хоть один из этих тестов упал — extract не симметричный с original'ом, нужна доработка.
+**AC-16.5 (handleSpinning regression):** Все existing `TestRunner_HandleSpinning_*` тесты PASS либо адаптированы:
+- `TestRunner_HandleSpinning_DiagnosticRouting` (`:1537`) — adaptation: now через helper; mock injection same через `r.RunDiagnosticFn`.
+- `TestRunner_HandleSpinning_DiagnosticContinue_LimitReached` (`:1658`) — PASS либо adapted (M-1 invariant теперь в helper'е).
+- `TestRunner_HandleSpinning_DiagnosticErrorDefaultsToDecompose` (`:1972`) — adaptation: error path теперь через helper; behavior identical.
 
-**AC-17 (regression with adaptation):** Existing `TestHandleStuck_*` тесты адаптированы под новое поведение:
+**AC-17 (handleStuck regression with adaptation):** Existing 6 `TestHandleStuck_*` тестов:
 - `TestHandleStuck_InjectsVerifyOutput` (`:1067`) — PASS unchanged (Step 1 path сохранён).
 - `TestHandleStuck_RetriesIncrement` (`:1092`) — PASS unchanged.
-- `TestHandleStuck_EscalatesToRewrite` (`:1112`) — **REWRITE**: старая семантика «`ErrorInjectionRetries >= 2 → handleRewrite`» удалена; новый тест `TestHandleStuck_AfterErrorInjection_CallsDiagnostic` (AC-8) покрывает новое поведение. Старый тест либо удаляется, либо переписывается на mock-driven scenario где RunDiagnostic returns `Action: "rewrite"` → handler вызывается через диагностику.
-- `TestHandleStuck_M2FastPath` (`:1141`) — **REWRITE**: старая семантика «`WasRewritten=true → handleEpicRegen`» удалена; новый тест `TestHandleStuck_NoMoreFastPathBypass` (AC-9) покрывает противоположное поведение. Старый тест либо удаляется, либо инвертируется (assert `handleEpicRegen` НЕ вызвана напрямую).
-- `TestHandleStuck_EmptyVerifyCommand` (`:1172`) — PASS unchanged (Step 1 generic feedback path сохранён).
-- `TestHandleStuck_M2BeforeRetryCheck` (`:1192`) — **DELETE**: оба упомянутых механизма (M-2, Step 2) удалены — тест больше не имеет смысла.
+- `TestHandleStuck_EscalatesToRewrite` (`:1112`) — **REWRITE**: новая семантика — диагностика после Step 1; mock `r.RunDiagnosticFn` returns `Action: "rewrite"` → handler invoked through diagnostic.
+- `TestHandleStuck_M2FastPath` (`:1141`) — **INVERT/DELETE**: M-2 fast path удалён. Вариант (a) удалить тест, (b) переименовать на `TestHandleStuck_NoMoreM2FastPath` с инвертированным assert (verify diag IS called when WasRewritten=true).
+- `TestHandleStuck_EmptyVerifyCommand` (`:1172`) — PASS unchanged (Step 1 generic feedback).
+- `TestHandleStuck_M2BeforeRetryCheck` (`:1192`) — **DELETE** (оба механизма удалены).
 
-**`runner_test.go` integration tests** (`:9115, 9167, 9253, 9350, 9432`) — упоминают `WasRewritten=true → handleEpicRegen`. Эти runner-level scenario потребуют **adaptation**: после Story 31-3 `WasRewritten=true` идёт через диагностику, mock'и должны добавить `r.RunDiagnosticFn` injection. Drafter оставляет detail на developer'а — конкретные patches будут зависеть от mock infrastructure.
+**AC-17.5 (handleFilterToZero regression):** All 4 existing `TestHandleFilterToZero_*` тестов в `runner/filter_to_zero_test.go` PASS **unchanged** — Story 31-3 Variant A не трогает `handleFilterToZero` body, использующий старый `callDiagnosticRouter`.
+
+**AC-17.6 (runner.go integration regression):** `runner_test.go:9115, 9167, 9253, 9350, 9432` — 5 integration tests упоминающие `WasRewritten=true → handleEpicRegen`. Adaptation: добавить `r.RunDiagnosticFn` mock injection в setup. Конкретные patches на усмотрение developer'а.
 
 **AC-18 (build/test green):** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все 8+ пакетов PASS.
 
 ## Tasks / Subtasks
 
 - [ ] **T1 (read prior art):** Прочитать целиком:
-  - `runner/escalation.go:486-521` — текущий `handleStuck` body (M-2 fast path, Step 2 hardcoded, Step 1 logic).
-  - `runner/escalation.go:611-682` — текущий `handleExhausted` body (economic guard + gather context + RunDiagnostic + switch).
-  - `runner/escalation.go:142-160` — `TaskEscalation` struct (WasRewritten field).
-  - `runner/escalation.go:339-...` — `DiagnosticParams` struct (для понимания что extend в Story 31-2).
-  - `runner/escalation.go:583-589` — `applyRecoveryReset` (для понимания composition rules).
-  - `runner/escalation.go:1293` — `WasRewritten = true` в `handleRewrite` (продолжает работать).
-  - `runner/escalation_test.go:1067-1192` — 6 existing `TestHandleStuck_*` тестов.
-  - `runner/escalation_test.go:2938-4033` — 4 existing `TestHandleExhausted_*` тестов (regression target).
-  - `runner/runner_test.go:9115-9432` — integration tests упоминающие `WasRewritten=true → handleEpicRegen`.
+  - `runner/escalation.go:339-346` — `DiagnosticParams` struct (target для extension).
+  - `runner/escalation.go:486-521` — `handleStuck` body (M-2 + Step 2 + Step 1).
+  - `runner/escalation.go:611-682` — `handleExhausted` body (inline дубликат gather+switch; rewrite target).
+  - `runner/escalation.go:709-742` — `handleSpinning` body (caller of callDiagnosticRouter; rewrite target).
+  - `runner/escalation.go:771-807` — `handleFilterToZero` body (caller of callDiagnosticRouter; **сохраняется** unchanged).
+  - `runner/escalation.go:819-848` — `callDiagnosticRouter` body (rename + extend target).
+  - `runner/escalation.go:142-160` — `TaskEscalation` struct (WasRewritten/ErrorInjectionRetries doc-comments).
+  - `runner/escalation.go:583-589` — `applyRecoveryReset` (composition rules reference).
+  - `runner/escalation.go:1293` — `WasRewritten = true` setter в handleRewrite (продолжает работать).
+  - `runner/runner.go:2536, 2918` — FTZ caller'ы использующие `ftzDiag.Reason` для EscalationHistory append.
+  - `runner/runner.go:9115-9432` — integration tests упоминающие `WasRewritten=true → handleEpicRegen`.
 
-- [ ] **T2 (extract helper runDiagnosticAndRoute):** Реализовать `func (r *Runner) runDiagnosticAndRoute(ctx, taskEsc, stepName)` в `runner/escalation.go` (рядом с applyRecoveryReset, например после line 589). Полный body согласно AC-1 + AC-1.5. Doc-comment перечисляет 2 callsite stepName values + composition rules + covered tests.
+- [ ] **T2 (DiagnosticParams extension):** Расширить `runner/escalation.go:339` `DiagnosticParams` struct двумя новыми полями (`LastDiagnosticVerdict string`, `IsEscalatedTier bool`). Doc-comments на каждое поле упоминают Story 31-3 + downstream consumers (Story 31-2 reads LastDiagnosticVerdict в prompt; Story 31-4 reads IsEscalatedTier для tier section).
 
-- [ ] **T3 (handleExhausted rewrite):** Переписать `runner/escalation.go:611-682` `handleExhausted` body в short form (AC-2): economic guard (Story 31-1 retained) + delegate в `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")`. Doc-comment обновлён для отражения delegation.
+- [ ] **T3 (rename + extend callDiagnosticRouter → runDiagnosticAndRoute):** Реализовать новую signature `func (r *Runner) runDiagnosticAndRoute(ctx, taskEsc, stepName) (escalationAction, error)` в `runner/escalation.go` (на место `callDiagnosticRouter:819` либо рядом). Body согласно AC-1: gather context (preserved), sentinel placement (AC-1.5), RunDiagnostic call, telemetry append, 6-verdict switch. Doc-comment согласно AC-1 spec'у.
 
-- [ ] **T4 (handleStuck rewrite):** Переписать `runner/escalation.go:486-521` `handleStuck` body согласно AC-3:
-  - Удалить M-2 fast path (AC-4).
-  - Удалить Step 2 hardcoded (AC-5).
-  - Сохранить Step 1 (error injection) для `ErrorInjectionRetries < 1`.
-  - После Step 1 — delegate в `runDiagnosticAndRoute(ctx, taskEsc, "STUCK_DIAGNOSTIC")`.
-  - Добавить economic guard в начале (symmetric с handleExhausted).
-  - Doc-comment полностью переписать согласно AC-3 spec'у.
+- [ ] **T4 (preserve callDiagnosticRouter for FTZ):** Существующая `callDiagnosticRouter` функция **сохраняется** под прежним именем как FTZ-specific helper (Variant A). Drafter рекомендует обновить doc-comment явно: «FTZ-specific lite version; primary diagnostic-driven path использует runDiagnosticAndRoute». Если developer выберет Variant B (полная унификация — out of recommended scope), нужен полный refactor `handleFilterToZero` + 2 callsite'а в runner.go.
 
-- [ ] **T5 (WasRewritten doc-comment):** Обновить doc-comment в `runner/escalation.go:142-160` `TaskEscalation` struct на поле `WasRewritten` (AC-6). Verify что `runner/escalation.go:1293` setter и `runner/runner.go:1566` crash recovery не трогаются.
+- [ ] **T5 (handleExhausted rewrite):** Переписать `runner/escalation.go:611-682` `handleExhausted` body (AC-2): economic guard (Story 31-1 retained) + delegate `runDiagnosticAndRoute(ctx, taskEsc, "EXHAUSTED_DIAGNOSTIC")`. Doc-comment обновлён.
 
-- [ ] **T6 (ErrorInjectionRetries doc-comment):** Расширить doc-comment на поле `ErrorInjectionRetries` (AC-7). Без functional changes.
+- [ ] **T6 (handleSpinning rewrite):** Переписать `runner/escalation.go:709-742` `handleSpinning` body (AC-2.5): single-line delegate `return r.runDiagnosticAndRoute(ctx, taskEsc, "SPINNING_DIAGNOSTIC")`. Doc-comment обновлён.
 
-- [ ] **T7 (sentinel test):** Реализовать `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` (AC-1.6). Если developer выбирает Variant (a) — pre-emptive добавить `LastDiagnosticVerdict string` в `DiagnosticParams` (Story 31-2 hand-off).
+- [ ] **T7 (handleStuck rewrite):** Переписать `runner/escalation.go:486-521` `handleStuck` body (AC-3) — economic guard + Step 1 при `ErrorInjectionRetries < 1` + delegate `runDiagnosticAndRoute(ctx, taskEsc, "STUCK_DIAGNOSTIC")`. Удалить M-2 fast path (AC-4). Удалить Step 2 hardcoded (AC-5). Doc-comment согласно AC-3.
 
-- [ ] **T8 (helper unit tests AC-11..AC-15):** Реализовать ~5 тестов:
+- [ ] **T8 (WasRewritten + ErrorInjectionRetries doc-comments):** Обновить `runner/escalation.go:142-160` doc-comments на оба поля (AC-6, AC-7). Verify setter в `handleRewrite:1293` и crash-recovery в `runner.go:1566` не трогаются.
+
+- [ ] **T9 (helper unit tests AC-1.6, AC-11..AC-15):** Реализовать ~7 тестов:
+  - `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` (AC-1.6 STUCK).
+  - `TestRunDiagnosticAndRoute_EmptyLastVerdict_ExhaustedPath_AppliesSentinel` (AC-1.6 EXHAUSTED).
+  - `TestRunDiagnosticAndRoute_FirstCall_NoSentinel` (AC-1.6 negative — RecoveryAttempts=0).
   - `TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath` (AC-11).
   - `TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath` (AC-12).
+  - `TestRunDiagnosticAndRoute_AppendEscalationHistory_SpinningPath` (AC-12.5).
   - `TestRunDiagnosticAndRoute_AllSixVerdicts` (AC-13, табличный).
   - `TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose` (AC-14).
-  - `TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose` (AC-15).
+  - `TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose` (AC-15, with operational telemetry append).
 
-- [ ] **T9 (handleStuck callsite tests AC-8..AC-10):** Реализовать 3 теста:
+- [ ] **T10 (handleStuck callsite tests AC-8..AC-10):** 3 теста:
   - `TestHandleStuck_AfterErrorInjection_CallsDiagnostic` (AC-8).
   - `TestHandleStuck_NoMoreFastPathBypass` (AC-9).
   - `TestHandleStuck_MaxRecoveryReached_ReturnsHalt` (AC-10).
 
-- [ ] **T10 (regression existing tests):** Прогнать все existing `TestHandleExhausted_*` (AC-16) и `TestHandleStuck_*` (AC-17) — большинство PASS unchanged, 2-3 теста требуют adaptation/deletion:
-  - `TestHandleStuck_EscalatesToRewrite` — переписать на diagnostic-driven.
-  - `TestHandleStuck_M2FastPath` — инвертировать (assert NOT-bypass).
-  - `TestHandleStuck_M2BeforeRetryCheck` — удалить.
-
-- [ ] **T11 (integration regression):** Адаптировать `runner_test.go` integration scenarios (`:9115`, `:9167`, `:9253`, `:9350`, `:9432`) — добавить `r.RunDiagnosticFn` injection где `WasRewritten=true → handleEpicRegen` ожидание. Конкретные patches на усмотрение developer'а.
+- [ ] **T11 (regression existing tests AC-16, AC-16.5, AC-17, AC-17.5, AC-17.6):**
+  - 4 `TestHandleExhausted_*` — adapt 2 (Scenarios, DirtyFilesPassedToParams), 2 PASS unchanged.
+  - 3 `TestRunner_HandleSpinning_*` — adapt все (now via helper).
+  - 6 `TestHandleStuck_*` — 3 PASS unchanged, 1 rewrite, 2 invert/delete.
+  - 4 `TestHandleFilterToZero_*` PASS unchanged.
+  - 5 runner_test.go integration scenarios adapt (mock RunDiagnostic injection).
 
 - [ ] **T12 (toolchain green AC-18):** `go build/vet/test ./... -count=1` — все 8+ пакетов PASS. Финальный grep audit:
-  - `grep -c "runDiagnosticAndRoute" runner/escalation.go` → **≥3** (declaration + 2 callsite в handleExhausted/handleStuck).
-  - `grep -c "EXHAUSTED_DIAGNOSTIC" runner/escalation.go` → **≥1** (handleExhausted call).
-  - `grep -c "STUCK_DIAGNOSTIC" runner/escalation.go` → **≥1** (handleStuck call).
+  - `grep -c "runDiagnosticAndRoute" runner/escalation.go` → **≥4** (declaration + handleExhausted + handleStuck + handleSpinning callsite).
+  - `grep -c "callDiagnosticRouter" runner/escalation.go` → **≥2** (declaration + handleFilterToZero callsite — сохраняется).
+  - `grep -c "EXHAUSTED_DIAGNOSTIC" runner/escalation.go` → **≥1**.
+  - `grep -c "STUCK_DIAGNOSTIC" runner/escalation.go` → **≥1**.
+  - `grep -c "SPINNING_DIAGNOSTIC" runner/escalation.go` → **≥1**.
   - `grep -c "if taskEsc.WasRewritten" runner/escalation.go` → **0** (M-2 fast path удалён).
   - `grep -c "ErrorInjectionRetries >= 2" runner/escalation.go` → **0** (Step 2 hardcoded удалён).
-  - `grep -c "WasRewritten" runner/escalation.go` → **≥3** (struct field + handleRewrite setter + doc-comment) — поле остаётся.
+  - `grep -c "WasRewritten" runner/escalation.go` → **≥3** (struct field + handleRewrite setter + doc-comment).
+  - `grep -c "LastDiagnosticVerdict" runner/escalation.go` → **≥3** (struct field + DiagnosticParams field + helper sentinel logic).
+  - `grep -c "IsEscalatedTier" runner/escalation.go` → **≥2** (struct field + helper logic).
 
 ## Dev Notes
 
-### Decompose semantics (CRITICAL — read first)
+### Why extend existing `callDiagnosticRouter` instead of creating new helper
 
-`escalationDecompose` **НЕ существует** как Execute-loop verdict (как и в Story 31-1). `handleDecompose` возвращает `escalationRetry` после `InsertSubtasks` — родительская задача физически заменяется subtasks (новые task hash'и). См. `runner/escalation.go:104-114` enum + `escalation.go:892` handleDecompose body. Story 31-3 не меняет эту semantic; helper `runDiagnosticAndRoute` для verdict `decompose` вызывает `r.handleDecompose` (как делал pre-extraction `handleExhausted` body).
+Validator round 1 R1: создание parallel `runDiagnosticAndRoute` рядом с existing `callDiagnosticRouter` нарушало бы DRY и привело к асимметрии context coverage (STUCK не получит `RecentFindings` который router читает из `review-findings.md`). Round 2 решение — extend existing:
+1. **Single source of truth** для gather context.
+2. **All EXHAUSTED/SPINNING/STUCK callers** automatically получают `RecentFindings` (closure validator R6).
+3. **Telemetry symmetry by construction** через `stepName` parameter — невозможно забыть append на одном из 3 путей.
+4. **FTZ остаётся отдельным callsite'ом** — Variant A — потому что caller-side append использует `ftzDiag.Reason` через специфическую signature `(action, *DiagnosticResult, error)`. Полная унификация FTZ — out of Story 31-3 scope (потребовала бы 2 callsite changes в runner.go).
+
+### Sentinel placement в params, не в local var
+
+Round 1 spec имел `_ = lastVerdict` placeholder dead variable — нарушал code-quality-patterns.md «Dead variables with misleading discard». Round 2: sentinel применяется напрямую к `params.LastDiagnosticVerdict` через extension `DiagnosticParams` struct. Это:
+1. Тестируемо через spy на `RunDiagnostic` argument (AC-1.6 verify'ит params field).
+2. Готово к use в Story 31-2 (prompt section render) и Story 31-4 (tier section render) без дополнительных изменений.
+3. Не имеет dead variables.
+
+Sentinel **не применяется** на первом call'е (`RecoveryAttempts=0` → `IsEscalatedTier=false`):
+- 1-й исчерпание: `params.LastDiagnosticVerdict=""`, `IsEscalatedTier=false`. Story 31-2 prompt section gated by `HasPreviousVerdict` (false) → не рендерится. **Корректно.**
+- 2-й исчерпание (после rewrite): `RecoveryAttempts=1`, `LastDiagnosticVerdict="rewrite"`. `IsEscalatedTier=true`, sentinel НЕ применяется (verdict непустой). **Корректно.**
+- Edge case (STUCK после crash-recovery когда LastDiagnosticVerdict было потеряно): `RecoveryAttempts=1`, `LastDiagnosticVerdict=""`. `IsEscalatedTier=true`, **sentinel применяется** → `params.LastDiagnosticVerdict="<unknown>"`. **Корректно** — защита от render с empty placeholder'ом.
+
+### Operational extension (Story 31-3, не Epic AC)
+
+Epic AC-15 specifies «RunDiagnostic error → defaults to handleDecompose». Story 31-3 расширяет: **дополнительно append'ит** `EscalationStep{Result: "error"}` для post-mortem analysis. Это reasonable operational improvement (без append'а нельзя различить «диагностика не вызывалась» от «диагностика упала»). Зафиксировано как Story 31-3 deliberate extension; AC-15 test verify'ит и behavior, и telemetry.
+
+### Variant A для handleFilterToZero — почему
+
+`handleFilterToZero` сигнатура `(escalationAction, *DiagnosticResult, error)` существует потому что **caller на runner.go** делает FTZ-specific EscalationHistory append с custom StepName (`"FILTER_TO_ZERO"` или `"HIGH_FILL_PCT"`) и использует `ftzDiag.Reason` для `EscalationStep.Result` field. Если перевести FTZ на `runDiagnosticAndRoute` (`(action, error)` signature):
+- Append будет happen в helper'е с StepName="FILTER_TO_ZERO_DIAGNOSTIC".
+- Caller side append (на `runner.go:2526, 2904`) дублируется или удаляется.
+- Существующая FTZ telemetry semantic ломается.
+
+Variant A keeps FTZ as is + new helper для остальных 3 caller'ов = clean compromise. **Future story** может унифицировать FTZ (включить в runDiagnosticAndRoute с custom StepName) если нужно — но не в Story 31-3.
 
 ### Helper composition (NEW #6 v3.3)
 
-`applyRecoveryReset` (Story 31-1) и `runDiagnosticAndRoute` (Story 31-3) — **два разных helper'а с непересекающимися обязанностями**:
+`applyRecoveryReset` (Story 31-1) и `runDiagnosticAndRoute` (Story 31-3) — **non-overlapping responsibilities**:
+- `runDiagnosticAndRoute(ctx, taskEsc, stepName)` — diagnostic + telemetry + verdict routing → returns action.
+- `applyRecoveryReset(taskEsc, taskText, verdict, reason)` — counter increment + DiagnosticDone reset + persist.
 
-- `runDiagnosticAndRoute(ctx, taskEsc, stepName)` — gather context, append EscalationHistory, RunDiagnostic, switch verdict, return action.
-- `applyRecoveryReset(taskEsc, taskText, verdict, reason)` — increment counter, reset DiagnosticDone, persist state.
+Composition: Execute loop callsite получает action из `handleExhausted`/`handleStuck`/`handleSpinning` (которые internally вызвали runDiagnosticAndRoute) → если action ∈ {escalationRewrite, escalationEpicRegen} → callsite вызывает `applyRecoveryReset`. Helpers НЕ вызывают друг друга.
 
-**Composition order:** Execute loop callsite получает action из handle*-функции (которая внутри вызвала runDiagnosticAndRoute либо вернула что-то напрямую) → если action ∈ {escalationRewrite, escalationEpicRegen} → callsite вызывает applyRecoveryReset. Helper'ы НЕ вызывают друг друга. Это invariant зафиксирован в doc-comment'ах обоих helper'ов.
+### DRY guard
 
-### Sentinel placement rationale (MEDIUM #1 v3.4)
-
-Sentinel `<unknown>` **в helper'е** (не в `handleExhausted`/`handleStuck`) — гарантирует симметрию обоих путей вызова (`stepName="EXHAUSTED_DIAGNOSTIC"` и `"STUCK_DIAGNOSTIC"`). Если sentinel был бы только в `handleExhausted` — STUCK путь обходил бы его и render template'а на пустом placeholder'е падал. Drafter pre-emptively вычисляет `lastVerdict` локально с TODO для Story 31-2 — это hand-off, не code smell.
-
-### Telemetry symmetry rationale (CRITICAL #3 v3.2)
-
-Pre-Story-31-3 `handleExhausted` НЕ append'ил `EscalationHistory` entry для diagnostic вызова (только switch'и SPINNING/FILTER_TO_ZERO/HIGH_FILL_PCT делали это, см. `runner/runner.go:2526, 2904, 3059`). После Story 31-3 helper append'ит entry для **обоих** путей (EXHAUSTED + STUCK) — это:
-1. Закрывает gap в post-mortem analysis (раньше нельзя было различить «было ли вызвана диагностика на EXHAUSTED vs STUCK»).
-2. Соответствует retro Story D.4 «Asymmetric telemetry on parallel code paths» (`/.claude/rules/code-quality-patterns.md`): два logically-equivalent path'а должны emit same telemetry.
-
-### DRY-фикс через helper extraction
-
-Существующая логика в `handleExhausted` (gather context + RunDiagnostic + switch verdict + halt fallback) — это ~60 строк, которые после Story 31-3 будут переиспользованы в `handleStuck`. Без extract — разработчик копировал бы 60 строк из EXHAUSTED в STUCK, рискуя получить subtle divergence (один из switch case'ов забыли обновить, etc.). Helper extraction — pure refactoring + future-proof.
-
-### Регрессионная защита
-
-Existing `TestHandleExhausted_*` тесты должны проходить **без изменений** — helper extraction не должно ломать observable behavior `handleExhausted`. Если хоть один из 4 тестов упал → extract не симметричный, нужна доработка. Это защитный gate перед T9-T10.
-
-### STUCK path forensic check
-
-В нашем codeLearnPlatform incident'е (2026-04-27 03:09) `[escalation] diagnostic action=rewrite` без префикса spinning/filter-to-zero ⇒ это была **EXHAUSTED ветка**, не STUCK. Story 31-3 не закрывает наш incident напрямую (он покрыт Stories 31-1 + 31-2), но обеспечивает архитектурную полноту и закрывает gap для других сценариев где задача стала stuck до исчерпания attempts.
-
-### DRY guard — два callsite не три
-
-`RecoveryAttempts >= MaxRecoveryAttempts` guard теперь в **двух** функциях (`handleExhausted` Story 31-1 AC-8, `handleStuck` Story 31-3 AC-3). Дублирование 4 строк оправдано — два callsite, обе entry-point handlers, пред-helper-проверка предотвращает Haiku spend на исчерпанном бюджете. Если в будущем появится третий callsite — extract в helper `checkRecoveryBudget` рекомендован, **но не в скоупе Эпика 31** (преждевременное обобщение per CLAUDE.md «Don't add features beyond what the task requires»).
+`RecoveryAttempts >= MaxRecoveryAttempts` guard в **двух** функциях (`handleExhausted` Story 31-1 AC-8, `handleStuck` Story 31-3 AC-3). Дублирование 4 строк оправдано — оба entry-point handlers; pre-helper-проверка предотвращает Haiku spend.
 
 ### Order of Implementation
 
-Per Epic spec Phase ordering (final v3.4):
-1. Phase 1 — Story 31-1 ✅ (HEAD `29b1ac7`).
-2. Phase 2 — Story 31-3 (current). Параллельно с Story 31-2 разрешено (разные файлы: 31-3 → escalation.go runtime logic; 31-2 → diagnostic.md prompt + DiagnosticParams struct fields).
-3. Phase 3 — Story 31-2.
-4. Phase 4 — Story 31-4.
+Per Epic spec Phase ordering:
+- Phase 1 ✅ Story 31-1 (HEAD `29b1ac7`).
+- Phase 2 — Story 31-3 (current).
+- Phase 3 — Story 31-2 (parallel-safe с 31-3).
+- Phase 4 — Story 31-4.
 
-**Конфликт с Story 31-2 на DiagnosticParams struct:** Story 31-3 helper использует current minimal struct + computed-but-unused `lastVerdict` (TODO для 31-2). Story 31-2 расширит struct новыми полями (LastDiagnosticVerdict, LastDiagnosticReason, RecoveryAttempts, EscalationHistory, RecentCommits). Если Story 31-2 mergится после 31-3 — она просто дополнит params + populate'ит computed `lastVerdict` в `params.LastDiagnosticVerdict` (1-line change в helper). Если 31-3 после 31-2 — helper уже имеет field готовым к use.
+**Conflict с Story 31-2 на DiagnosticParams:** Story 31-3 расширяет struct 2 полями (LastDiagnosticVerdict, IsEscalatedTier). Story 31-2 расширит ещё ~5 полями (LastDiagnosticReason, RecoveryAttempts, EscalationHistory, RecentCommits + 31-2 conditional flags `HasPreviousVerdict/HasEscalationHistory/HasRecentCommits`). Параллельная разработка не конфликтует (Story 31-3 только LastDiagnosticVerdict + IsEscalatedTier — minimal hand-off, остальное Story 31-2 добавит независимо).
 
 ## Testing Plan
 
-### Unit tests (~9 functions)
+### Unit tests (~10 functions)
 
 | Test name | File | Maps to AC |
 |---|---|---|
+| `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` | `runner/escalation_test.go` | AC-1.6 STUCK |
+| `TestRunDiagnosticAndRoute_EmptyLastVerdict_ExhaustedPath_AppliesSentinel` | `runner/escalation_test.go` | AC-1.6 EXHAUSTED |
+| `TestRunDiagnosticAndRoute_FirstCall_NoSentinel` | `runner/escalation_test.go` | AC-1.6 negative |
 | `TestRunDiagnosticAndRoute_AppendEscalationHistory_ExhaustedPath` | `runner/escalation_test.go` | AC-11 |
 | `TestRunDiagnosticAndRoute_AppendEscalationHistory_StuckPath` | `runner/escalation_test.go` | AC-12 |
-| `TestRunDiagnosticAndRoute_AllSixVerdicts` | `runner/escalation_test.go` | AC-13 (табличный 6 case'ов) |
+| `TestRunDiagnosticAndRoute_AppendEscalationHistory_SpinningPath` | `runner/escalation_test.go` | AC-12.5 |
+| `TestRunDiagnosticAndRoute_AllSixVerdicts` | `runner/escalation_test.go` | AC-13 (табличный) |
 | `TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose` | `runner/escalation_test.go` | AC-14 |
-| `TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose` | `runner/escalation_test.go` | AC-15 |
-| `TestRunDiagnosticAndRoute_EmptyLastVerdict_StuckPath_AppliesSentinel` | `runner/escalation_test.go` | AC-1.6 |
+| `TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose` | `runner/escalation_test.go` | AC-15 (telemetry на error path) |
 | `TestHandleStuck_AfterErrorInjection_CallsDiagnostic` | `runner/escalation_test.go` | AC-8 |
 | `TestHandleStuck_NoMoreFastPathBypass` | `runner/escalation_test.go` | AC-9 |
 | `TestHandleStuck_MaxRecoveryReached_ReturnsHalt` | `runner/escalation_test.go` | AC-10 |
 
 ### Regression / sanity gates
 
-- `runner/escalation_test.go:2938, 3104, 3779, 4033` — **4 TestHandleExhausted_* PASS unchanged** (AC-16; pure refactoring проверка).
-- `runner/escalation_test.go:1067, 1092, 1172` — **3 TestHandleStuck_* PASS unchanged** (Step 1 path сохранён).
-- `runner/escalation_test.go:1112, 1141` — **2 TestHandleStuck_* REWRITE** под новую diagnostic-driven семантику.
-- `runner/escalation_test.go:1192` — **TestHandleStuck_M2BeforeRetryCheck DELETE** (оба механизма удалены).
-- `runner/runner_test.go:9115, 9167, 9253, 9350, 9432` — **5 integration tests ADAPT** (mock RunDiagnostic injection).
+- **handleExhausted** (`escalation_test.go:2938, 3104, 3779, 4033`) — 4 tests, 2 adapt, 2 PASS.
+- **handleSpinning** (`:1537, 1658, 1972`) — 3 tests, all adapt (now via helper).
+- **handleStuck** (`:1067, 1092, 1112, 1141, 1172, 1192`) — 6 tests, 3 PASS, 1 rewrite, 2 invert/delete.
+- **handleFilterToZero** (`runner/filter_to_zero_test.go:71-200`) — 4 tests PASS unchanged (Variant A).
+- **runner_test.go integration** (`:9115, 9167, 9253, 9350, 9432`) — 5 tests adapt.
+- **Total adapted/rewritten:** ~10 tests touched in regression sweep; Story 31-3 verify'ит каждый по очереди после patch'а.
 
 ### Symmetric assertions
 
-- AC-11 / AC-12 — symmetric pair: EXHAUSTED + STUCK paths оба append'ят EscalationHistory.
-- AC-8 / AC-10 — symmetric pair: handleStuck с `ErrorInjectionRetries=1` calls diagnostic (positive); handleStuck с `RecoveryAttempts>=3` halts before diagnostic (negative).
-- AC-9 — anti-regression: `WasRewritten=true` НЕ bypass'ит диагностику (опровергает старое поведение).
+- AC-11 / AC-12 / AC-12.5 — symmetric triplet: EXHAUSTED + STUCK + SPINNING все append'ят EscalationHistory.
+- AC-1.6 STUCK / EXHAUSTED / negative (no-sentinel) — three-way symmetric coverage sentinel logic.
+- AC-8 / AC-10 — symmetric pair: handleStuck с `ErrorInjectionRetries=1` calls diag (positive); `RecoveryAttempts>=3` halts before diag (negative).
+- AC-9 — anti-regression: `WasRewritten=true` НЕ bypass'ит диагностику.
 - AC-13 — exhaustive: все 6 verdict'ов покрыты табличным тестом.
-- AC-14 / AC-15 — fallback symmetry: M-1 limit reached / RunDiagnostic error — оба fall through к handleDecompose.
+- AC-14 / AC-15 — fallback symmetry: M-1 limit / RunDiagnostic error → оба fall through к handleDecompose (но AC-15 добавляет error-path telemetry).
 
-### Production code claim verification (per Story D.5 + Epic 29+30 retro)
+### Production code claim verification
 
-Reviewer обязан **открыть файлы** и независимо подтвердить:
+Reviewer обязан **открыть файлы** и независимо подтвердить (HEAD после patch'а):
 
-1. `grep -n "runDiagnosticAndRoute" runner/escalation.go` → **≥3 hits** (declaration + handleExhausted call + handleStuck call).
-2. `grep -n "if taskEsc.WasRewritten" runner/escalation.go` → **0** (M-2 fast path удалён).
-3. `grep -n "ErrorInjectionRetries >= 2" runner/escalation.go` → **0** (Step 2 hardcoded удалён).
-4. `runner/escalation.go:1293` `taskEsc.WasRewritten = true` присутствует в `handleRewrite` (informational setter сохранён).
-5. `handleExhausted` body на `escalation.go:611+` — после rewrite ~10 строк (economic guard + delegate); НЕ содержит `RunDiagnostic` call directly.
-6. `handleStuck` body на `escalation.go:486+` — после rewrite содержит economic guard + Step 1 + delegate; НЕ содержит M-2 / Step 2 hardcoded routes.
-7. EscalationHistory append в helper происходит **до switch'а** на result.Action (verify через diff: append на `result.Action` valid value, чтобы `Result` field был корректен; не пустая строка от `result.Action == ""`).
-8. **Clean-checkout build:** `git stash --include-untracked && go build ./... && go test ./... && git stash pop` PASS до PASS verdict (per memory rule `feedback_atomic_commits_per_story`).
+1. `grep -n "runDiagnosticAndRoute" runner/escalation.go` → **≥4 hits** (declaration + handleExhausted + handleStuck + handleSpinning).
+2. `grep -n "callDiagnosticRouter" runner/escalation.go` → **≥2 hits** (declaration сохранена + handleFilterToZero callsite сохранён).
+3. `grep -n "if taskEsc.WasRewritten" runner/escalation.go` → **0** (M-2 fast path удалён).
+4. `grep -n "ErrorInjectionRetries >= 2" runner/escalation.go` → **0** (Step 2 hardcoded удалён).
+5. `runner/escalation.go:1293` `taskEsc.WasRewritten = true` сохранён в `handleRewrite`.
+6. `handleExhausted` body после rewrite ~12 строк (economic guard + delegate).
+7. `handleStuck` body после rewrite содержит economic guard + Step 1 + delegate; НЕ содержит M-2 / Step 2.
+8. `handleSpinning` body после rewrite ~3-5 строк (single delegate).
+9. `handleFilterToZero` body **unchanged** (Variant A — FTZ preserved).
+10. `DiagnosticParams` struct содержит 2 новых поля (`LastDiagnosticVerdict string`, `IsEscalatedTier bool`).
+11. EscalationHistory append в helper'е происходит **до** `switch result.Action` (telemetry даже на error path через separate append).
+12. **Clean-checkout build:** `git stash --include-untracked && go build ./... && go test ./... && git stash pop` PASS.
 
 ## References
 
-- [Source: docs/epics/epic-31-diagnostic-recovery-stories.md#Story 31-3] — canonical AC-1..AC-18 + Tasks T1..T11.
-- [Source: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md] — Final v3.4 design doc (Story 31-3 design, helper composition rules).
-- [Source: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md#v3.2 Patch summary] — CRITICAL #3 telemetry asymmetry (closes via stepName parameter + EscalationHistory append).
-- [Source: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md#v3.3 Patch summary] — NEW #2 EscalationStep field name fix (`Verdict` → `Result`); helper composition rules.
-- [Source: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md#v3.4 Patch summary] — MEDIUM #1 sentinel placement в helper'е.
-- [Source: HEAD `29b1ac7`] — Story 31-1 final implementation (foundation для 31-3).
-- [Source: docs/sprint-artifacts/31-1-reset-flag-recovery-counter.md] — Story 31-1 spec (round 5 final, validated). Reference для economic guard pattern, helper composition rules.
+- [Source: docs/epics/epic-31-diagnostic-recovery-stories.md#Story 31-3] — canonical AC-1..AC-18.
+- [Source: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md] — Final v3.4 design doc.
+- [Source: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md#v3.2 Patch summary] — CRITICAL #3 telemetry asymmetry.
+- [Source: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md#v3.3 Patch summary] — NEW #2 EscalationStep field name (`Result`); helper composition.
+- [Source: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md#v3.4 Patch summary] — MEDIUM #1 sentinel placement.
+- [Source: HEAD `29b1ac7`] — Story 31-1 final implementation.
+- [Source: docs/sprint-artifacts/31-1-reset-flag-recovery-counter.md] — Story 31-1 spec (round 5 final).
 - [Source: docs/sprint-artifacts/30-1-sub-agent-prompts-external-references.md] — Pattern для story-spec структуры.
-- [Source: runner/escalation.go:104-160] — escalationAction enum + EscalationStep struct + TaskEscalation struct.
-- [Source: runner/escalation.go:486-521] — handleStuck body (M-2 fast path + Step 2 hardcoded + Step 1 logic).
-- [Source: runner/escalation.go:611-682] — handleExhausted body (extract target).
-- [Source: runner/escalation.go:583-589] — applyRecoveryReset (Story 31-1; для composition rules).
-- [Source: runner/escalation.go:1293] — `taskEsc.WasRewritten = true` setter в handleRewrite.
-- [Source: runner/escalation_test.go:1067-1192] — 6 existing TestHandleStuck_* tests.
-- [Source: runner/escalation_test.go:2938-4033] — 4 existing TestHandleExhausted_* tests (regression target).
-- [Source: runner/runner_test.go:9115-9432] — integration tests упоминающие `WasRewritten=true → handleEpicRegen`.
-- [Source: .claude/rules/code-quality-patterns.md] — «Asymmetric telemetry on parallel code paths» (Story D.4 retro); helper composition; DRY constraints.
-- [Source: .claude/rules/test-naming-structure.md] — Test<Type>_<Method>_<Scenario> convention.
-- [Source: .claude/rules/test-assertions-base.md] — Symmetric pair assertions, table-driven tests, count assertions.
-- [Source: CLAUDE.md#Architecture Rules] — Dependency direction, Config parsed once / passed by pointer.
-- [Source: memory/feedback_atomic_commits_per_story.md] — Atomic commit per story; clean-checkout build verification.
+- [Source: runner/escalation.go:339-346] — DiagnosticParams struct (extension target).
+- [Source: runner/escalation.go:486-521] — handleStuck body (rewrite target).
+- [Source: runner/escalation.go:611-682] — handleExhausted body (rewrite target).
+- [Source: runner/escalation.go:709-742] — handleSpinning body (rewrite target).
+- [Source: runner/escalation.go:771-807] — handleFilterToZero body (Variant A — preserved).
+- [Source: runner/escalation.go:819-848] — callDiagnosticRouter body (rename + extend).
+- [Source: runner/escalation.go:583-589] — applyRecoveryReset (Story 31-1; composition rules).
+- [Source: runner/escalation.go:1293] — `taskEsc.WasRewritten = true` setter.
+- [Source: runner/escalation_test.go:1067-1192] — 6 existing TestHandleStuck_*.
+- [Source: runner/escalation_test.go:1537-1972] — 3 existing TestRunner_HandleSpinning_*.
+- [Source: runner/escalation_test.go:2938-4033] — 4 existing TestHandleExhausted_*.
+- [Source: runner/runner_test.go:9115-9432] — integration tests с `WasRewritten=true → handleEpicRegen`.
+- [Source: .claude/rules/code-quality-patterns.md] — «Asymmetric telemetry on parallel code paths» (Story D.4); «Dead variables with misleading discard».
+- [Source: .claude/rules/test-naming-structure.md] — Test<Type>_<Method>_<Scenario>.
+- [Source: .claude/rules/test-assertions-base.md] — Symmetric pair assertions.
+- [Source: CLAUDE.md#Architecture Rules] — Dependency direction.
+- [Source: memory/feedback_atomic_commits_per_story.md] — Atomic commits + clean-checkout build verification.
 
 ### Prerequisites
 
-- **Story 31-1 ОБЯЗАТЕЛЬНО merged** (HEAD `29b1ac7`) — economic guard pattern + applyRecoveryReset helper foundation.
-- **Story 31-2 НЕ блокирует Story 31-3** — параллельная разработка разрешена (разные файлы: 31-3 → escalation.go runtime; 31-2 → diagnostic.md prompt + DiagnosticParams struct fields).
+- **Story 31-1 ОБЯЗАТЕЛЬНО merged** (HEAD `29b1ac7`).
+- **Story 31-2 НЕ блокирует Story 31-3** — параллельная разработка разрешена.
 
 ### Downstream impact
 
-- **Story 31-2** populate'ит DiagnosticParams новыми полями (LastDiagnosticVerdict, LastDiagnosticReason, RecoveryAttempts, EscalationHistory, RecentCommits). Helper Story 31-3 имеет computed `lastVerdict` готов к use — Story 31-2 просто заменит `_ = lastVerdict` на `params.LastDiagnosticVerdict = lastVerdict`.
-- **Story 31-4** model escalation использует helper Story 31-3 как точку injection model selection: `cfg.DiagnosticModelForAttempt(taskEsc.RecoveryAttempts)` будет вызван внутри helper'а (либо через extension в helper signature, либо через config-passed model в DiagnosticParams).
+- **Story 31-2** populate'ит `params.LastDiagnosticVerdict` actual verdict'ом (не sentinel'ом) когда `taskEsc.LastDiagnosticVerdict != ""` — AC-1.5 sentinel логика остаётся как fallback. Story 31-2 расширит DiagnosticParams ещё ~5 полями (LastDiagnosticReason, RecoveryAttempts, EscalationHistory, RecentCommits) + 31-2 conditional template flags.
+- **Story 31-4** прочитает `params.IsEscalatedTier` для render `## Diagnostic Tier` секции prompt'а; helper Story 31-3 уже передаёт field готовым к use.
 
 ### Production code change estimate
 
 | Файл | Изменения | Объём |
 |---|---|---|
-| `runner/escalation.go` | новый helper runDiagnosticAndRoute (+~80 строк) + handleExhausted shrink (-~60 строк) + handleStuck rewrite (-30 + ~50 = +20 строк net) + WasRewritten/ErrorInjectionRetries doc-comments | ~+40 net |
-| `runner/escalation_test.go` | +9 новых тестов + 2-3 adaptation/rewrite + 1 deletion | ~+200 / -50 строк |
-| `runner/runner_test.go` | adaptation 5 integration scenarios (mock RunDiagnostic injection) | ~+30 / -20 строк |
+| `runner/escalation.go` | DiagnosticParams +2 fields; rename callDiagnosticRouter → runDiagnosticAndRoute + extend (+~80 lines net); preserve callDiagnosticRouter for FTZ; handleExhausted shrink (-60 lines); handleSpinning shrink (-30 lines); handleStuck rewrite (-30 + ~50 = +20 lines); WasRewritten/ErrorInjectionRetries doc-comments | ~+30 net |
+| `runner/escalation_test.go` | +9 helper unit tests + adaptations (3 spinning, 2 exhausted, 1 stuck rewrite, 2 stuck invert/delete) | ~+250 / -60 |
+| `runner/runner_test.go` | adapt 5 integration scenarios | ~+30 / -20 |
 
-**Total estimate:** ~70 строк production net + ~200 строк tests net.
+**Total estimate:** ~50 строк production net + ~270 строк tests net.
