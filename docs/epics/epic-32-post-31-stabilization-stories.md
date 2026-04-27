@@ -1,9 +1,9 @@
-# Эпик 32 — Стабилизация после Эпика 31 (v2)
+# Эпик 32 — Стабилизация после Эпика 31 (v2.1)
 
 **Status:** drafted
 **Author:** Степан
 **Date:** 2026-04-27
-**Версия:** v2 (полная переделка после критического ревью v1)
+**Версия:** v2.1 (точечные правки после второго ревью; APPROVE-WITH-CHANGES вердикт без структурной переработки)
 **Priority:** HIGH
 **Triggered by:** Production smoke-test 2026-04-27 на codeLearnPlatform после Эпика 31 (~2 часа, 12 фиксаций, 7 уникальных задач, чистый выход `status=ok`). Эпик 31 валидирован, но смежные подсистемы (Эпик 6 distill, Эпик 10 context observability, Эпик 27 reviewer hallucination, Эпик 29 ENV_SETUP recovery, Эпик 30 review robustness) накопили сбои и проблемы с наблюдаемостью, перечисленные ниже.
 
@@ -69,6 +69,23 @@
 
 ---
 
+## Изменения v2 → v2.1 (после второго ревью)
+
+Второе ревью вынесло вердикт **APPROVE-WITH-CHANGES**: структура плана признана корректной, требуется 8 точечных правок без переработки. Все правки внесены в этот файл с маркерами `<!-- Правка N (v2.1) -->`.
+
+| № | Тип | Что изменено | Затронутые задачи |
+|---|---|---|---|
+| 1 | Серьёзная | Расширен охват `exec.Command` + `bufio.Scanner` callsite'ов с явным чек-листом | 32-0 (AC-5, AC-6, T2-T4), 32-4 (AC-5) |
+| 2 | Серьёзная | Введён верхний предел `MaxCapturedStderrSize = 1 MB` для защиты от overflow | 32-0 (AC-7, AC-8/9/10) |
+| 3 | Важная | Evergreen-стратегия фильтра LEARNING: positive marker по path-префиксу + опционально config-extension | 32-3 (AC-1, AC-2) |
+| 4 | Важная | Regex-fallback `\[1m\]$` / `\[200k\]$` для будущих модельных ID | 32-1 (AC-2 расширен, AC-2b добавлен) |
+| 5 | Важная | Явное gating-условие для 32-2a в разделе Order of Implementation (3 пункта блокировки) | Order of Implementation, Story 32-2a |
+| 6 | Мелкая | Использовать существующий `acceptAsClean` helper (Story D.4) с `stepName='filter-to-zero-empty-findings'` | 32-9 (AC-2b, AC-4b) |
+| 7 | Мелкая | Понижены: 32-2a CRITICAL → HIGH placeholder (escalate post-analysis); 32-5 HIGH → MEDIUM (1 случай) | 32-2a, 32-5 |
+| 8 | Мелкая | Добавлено поле `Related epics:` в каждой задаче 32-0..32-10 для retro и Knowledge Extraction Protocol | все задачи |
+
+---
+
 ## Архитектурный контекст
 
 **Затрагиваемые модули (для 32-0 — фундамента):**
@@ -93,10 +110,11 @@
 |---|---|---|---|
 | **Фаза 0 (фундамент)** | 32-0 | ОСНОВА | Полное логирование ошибок от всех внешних команд |
 | **Фаза 1 (CRITICAL)** | 32-1 | CRITICAL | Контекстное окно для `[1m]` моделей блокирует ревью |
-| **Фаза 1 (CRITICAL)** | 32-2a, 32-2b | CRITICAL | `git stash exit 1` + `task not found in file` |
+| **Фаза 1 (CRITICAL)** | 32-2b | CRITICAL | `task not found in file` (hash-based fallback) |
+| **Фаза 1 (BLOCKED, escalate post-analysis)** | 32-2a | HIGH placeholder | `git stash exit 1` (severity → CRITICAL после stderr-классификации) <!-- Правка 7 (v2.1) --> |
 | **Фаза 2 (HIGH)** | 32-3 | HIGH | Фильтр самореферентных LEARNING-записей |
 | **Фаза 2 (HIGH)** | 32-4 | HIGH | Scanner buffer expansion для JSONL |
-| **Фаза 2 (HIGH)** | 32-5 | HIGH | Auto-distill при OverBudget на старте |
+| **Фаза 3 (MEDIUM)** | 32-5 | MEDIUM | Auto-distill при OverBudget на старте <!-- Правка 7 (v2.1): HIGH → MEDIUM --> |
 | **Фаза 3 (MEDIUM)** | 32-6 | MEDIUM | Дедупликация WARN'ов про needs-formatting |
 | **Фаза 3 (MEDIUM)** | 32-7 | MEDIUM | Idempotent findings file lifecycle |
 | **Фаза 3 (MEDIUM)** | 32-8 | MEDIUM | Skip section headers в парсере LEARNINGS |
@@ -262,6 +280,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 
 **Severity:** ОСНОВА (от неё зависят 32-2a и косвенно остальные)
 **Closes:** инфраструктурно усиливает все диагностические возможности (32-2a, контекст для Эпика 31 диагностики, точность LEARNINGS, точность Эпика 29 recovery)
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 29 (ENV_SETUP recovery), 30 (review robustness), 31 (diagnostic verdicts), session.go образец (Epic 1)
 
 **User Story:**
 Как разработчик ралфа, я хочу чтобы все внешние команды (git, pnpm, vitest, claude CLI, sh -c verify) сохраняли полный текст ошибки в лог, чтобы диагностика, помощник Клод и я могли видеть реальные причины сбоев. Сейчас 14 callsite'ов в `runner/git.go` используют `cmd.Output()` который теряет stderr — невозможно установить причину `git stash: exit status 1` без воспроизведения локально.
@@ -273,20 +293,31 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 - AC-3: Helper `runner/exec_helper.go:WrapExecError(op string, cmd *exec.Cmd, stderr []byte, err error) error` — стандартизированный wrapper. Формат: `"runner: <op>: exit <code>: <stderr-trimmed>: <inner err>"`. Если stderr пустой — формат `"runner: <op>: <inner err>"`.
 - AC-4: `RunVerifyCommand` (`runner/escalation.go:209`) уже использует `CombinedOutput` (хороший образец) — оставить, но добавить логирование команды + рабочей папки + длительности перед запуском (DEBUG level) и после (если err != nil — INFO level с stderr-snippet).
 - AC-5: Все callsite'ы в `runner/runner.go` (3 шт.: `parentCmd` line 1634, `git status` line 3582, `git ls-files` line 3609) обновлены аналогично.
-- AC-6: `cmd/ralph/plan.go` exec.Command callsite'ы аудитированы и обновлены (если есть).
-- AC-7: Stderr **не обрезается** при логировании ошибки на ERROR/WARN level (контракт: stderr — основной диагностический сигнал, обрезание противоречит цели задачи). Truncation допустим только для DEBUG-level success-логов с лимитом ~4KB.
+<!-- Правка 1 (v2.1) — расширение AC-5 с явным чек-листом всех callsite'ов exec.Command -->
+- AC-5b: **Чек-лист всех callsite'ов `exec.Command` / `exec.CommandContext` вне `runner/git.go` и `runner/runner.go`** (явно перечислены, чтобы ни один не был пропущен):
+  1. `runner/escalation.go:1265` — `exec.CommandContext(ctx, "git", "show", sha)` в `gitShow`. Уже использует `CombinedOutput()` (хороший образец), но добавить DEBUG-логирование команды + папки + длительности по аналогии с AC-4.
+  2. `runner/escalation.go:RunVerifyCommand` (line ~209-216) — см. AC-4 (отдельная enrichment).
+  3. `cmd/ralph/plan.go:305` — `exec.CommandContext(ctx.Background(), "git", "diff", ...)` в `extractCodeContext`. Сейчас `cmd.Output()` теряет stderr. Заменить на `RunCommandCapture` ИЛИ задокументировать в doc-comment "graceful degradation acceptable, stderr loss intentional".
+  4. `cmd/ralph/plan.go:587` — `exec.Command("git", "tag", tagName)` в `createWaveTag`. Сейчас `cmd.Run()` теряет stderr. Заменить на `RunCommandCapture` чтобы WARN-сообщение содержало текст ошибки от git (например, "tag already exists").
+- AC-6: `cmd/ralph/plan.go` exec.Command callsite'ы (см. AC-5b пункты 3-4) обновлены или явно задокументированы как "graceful degradation acceptable".
+<!-- Правка 2 (v2.1) — верхний предел захваченного stderr -->
+- AC-7: Stderr **не обрезается** при логировании ошибки на ERROR/WARN level до достижения константы `MaxCapturedStderrSize = 1 * 1024 * 1024` (1 MB). Контракт: stderr — основной диагностический сигнал, обрезание ниже 1 MB противоречит цели задачи. При превышении 1 MB — обрезать с маркером `[stderr truncated, total N bytes]`. Truncation допустим только для DEBUG-level success-логов с лимитом ~4KB. Защищает от overflow при бесконечной петле в pre-commit hook'е или плохом verify-скрипте, который выдаёт >100 MB stderr.
+- AC-7b: Константа `MaxCapturedStderrSize` определена в `runner/exec_helper.go` рядом с helper-функциями, doc-comment объясняет почему именно 1 MB (баланс между диагностической полнотой и защитой от overflow).
 - AC-8: Тест `TestRunCommandCapture_CapturesStderrOnFailure` — выполняет `sh -c "echo to_stdout; echo to_stderr 1>&2; exit 1"` и проверяет (1) stderr содержит "to_stderr", (2) stdout содержит "to_stdout", (3) wrapped error содержит "to_stderr".
 - AC-9: Тест `TestRunCommandCapture_CapturesStderrOnSuccess` — `sh -c "echo to_stderr 1>&2"` exit=0; stderr возвращается, err=nil.
 - AC-10: Тест `TestWrapExecError_FormatWithStderr` + `TestWrapExecError_FormatWithoutStderr` — формат строки.
+<!-- Правка 2 (v2.1) — тест на overflow -->
+- AC-10b: Тест `TestRunCommandCapture_StderrOverflow_Truncated` — выполняет команду генерирующую >2 MB stderr (например, `sh -c "yes 'x' | head -c 2097152 1>&2; exit 1"`); проверяет (1) длина захваченного stderr ≤ `MaxCapturedStderrSize`, (2) маркер `[stderr truncated, total ` присутствует, (3) указанное "total" значение ≥ 2_000_000.
 - AC-11: Production verification (acceptance в retro): следующий smoke-test обнаруживает реальный текст ошибки `git stash` в логе (не просто `exit status 1`).
 
 **Tasks:**
-- T1: Создать `runner/exec_helper.go` с `RunCommandCapture` и `WrapExecError`. Doc-comments объясняющие почему `Output()` недостаточен.
+- T1: Создать `runner/exec_helper.go` с `RunCommandCapture`, `WrapExecError` и константой `MaxCapturedStderrSize`. Doc-comments объясняющие почему `Output()` недостаточен и почему 1 MB предел.
 - T2: Аудит всех 14 callsite'ов `cmd.Output()` в `runner/git.go` — заменить с минимальным изменением сигнатур (внутри методов).
 - T3: Аудит 3 callsite'ов в `runner/runner.go` (line 1634, 3582, 3609).
-- T4: Аудит `cmd/ralph/plan.go` exec.Command вызовов.
+<!-- Правка 1 (v2.1) — T4 расширен явным чек-листом -->
+- T4: Аудит `cmd/ralph/plan.go` exec.Command callsite'ов **по чек-листу AC-5b** (line 305 `extractCodeContext`, line 587 `createWaveTag`) и `runner/escalation.go:1265` (`gitShow` — добавить DEBUG-логирование без замены `CombinedOutput`).
 - T5: Логирование команды + папки + длительности для verify command (`escalation.go:RunVerifyCommand`).
-- T6: Тесты (5+ сценариев).
+- T6: Тесты (6+ сценариев, включая `StderrOverflow_Truncated`).
 - T7: Обновить doc-comment Stash/StashPop ссылкой на `RunCommandCapture` контракт.
 
 **Dev Notes:**
@@ -301,6 +332,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** CRITICAL
 **Closes:** Bug C-1
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 10 (context observability), 29 (review robustness через Story 30-3 R-1 guard), 30 (HighFillPctThreshold integration)
 
 **User Story:**
 Как разработчик ралфа, я хочу чтобы для модели `claude-opus-4-7[1m]` runner использовал реальное окно 1M токенов, а не 200K возвращаемое CLI. Сейчас CLI возвращает `contextWindow=200000` (видимо, base-model значение), runner считает fill относительно 200K, попадает в `HighFillPctThreshold` (Story 30-3) и **блокирует чистое ревью**, переводя его в Failed. Это функциональный bug, не только шум в логах.
@@ -308,7 +341,15 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Acceptance Criteria:**
 
 - AC-1: Создать lookup-table `runner/context.go:KnownModelContextWindows = map[string]int{"claude-opus-4-7[1m]": 1_000_000, "claude-sonnet-4-6[1m]": 1_000_000, "claude-opus-4-7": 200_000, "claude-sonnet-4-6": 200_000, "claude-haiku-4-5": 200_000}`.
-- AC-2: Новый helper `NormalizeContextWindow(modelID string, reportedCW int) (int, source string)` — если `reportedCW > 0` AND `reportedCW < KnownModelContextWindows[modelID]` AND `modelID` в таблице → возвращает `KnownModelContextWindows[modelID], "model_corrected"`. Иначе — `reportedCW, "model"` (или fallback на `DefaultContextWindow, "default"`).
+<!-- Правка 4 (v2.1) — regex-fallback для evergreen-стратегии -->
+- AC-2: Новый helper `NormalizeContextWindow(modelID string, reportedCW int) (int, source string)` со следующим приоритетом lookup'а:
+  1. **Точное совпадение в lookup-table:** если `modelID` в `KnownModelContextWindows` AND `reportedCW > 0` AND `reportedCW < KnownModelContextWindows[modelID]` → возвращает `KnownModelContextWindows[modelID], "model_corrected"`.
+  2. **Regex-fallback для будущих моделей:** если `modelID` НЕ в lookup-table, но матчит:
+     - `regexp.MustCompile(\`\[1m\]$\`)` → возвращает `1_000_000, "model_corrected_regex"` (защита от будущих `claude-opus-5-0[1m]`, `claude-sonnet-5-0[1m]` и т.п. — без regex'а они снова заблокируют чистое ревью через R-1 guard)
+     - `regexp.MustCompile(\`\[200k\]$\`)` → возвращает `200_000, "model_corrected_regex"`
+  3. **Passthrough:** иначе — `reportedCW, "model"` (если `reportedCW > 0`) или fallback на `DefaultContextWindow, "default"`.
+- AC-2b: Тест `TestNormalizeContextWindow_RegexFallback_FutureOpus5` — `modelID="claude-opus-5-0[1m]"` (НЕ в lookup-table), `reportedCW=200000` → `(1_000_000, "model_corrected_regex")`. Защищает от регрессии C-1 при появлении новых `[1m]` моделей.
+- AC-2c: Тест `TestNormalizeContextWindow_RegexFallback_Future200k` — `modelID="claude-future-model[200k]"`, `reportedCW=0` → `(200_000, "model_corrected_regex")`.
 - AC-3: `logContextFill` принимает `modelID string` параметр (из `Cfg.ModelExecute` / `Cfg.ModelReview` / `Cfg.DiagnosticModel`); вызывает `NormalizeContextWindow` перед логированием.
 - AC-4: `EstimateMaxContextFill` (для R-1 guard в `runner.go:362`) **тоже** использует normalized context window — иначе block-clean будет ложноположительный.
 - AC-5: Все callsite'ы `logContextFill` и `EstimateMaxContextFill` (для R-1) обновлены передавать modelID.
@@ -333,9 +374,17 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 
 ### Story 32-2a: Анализ реальных ошибок git stash (после 32-0)
 
-**Severity:** CRITICAL
+<!-- Правка 7 (v2.1) — понижение severity до HIGH placeholder -->
+**Severity:** HIGH (placeholder; **escalate to CRITICAL post-analysis** если stderr-классификация выявит функциональный сбой). Скелетная задача без AC по факту fix'а до получения реальных stderr — поэтому HIGH адекватнее CRITICAL пока не известна категория сбоя.
 **Closes:** Bug C-2 (часть про stash)
-**Depends on:** Story 32-0 + один production smoke-test после деплоя 32-0
+<!-- Правка 5 (v2.1) — явное gating-условие -->
+**Depends on (gating-условие, ВСЕ ТРИ обязательны):**
+1. Story 32-0 merged в `main`.
+2. Новый production smoke-test пробежал ≥1 раз с обновлёнными логами (после деплоя 32-0 в production runner).
+3. Stderr-классификация stash failures задокументирована (хотя бы 3 типа причин из `ralph-stderr.log` следующего smoke-run'а), либо явно зафиксировано "stash failures отсутствуют после 32-0" → задача закрывается без code change.
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 29 (ENV_SETUP recovery — текущий callsite Stash), 32-0 (фундамент логирования)
+**Blocker flag:** `BLOCKED-UNTIL-32-0-DEPLOYED-AND-SMOKE-TEST-RUN`
 
 **User Story:**
 Как разработчик ралфа, я хочу провести точный анализ реальной причины `git stash: push: exit status 1` на основе stderr, который попадёт в лог после Story 32-0. Гипотезы (требуют верификации stderr): (1) stash conflict с pre-existing index changes, (2) lock file collision, (3) hook interference, (4) что-то ещё.
@@ -365,6 +414,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** CRITICAL
 **Closes:** Bug C-2 (часть про task not found)
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 29 (ENV_SETUP recovery — InsertTaskBefore callsite), 31 (epic_regen, который перегенерирует sprint-tasks.md)
 
 **User Story:**
 Как ралф, я хочу что envRecovery (Эпик 29) находил задачу в `sprint-tasks.md` даже после того как Эпик 31 epic_regen перегенерировал файл с новой формулировкой задачи, чтобы пайплайн восстановления окружения не падал молча на 7 случаях за запуск.
@@ -396,18 +447,26 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** HIGH
 **Closes:** Bug H-3 (рефрейм из v1 «extract-insights gate»)
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 6 (distill — взаимодействие с LEARNINGS lifecycle), 29 (LEARNING-петля наблюдалась в Эпике 29 retro)
 
 **User Story:**
 Как помощник Клод, я хочу не получать в primacy-zone (`__LEARNINGS_CONTENT__`) собственные старые записи о тулинге ралфа (например, `tooling: extract-insights misdispatched`, `orchestrator gate not wired`, `0220e64 chore-commit pattern`), потому что они создают петлю промптинга: я вижу свои старые наблюдения → пишу похожие новые → следующий запуск получает ещё больше → петля усиливается.
 
 **Acceptance Criteria:**
 
-- AC-1: В `runner/knowledge_inject.go` (или wherever формируется `__LEARNINGS_CONTENT__`) — добавить фильтр по списку запрещённых tag'ов: `SelfReferentialTags = []string{"orchestrator", "extract-insights", "ralph-internal", "chore-commit", "needs-formatting"}`.
-- AC-2: Запись считается самореферентной если её tag/category совпадает с одним из `SelfReferentialTags` (case-insensitive substring match в первой строке записи).
+<!-- Правка 3 (v2.1) — evergreen-стратегия фильтра -->
+- AC-1: В `runner/knowledge_inject.go` (или wherever формируется `__LEARNINGS_CONTENT__`) реализовать **двухуровневый фильтр** запись-за-записью. Запись считается самореферентной если выполняется ЛЮБОЕ из двух условий:
+  - **Условие (а) — positive marker по path-префиксу (evergreen):** category/path-поле записи начинается с одного из префиксов `["ralph/", "runner/", "ralph-internal/", "ralph-tooling/"]` (case-insensitive). Это **default-стратегия** — она ловит ВСЕ будущие ralph-internal теги (`dirty-state-recovery`, `plan-mode`, `sprint-rotate` и т.п.) без code change.
+  - **Условие (б) — explicit configurable list:** записи с тагом, перечисленным в `cfg.LearningSelfReferentialTags` (новое поле в `config.Config`, default-значение `[]string{"orchestrator", "extract-insights", "chore-commit", "needs-formatting"}`). Сделано через config чтобы команда могла расширить список без релиза. AC-1b: добавить YAML schema validation для нового поля.
+- AC-2: ~~Запись считается самореферентной если её tag/category совпадает с одним из `SelfReferentialTags` (case-insensitive substring match в первой строке записи).~~ **Заменено в v2.1** — вместо фрагильного case-insensitive substring-match-а используется comparison по path-prefix (см. AC-1 условие (а)). Substring-match сохраняется ТОЛЬКО для explicit configurable list (условие (б)) с явной нормализацией: `strings.HasPrefix(strings.ToLower(category), strings.ToLower(tag) + ":")` — match по leading префиксу с разделителем `:`, не произвольный substring.
 - AC-3: Самореферентные записи **исключаются** из `__LEARNINGS_CONTENT__` placeholder при инъекции (но остаются в LEARNINGS.md — distill их обработает).
 - AC-4: Опционально: WARN-логирование если фильтр обрезал >5 записей за инъекцию (сигнал что петля разрастается).
 - AC-5: Тест `TestFilterSelfReferentialLearnings_ExcludesOrchestrator` — 5 записей где 3 содержат `tooling: extract-insights`, 2 предметные → фильтр возвращает 2 предметные.
 - AC-6: Тест `TestFilterSelfReferentialLearnings_PreservesDomainEntries` — 5 предметных записей (jose, prisma, jwt) → все 5 возвращены без изменений.
+<!-- Правка 3 (v2.1) — тесты для evergreen-стратегии -->
+- AC-6b: Тест `TestFilterSelfReferentialLearnings_PathPrefixCatchesFutureTags` — записи с category `runner/dirty-state-recovery`, `ralph/plan-mode`, `ralph-internal/sprint-rotate` (НЕ в configurable list, но матчат path-prefix) → все три отфильтрованы. Защищает от регрессии H-3 при появлении новых ralph-internal тегов.
+- AC-6c: Тест `TestFilterSelfReferentialLearnings_ConfigurableListExtension` — пустой default config + custom `cfg.LearningSelfReferentialTags = []string{"future-internal-tag"}` → запись `future-internal-tag: foo` отфильтрована, остальные prebuilt-prefix tags продолжают работать.
 - AC-7: Production verification: ≤2 упоминания `extract-insights` в LEARNINGS.md следующего запуска (петля затухает).
 
 **Tasks:**
@@ -428,6 +487,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** HIGH
 **Closes:** Bug H-1
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 29 (env-detection — основной потребитель JSONL parsing'а), 31 (diagnostic context консумит env-detection output)
 
 **User Story:**
 Как ралф, я хочу читать большие JSONL-line'ы (>64KB) от Claude Code CLI без сбоя `bufio.Scanner: token too long`, чтобы env-detection работал на длинных сессиях с большими tool_result блоками.
@@ -438,13 +499,19 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 - AC-2: Константа `MaxJSONLLineSize = 16 * 1024 * 1024` в начале файла с комментарием обоснования (почему 16MB).
 - AC-3: Тест `TestDetectEnvIssues_LargeToolResultBlock` — JSONL line ~5MB с tool_result block содержащим env issue → detection succeeds.
 - AC-4: Тест `TestDetectEnvIssues_OversizedLine` — JSONL line >16MB → возвращает wrapped error с inner `bufio.ErrTooLong` (graceful, не panic).
-- AC-5: Audit: `grep -rn "bufio.NewScanner" runner/` — найти все callsite'ы, применить consistent patch если читают JSONL/большие файлы.
+<!-- Правка 1 (v2.1) — явный чек-лист всех bufio.NewScanner callsite'ов -->
+- AC-5: Audit `bufio.NewScanner` callsite'ов вне `runner/env_detect.go` (явный чек-лист, ни один не должен быть пропущен):
+  1. `gates/gates.go:38` — `bufio.NewScanner(gate.Reader)` для interactive prompt input. Stdin input редко превышает 64 KB → patch **не нужен**, но добавить doc-comment объясняющий что default buffer достаточен для CLI prompt'ов.
+  2. `cmd/ralph/distill.go:66` — `bufio.NewScanner(os.Stdin)` для y/N retry prompt'а. То же самое — patch не нужен, doc-comment.
+  3. `cmd/ralph/plan.go:567` — `bufio.NewScanner(reader)` в `promptWaveFailure` для R/S/A menu. То же — patch не нужен, doc-comment.
+  4. **Любой** будущий callsite читающий JSONL/log/file content (НЕ stdin/CLI) обязан использовать `scanner.Buffer(make([]byte, 0, 64*1024), MaxJSONLLineSize)` — задокументировать как convention в `runner/env_detect.go` doc-comment'е MaxJSONLLineSize.
+- AC-5b: При появлении новых JSONL/file-reading callsite'ов — обязан использовать `MaxJSONLLineSize` константу через `scanner.Buffer(...)`. Задокументировать pattern в комментарии константы.
 - AC-6: Production verification: 0 повторов `bufio.Scanner: token too long` в smoke-run.
 
 **Tasks:**
 - T1: Buffer expansion + const.
 - T2: Тесты (LargeBlock + Oversized).
-- T3: Audit других `bufio.NewScanner` callsite'ов.
+- T3: Audit других `bufio.NewScanner` callsite'ов **по чек-листу AC-5** (3 места: gates/gates.go, cmd/ralph/distill.go, cmd/ralph/plan.go) — добавить doc-comment'ы что default buffer достаточен для CLI input.
 
 **Dev Notes:**
 - Память: 16MB upper bound buffer per scanner instance — приемлемо, runs sequential.
@@ -454,9 +521,12 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 
 ### Story 32-5: Auto-distill at run start budget headroom + ordering audit
 
-**Severity:** HIGH
+<!-- Правка 7 (v2.1) — понижение HIGH → MEDIUM (signal/noise rationale: 1 случай за 2 часа в smoke-test, каскад WARN'ов это шум, не функциональный сбой) -->
+**Severity:** MEDIUM (понижено с HIGH в v2.1; обоснование: только 1 случай за 2-часовой smoke-run, каскад WARN'ов про needs-formatting — это шум, не функциональный сбой; понижение сохраняет signal/noise ratio для retro-аналитики)
 **Closes:** Bug H-2
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 6 (distill core), 10 (LEARNINGS budget observability)
 
 **User Story:**
 Как ралф, я хочу что auto-distill при OverBudget на старте успешно компрессировал LEARNINGS.md ≤200 строк, чтобы после старта не было каскада 193 WARN'ов про needs-formatting.
@@ -488,6 +558,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** MEDIUM
 **Closes:** Bug M-1
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 6 (distill — событие сброса dedup-map), 28-5 (formatter session для needs-formatting), 10 (log volume reduction)
 
 **User Story:**
 Как разработчик ралфа, я хочу не видеть 193 повтора `Entry saved [needs-formatting]` за 2-часовой запуск — каждая уникальная entry должна логироваться один раз между событиями distill.
@@ -518,6 +590,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** MEDIUM
 **Closes:** Bug M-2
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 30 (review robustness — FINDINGS_INVALID telemetry path), 28-3 (filter-to-zero ClearFindingsFile semantics)
 
 **User Story:**
 Как ралф, я хочу что `RemoveInvalidFindings` и `NumberFindings` были idempotent — отсутствующий файл это не ошибка, а нормальное состояние (после ClearFindingsFile в early-exit или executor сам удалил).
@@ -548,6 +622,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** MEDIUM
 **Closes:** Bug M-3
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 6 (distill — генерирует rewrite вызывающий re-parse), 10 (LEARNINGS lifecycle)
 
 **User Story:**
 Как ралф, я хочу что парсер LEARNINGS.md skip'ал markdown секционные заголовки (`## Tooling`, `## Errors`), а не парсил их как пустые entries `(entry: : )`.
@@ -572,6 +648,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** MEDIUM
 **Closes:** Bug M-4
 **Depends on:** none
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 31 (smoke_test verdict, диагностический router), Recursive Decomposition D.4 (`acceptAsClean` helper)
 
 **User Story:**
 Как ралф, я хочу что smoke_test handler не запускался с пустым findings-payload (текущий fallback на `agree per "when in doubt"` приводит к ложному decompose), а возвращал accept-as-clean раньше.
@@ -580,17 +658,22 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 
 - AC-1: `runner/escalation.go:handleSmokeTest` — preflight: если findings text пустой → return early-exit action (`acceptAsClean` или `escalationHalt`) без dispatching smoke_test.
 - AC-2: Caller (filter-to-zero diagnostic) — если diagnostic verdict = `smoke_test` AND findings empty after filter → промежуточный fallback на `accept-as-clean` instead of dispatching smoke_test.
+<!-- Правка 6 (v2.1) — symmetric telemetry через общий acceptAsClean helper -->
+- AC-2b: **Использовать существующий `acceptAsClean` helper** (Story D.4, `runner/runner.go`) с параметром `stepName="filter-to-zero-empty-findings"` для симметричной telemetry. Помеченное правило из `code-quality-patterns.md`: «Asymmetric telemetry on parallel code paths — when two code paths perform the same logical operation (e.g., accept-task-as-clean from exhausted-flow vs spinning-flow vs filter-to-zero-empty-findings), BOTH must emit the same telemetry event (EscalationHistory entry, metric, log)». Без этого post-mortem analysis не сможет отличить empty-findings путь от обычного spinning accept-as-clean пути.
 - AC-3: Тест `TestHandleSmokeTest_EmptyFindings_AcceptsAsClean`.
 - AC-4: Тест `TestFilterToZero_EmptyFindings_BypassesSmokeTest`.
+<!-- Правка 6 (v2.1) — assertion на EscalationHistory entry -->
+- AC-4b: Тест `TestFilterToZero_EmptyFindings_EmitsEscalationHistoryEntry` — проверяет что после accept-as-clean через empty-findings путь, `EscalationHistory` содержит ровно одну запись с `Step == "filter-to-zero-empty-findings"` AND `Action == "accept_as_clean"` (или эквивалентный invariant в зависимости от helper signature). Защищает от регрессии симметрии telemetry.
 - AC-5: Production verification: 0 повторов `smoke test verdict=agree ... no findings to evaluate`.
 
 **Tasks:**
 - T1: Preflight в handler.
-- T2: Caller-side guard.
-- T3: Тесты.
+- T2: Caller-side guard через общий `acceptAsClean` helper (Story D.4).
+- T3: Тесты (включая EscalationHistory symmetry assertion).
 
 **Dev Notes:**
 - Это decompose-prevention, симметрично с Bug H-3 chain в v1 (теперь один общий fix).
+- Не плодить параллельный путь accept-as-clean — helper из Story D.4 уже инкапсулирует EscalationHistory entry + metric + log, нужно только передать новый `stepName`.
 
 ---
 
@@ -599,6 +682,8 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Severity:** LOW
 **Closes:** Bugs L-1, L-2, L-3
 **Depends on:** Story 32-1 (для context-window mapping table)
+<!-- Правка 8 (v2.1) -->
+**Related epics:** 10 (context-window-observability docs), 30 (review robustness — fill_pct INFO logs), 28 (commit hygiene)
 
 **User Story:**
 Как контрибьютор ралфа, я хочу видеть согласованные значения констант между кодом и документацией, и не видеть бессмысленные `fill_pct=0.0% source=default` в INFO логах ревью-сессий.
@@ -639,14 +724,14 @@ Level 0 (фундамент):
 Level 1 (CRITICAL — параллельно):
   32-1 (контекстное окно [1m])           ← независима
   32-2b (поиск задачи по hash)           ← независима
-  32-2a (анализ stash после smoke)       ← зависит от 32-0 + production smoke
+  32-2a (анализ stash, HIGH placeholder) ← BLOCKED, см. gating ниже
 
 Level 2 (HIGH — параллельно):
   32-3 (фильтр LEARNING петли)           ← независима
   32-4 (scanner buffer)                  ← независима
-  32-5 (auto-distill retry)              ← независима
 
 Level 3 (MEDIUM — параллельно):
+  32-5 (auto-distill retry, MEDIUM)
   32-6 (needs-formatting dedup)
   32-7 (findings idempotent)
   32-8 (parser skip headers)
@@ -656,7 +741,20 @@ Level 4 (LOW):
   32-10 (doc sync + hygiene)             ← зависит от 32-1
 ```
 
-**Рекомендуемый порядок:** 32-0 → smoke-test → 32-2a (анализ результатов 32-0). Параллельно идут 32-1, 32-2b, 32-3, 32-4, 32-5. После них 32-6..32-9. В конце 32-10.
+**Рекомендуемый порядок:** 32-0 → production smoke-test (release event) → 32-2a (анализ результатов 32-0). Параллельно идут 32-1, 32-2b, 32-3, 32-4. После них 32-5..32-9. В конце 32-10.
+
+<!-- Правка 5 (v2.1) — явное gating-условие для Story 32-2a -->
+### Gating-условие для Story 32-2a (release event, не story)
+
+Зависимость 32-2a от «production smoke-test» — это **release event**, а не story. План должен явно указать момент когда задача может стартовать. **32-2a НЕ начинать пока ВСЕ ТРИ условия выполнены:**
+
+1. **32-0 merged в `main`** (commit landed на основной ветке, не draft PR).
+2. **Новый production smoke-test пробежал ≥1 раз** с обновлёнными логами (после деплоя 32-0 в production runner).
+3. **Stderr-классификация stash failures задокументирована** — хотя бы 3 типа причин из `ralph-stderr.log` следующего smoke-run'а проанализированы и записаны в `docs/analysis/2026-XX-XX-stash-failures.md` (имя файла с датой smoke-run'а). Альтернативный исход: явно зафиксировано «stash failures отсутствуют после 32-0» → задача закрывается без code change.
+
+**Кто и когда деплоит:** team-lead инициирует деплой 32-0 после её merge'а; production smoke-test запускается на codeLearnPlatform (стандартный smoke-проект). Затем team-lead собирает stderr-снимки и обновляет `docs/analysis/...` файл.
+
+**Blocker tag:** задача 32-2a помечена в sprint-tracking как `BLOCKED-UNTIL-32-0-DEPLOYED-AND-SMOKE-TEST-RUN` — sprint planning пропускает её до снятия блокера.
 
 ---
 
@@ -665,10 +763,10 @@ Level 4 (LOW):
 | Bug | Severity | Closed by | Verification |
 |-----|----------|-----------|--------------|
 | C-1 (контекстное окно `[1m]`) | CRITICAL | Story 32-1 | grep `context_window=200000` для opus-4-7[1m] = 0 |
-| C-2 stash | CRITICAL | Story 32-0 + 32-2a | grep `git stash: push: exit status 1` = 0 (после анализа stderr) |
+| C-2 stash | HIGH placeholder (escalate post-analysis) | Story 32-0 + 32-2a | grep `git stash: push: exit status 1` = 0 (после анализа stderr) <!-- Правка 7 (v2.1) --> |
 | C-2 task-not-found | CRITICAL | Story 32-2b | grep `task not found in file` = 0 |
 | H-1 (scanner overflow) | HIGH | Story 32-4 | grep `bufio.Scanner: token too long` = 0 |
-| H-2 (auto-distill fail) | HIGH | Story 32-5 | grep `auto-distill at run start failed` = 0 |
+| H-2 (auto-distill fail) | MEDIUM | Story 32-5 | grep `auto-distill at run start failed` = 0 <!-- Правка 7 (v2.1): HIGH → MEDIUM --> |
 | H-3 (LEARNING петля) | HIGH | Story 32-3 | ≤2 упоминания `extract-insights` в LEARNINGS |
 | M-1 (needs-formatting spam) | MEDIUM | Story 32-6 | unique-entries × 1 WARN max между distill events |
 | M-2 (findings file race) | MEDIUM | Story 32-7 | `failed to remove invalid findings: cannot find` = 0 |
@@ -686,11 +784,12 @@ Level 4 (LOW):
 **Outcome:** clean exit `status=ok`, 5/8 волн, 12 фиксаций, 7 уникальных задач
 **Эпик 31 verdict:** SUCCESS (валидирован в продакшене)
 
-**Эпик 32 находки v2 (после ревью v1):**
+**Эпик 32 находки v2.1 (после второго ревью):**
 - 1 фундаментальная задача (32-0 — полное логирование)
-- 3 CRITICAL (32-1, 32-2a, 32-2b)
-- 3 HIGH (32-3, 32-4, 32-5)
-- 4 MEDIUM (32-6, 32-7, 32-8, 32-9)
+- 2 CRITICAL (32-1, 32-2b)
+- 1 HIGH placeholder (32-2a — escalate post-analysis после stderr-классификации) <!-- Правка 7 (v2.1) -->
+- 2 HIGH (32-3, 32-4)
+- 5 MEDIUM (32-5, 32-6, 32-7, 32-8, 32-9) <!-- Правка 7 (v2.1): 32-5 HIGH → MEDIUM -->
 - 1 объединённая LOW (32-10)
 - **3 OUT-OF-SCOPE → backlog** (`last-tick.txt`, low-effort cap, auto-commit progress)
 
