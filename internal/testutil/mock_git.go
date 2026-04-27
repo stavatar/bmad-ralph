@@ -40,6 +40,12 @@ type MockGitClient struct {
 	StashPopErrors []error  // sequence of errors for StashPop
 	StashPopRefs   []string // tracks StashPop ref arguments
 	StashPopCount  int      // tracks StashPop calls
+
+	// Story 31-2 (Epic 31): Git.LogForTask mock — sequence-of-responses pattern.
+	LogForTaskResponses [][]string // sequence of commit-subject slices to return (indexed by call)
+	LogForTaskErrors    []error    // sequence of errors for LogForTask (parallel to Responses)
+	LogForTaskHashes    []string   // tracks taskHash argument per call (for assertions)
+	LogForTaskCount     int        // tracks LogForTask calls
 }
 
 // HealthCheck returns the next error from HealthCheckErrors sequence.
@@ -173,4 +179,25 @@ func (m *MockGitClient) StashPop(_ context.Context, stashRef string) error {
 		return m.StashPopErrors[idx]
 	}
 	return nil
+}
+
+// LogForTask returns the next response from LogForTaskResponses/LogForTaskErrors
+// sequence (Story 31-2 / Epic 31). Records taskHash and call count. Zero-value
+// (no Responses configured) yields ([]string{}, nil) — graceful empty so existing
+// tests that don't configure this method continue to work without the diagnostic
+// Recent Commits section.
+func (m *MockGitClient) LogForTask(_ context.Context, taskHash string, _ int) ([]string, error) {
+	idx := m.LogForTaskCount
+	m.LogForTaskCount++
+	m.LogForTaskHashes = append(m.LogForTaskHashes, taskHash)
+	if idx < len(m.LogForTaskErrors) && m.LogForTaskErrors[idx] != nil {
+		return nil, m.LogForTaskErrors[idx]
+	}
+	if len(m.LogForTaskResponses) == 0 {
+		return []string{}, nil
+	}
+	if idx < len(m.LogForTaskResponses) {
+		return m.LogForTaskResponses[idx], nil
+	}
+	return m.LogForTaskResponses[len(m.LogForTaskResponses)-1], nil
 }

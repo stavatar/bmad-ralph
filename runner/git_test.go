@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -785,5 +786,113 @@ func TestExecGitClient_StashPop_EmptyRef_NoOp(t *testing.T) {
 	}
 	if list := runGit(t, dir, "stash", "list"); list != "" {
 		t.Errorf("stash list should be empty: %q", list)
+	}
+}
+
+// TestGitClient_LogForTask_ReturnsTaggedCommits covers Story 31-2 AC-24:
+// LogForTask returns up to N most-recent commit subjects whose message contains
+// the [task:HASH] tag, newest first. The test creates 3 tagged commits + 1
+// unrelated commit and verifies (a) only tagged commits are returned, (b) order
+// is newest-first, (c) N=2 truncates to last 2, (d) empty grep yields []string{}.
+func TestGitClient_LogForTask_ReturnsTaggedCommits(t *testing.T) {
+	dir := initGitRepo(t)
+	hash := TaskHash("test task")
+
+	// Three commits with the task tag, in chronological order (1 oldest, 3 newest).
+	// Each commit modifies a distinct file so git accepts non-empty diffs.
+	for i, msg := range []string{"first attempt", "second attempt", "third attempt"} {
+		path := filepath.Join(dir, fmt.Sprintf("file%d.txt", i+1))
+		if err := os.WriteFile(path, []byte(msg+"\n"), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		runGit(t, dir, "add", "-A")
+		runGit(t, dir, "commit", "-m", fmt.Sprintf("[task:%s] %s", hash, msg))
+	}
+
+	// Unrelated commit — must NOT show up in results.
+	otherPath := filepath.Join(dir, "other.txt")
+	if err := os.WriteFile(otherPath, []byte("unrelated\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	runGit(t, dir, "add", "-A")
+	runGit(t, dir, "commit", "-m", "unrelated commit")
+
+	client := &ExecGitClient{Dir: dir}
+
+	// N=5 — all 3 tagged commits, newest first.
+	got, err := client.LogForTask(context.Background(), hash, 5)
+	if err != nil {
+		t.Fatalf("LogForTask(N=5): %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("LogForTask returned %d commits, want 3 (got: %v)", len(got), got)
+	}
+	if !strings.Contains(got[0], "third attempt") {
+		t.Errorf("got[0] = %q, want newest 'third attempt'", got[0])
+	}
+	if !strings.Contains(got[2], "first attempt") {
+		t.Errorf("got[2] = %q, want oldest 'first attempt'", got[2])
+	}
+	for _, msg := range got {
+		if !strings.Contains(msg, fmt.Sprintf("[task:%s]", hash)) {
+			t.Errorf("returned message missing [task:%s] tag: %q", hash, msg)
+		}
+		if strings.Contains(msg, "unrelated") {
+			t.Errorf("unrelated commit leaked into results: %q", msg)
+		}
+	}
+
+	// N=2 — truncates to 2 newest tagged.
+	gotTrunc, err := client.LogForTask(context.Background(), hash, 2)
+	if err != nil {
+		t.Fatalf("LogForTask(N=2): %v", err)
+	}
+	if len(gotTrunc) != 2 {
+		t.Errorf("LogForTask(N=2) returned %d, want 2", len(gotTrunc))
+	}
+
+	// Unknown hash → graceful empty slice (NOT error).
+	gotEmpty, err := client.LogForTask(context.Background(), "deadbe", 5)
+	if err != nil {
+		t.Fatalf("LogForTask(unknown hash): %v", err)
+	}
+	if len(gotEmpty) != 0 {
+		t.Errorf("LogForTask(unknown hash) returned %d, want 0 (got: %v)", len(gotEmpty), gotEmpty)
+	}
+}
+
+// TestGitClient_AutoCommit_LogForTask_RoundTrip covers Story 31-2 AC-24.5:
+// commits written by AutoCommit are reliably found by LogForTask — gating-test
+// for the [task:HASH] tag-format consistency between the two methods.
+func TestGitClient_AutoCommit_LogForTask_RoundTrip(t *testing.T) {
+	dir := initGitRepo(t)
+	hash := TaskHash("round trip task")
+
+	// Stage a change so AutoCommit has something to commit.
+	if err := os.WriteFile(filepath.Join(dir, "rt.txt"), []byte("rt\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	runGit(t, dir, "add", "rt.txt")
+	// AutoCommit calls `git add -u` (already-tracked) then commit. We pre-add the
+	// new file so it's tracked by the time AutoCommit runs.
+	runGit(t, dir, "commit", "-m", "track rt.txt")
+	if err := os.WriteFile(filepath.Join(dir, "rt.txt"), []byte("rt-update\n"), 0644); err != nil {
+		t.Fatalf("WriteFile update: %v", err)
+	}
+
+	client := &ExecGitClient{Dir: dir}
+	if err := client.AutoCommit(context.Background(), hash); err != nil {
+		t.Fatalf("AutoCommit: %v", err)
+	}
+
+	got, err := client.LogForTask(context.Background(), hash, 5)
+	if err != nil {
+		t.Fatalf("LogForTask: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("round-trip returned %d commits, want 1 (got: %v)", len(got), got)
+	}
+	if !strings.Contains(got[0], fmt.Sprintf("[task:%s]", hash)) {
+		t.Errorf("round-trip message missing [task:%s] tag: %q", hash, got[0])
 	}
 }

@@ -28,6 +28,13 @@ type GitClient interface {
 	// Story 29-4 (E-1b): stash dirty worktree before env-fix-task; pop after fix-task commit.
 	Stash(ctx context.Context, message string) (stashRef string, err error)
 	StashPop(ctx context.Context, stashRef string) error
+	// Story 31-2 (Epic 31): list commit subjects tagged with the given task hash.
+	// Returns up to N most-recent commit messages (newest first) whose subject
+	// contains "[task:<taskHash>]" — same tag format used by AutoCommit and
+	// EnsureTaskMarker. Empty result (no commits found) returns ([]string{}, nil),
+	// not an error. Underlying git failures (repo missing, etc.) are wrapped with
+	// "runner: git log for task ...: %w".
+	LogForTask(ctx context.Context, taskHash string, n int) ([]string, error)
 }
 
 // Sentinel errors for git health check failures.
@@ -269,6 +276,37 @@ func (e *ExecGitClient) LogOneline(ctx context.Context, n int) ([]string, error)
 		return nil, nil
 	}
 	return lines, nil
+}
+
+// LogForTask returns up to n most-recent commit subjects whose message
+// contains "[task:<taskHash>]" (Story 31-2 / Epic 31). Newest first, ordered
+// by commit time as `git log` reports. Empty result is ([]string{}, nil) —
+// missing history is not an error and callers (runDiagnosticAndRoute) treat
+// LogForTask failures as graceful degradation, not fatal.
+//
+// Implementation note: --fixed-strings is essential because [ ] are
+// regex-special characters. Without it, git log treats the marker as a regex
+// and a typical 6-hex-char taskHash like "abcdef" would match unrelated
+// substrings in commit messages. The tag format matches AutoCommit /
+// EnsureTaskMarker, so commits written by those methods are reliably found.
+func (e *ExecGitClient) LogForTask(ctx context.Context, taskHash string, n int) ([]string, error) {
+	grep := fmt.Sprintf("[task:%s]", taskHash)
+	cmd := exec.CommandContext(ctx, "git", "log",
+		"--fixed-strings",
+		"--grep", grep,
+		"-n", fmt.Sprintf("%d", n),
+		"--format=%s",
+	)
+	cmd.Dir = e.Dir
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("runner: git log for task %s: %w", taskHash, err)
+	}
+	output := strings.TrimSpace(string(out))
+	if output == "" {
+		return []string{}, nil
+	}
+	return strings.Split(output, "\n"), nil
 }
 
 // Stash saves dirty worktree state to git stash with a marker message.

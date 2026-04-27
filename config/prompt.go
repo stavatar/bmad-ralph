@@ -51,6 +51,12 @@ type TemplateData struct {
 	HasRecentFindings bool // true when RecentFindings replacement is non-empty
 	HasArtifacts      bool // true when Artifacts replacement is non-empty
 
+	// Story 31-2 (Epic 31): conditional sections in diagnostic.md for the rich
+	// factual context Haiku receives on second+ recovery cycles.
+	HasPreviousVerdict   bool // true when params.LastDiagnosticVerdict != "" (incl. <unknown> sentinel)
+	HasEscalationHistory bool // true when params.EscalationHistory has entries
+	HasRecentCommits     bool // true when params.RecentCommits has entries
+
 	// Stage 2: string fields for caller convenience / type grouping.
 	// Injected via replacements map, NOT via {{.FieldName}} in templates.
 	TaskContent          string

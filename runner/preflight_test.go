@@ -100,6 +100,9 @@ func (m *mockLogOnelineGit) AutoCommit(_ context.Context, _ string) error {
 func (m *mockLogOnelineGit) EnsureTaskMarker(_ context.Context, _ string) error { return nil }
 func (m *mockLogOnelineGit) Stash(_ context.Context, _ string) (string, error)  { return "", nil }
 func (m *mockLogOnelineGit) StashPop(_ context.Context, _ string) error         { return nil }
+func (m *mockLogOnelineGit) LogForTask(_ context.Context, _ string, _ int) ([]string, error) {
+	return []string{}, nil
+}
 
 // TestPreFlightCheck_Skip verifies skip when commit found and no findings (AC#4).
 func TestPreFlightCheck_Skip(t *testing.T) {

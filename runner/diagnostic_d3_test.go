@@ -35,39 +35,14 @@ func TestDiagnosticPrompt_AvailableActionsListsNewVerdicts(t *testing.T) {
 	}
 }
 
-// TestDiagnosticPrompt_DecisionRubric verifies AC-D3.2: the Decision Rubric section
-// is present with the four spec-mandated routing rules (ambiguous→rewrite,
-// oversized→decompose, conflict→epic_regen, hallucination→smoke_test).
-func TestDiagnosticPrompt_DecisionRubric(t *testing.T) {
-	prompt, err := config.AssemblePrompt(diagnosticTemplate, config.TemplateData{}, map[string]string{
-		"__TASK_TEXT__": "x",
-	})
-	if err != nil {
-		t.Fatalf("AssemblePrompt: %v", err)
-	}
-	if !strings.Contains(prompt, "## Decision Rubric") {
-		t.Error("prompt missing '## Decision Rubric' header")
-	}
-	// Each rule must be keyed to its verdict so drift can be detected if the
-	// rubric gets reordered or rewritten without touching the verdict name.
-	rules := []struct {
-		keyword string
-		verdict string
-	}{
-		{keyword: "ambiguous", verdict: "rewrite"},
-		{keyword: "2+ independent", verdict: "decompose"},
-		{keyword: "conflict", verdict: "epic_regen"},
-		{keyword: "repeat textually", verdict: "smoke_test"},
-	}
-	for _, r := range rules {
-		if !strings.Contains(prompt, r.keyword) {
-			t.Errorf("rubric missing keyword %q (for verdict %q)", r.keyword, r.verdict)
-		}
-		if !strings.Contains(prompt, r.verdict) {
-			t.Errorf("rubric missing verdict name %q (keyword %q)", r.verdict, r.keyword)
-		}
-	}
-}
+// Story 31-2: TestDiagnosticPrompt_DecisionRubric DELETED — the Decision Rubric
+// section (AC-D3.2 of Epic D.3) is fully removed in Story 31-2 in favour of
+// the analytical "## Diagnostic Heuristics" section + 6-row level table.
+// The new structure is verified by TestPrompt_Diagnostic_HasHeuristicQuestions
+// and TestPrompt_Diagnostic_HasLevelTable in escalation_test.go (Story 31-2
+// AC-19, AC-20). The negative invariant (no first-match-wins prescriptive
+// rules) is locked by TestPrompt_Diagnostic_NoMandatoryProgression / NoFirstMatchWins
+// (AC-17, AC-18).
 
 // TestDiagnosticPrompt_DeterminismInstruction verifies the prompt carries the
 // "respond deterministically" directive required for AC-D5.12 determinism guard.

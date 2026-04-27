@@ -1008,6 +1008,9 @@ func (nopGitClient) AutoCommit(_ context.Context, _ string) error          { ret
 func (nopGitClient) EnsureTaskMarker(_ context.Context, _ string) error    { return nil }
 func (nopGitClient) Stash(_ context.Context, _ string) (string, error)     { return "", nil }
 func (nopGitClient) StashPop(_ context.Context, _ string) error            { return nil }
+func (nopGitClient) LogForTask(_ context.Context, _ string, _ int) ([]string, error) {
+	return []string{}, nil
+}
 
 // --- RunOnce ScanTasks error ---
 

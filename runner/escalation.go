@@ -43,6 +43,14 @@ var actionRE = regexp.MustCompile(`(?i)ACTION:\s*(continue|rewrite|prerequisite|
 // reasonRE matches "REASON: explanation" (case-insensitive, greedy to end of line).
 var reasonRE = regexp.MustCompile(`(?i)REASON:\s*(.+)`)
 
+// analysisRE matches "ANALYSIS: ..." in the diagnostic-router response (Story 31-2).
+// (?is) flags: case-insensitive (i) + DOTALL (s) so . matches \n. The capture is
+// non-greedy and stops at the next ACTION:/REASON: line OR end of input — supports
+// multi-line ANALYSIS while not swallowing later fields. Backward compat: when the
+// response uses the old 2-line ACTION/REASON format, this regex finds no match
+// and DiagnosticResult.Analysis stays empty.
+var analysisRE = regexp.MustCompile(`(?is)ANALYSIS:\s*(.+?)(?:\n(?:ACTION|REASON):|$)`)
+
 // verdictRE matches "VERDICT: agree|disagree" in the CrossModelSmokeTest response
 // (AC-D4.1). Case-insensitive.
 var verdictRE = regexp.MustCompile(`(?i)VERDICT:\s*(agree|disagree)`)
@@ -181,9 +189,15 @@ type DiagnosticBundle struct {
 }
 
 // DiagnosticResult holds the outcome of a Haiku diagnostic session.
+//
+// Story 31-2 (Epic 31) added Analysis: the optional ANALYSIS field that the
+// new 3-line response format requires Haiku to produce BEFORE choosing ACTION.
+// Backward compat: when the model emits the old 2-line ACTION/REASON response,
+// Analysis is the empty string and the run proceeds with Action/Reason as before.
 type DiagnosticResult struct {
-	Action string
-	Reason string
+	Action   string
+	Reason   string
+	Analysis string // Story 31-2: ANALYSIS line ("" when old 2-line format)
 }
 
 // RunVerifyCommand executes the user-configured verify command (e.g., "go test ./...")
@@ -352,31 +366,66 @@ func RewriteTask(ctx context.Context, cfg *config.Config, params RewriteParams) 
 // runDiagnosticAndRoute helper before invoking RunDiagnostic. Story 31-2 will
 // read LastDiagnosticVerdict in the prompt's Previous Recovery Attempt section;
 // Story 31-4 will read IsEscalatedTier to render the Diagnostic Tier section.
+//
+// Story 31-2 added LastDiagnosticReason, RecoveryAttempts, EscalationHistory,
+// RecentCommits — rich factual context for diagnostic memory across recovery
+// cycles. populated by runDiagnosticAndRoute from taskEsc + Git.LogForTask.
+// Read by the prompt template via the conditional "Previous Recovery Attempt",
+// "Escalation History", and "Recent Commits for This Task" sections.
 type DiagnosticParams struct {
-	TaskText              string // task description
-	VerifyOutput          string // verify command output (optional)
-	Learnings             string // accumulated learnings (optional)
-	FileTree              string // project file tree (optional)
-	DirtyFiles            string // uncommitted file list (optional)
-	LastDiagnosticVerdict string // Story 31-3: sentinel-protected previous verdict; Story 31-2 reads in prompt
-	IsEscalatedTier       bool   // Story 31-3: RecoveryAttempts >= 1; Story 31-4 reads for tier section
-	RecentFindings        string // review-findings.md content (optional, AC-D3.5)
+	TaskText              string           // task description
+	VerifyOutput          string           // verify command output (optional)
+	Learnings             string           // accumulated learnings (optional)
+	FileTree              string           // project file tree (optional)
+	DirtyFiles            string           // uncommitted file list (optional)
+	LastDiagnosticVerdict string           // Story 31-3: sentinel-protected previous verdict; Story 31-2 reads in prompt
+	IsEscalatedTier       bool             // Story 31-3: RecoveryAttempts >= 1; Story 31-4 reads for tier section
+	RecentFindings        string           // review-findings.md content (optional, AC-D3.5)
+	LastDiagnosticReason  string           // Story 31-2: rationale for the previous verdict (Story 31-1 field)
+	RecoveryAttempts      int              // Story 31-2: total recovery actions on this task (Story 31-1 field)
+	EscalationHistory     []EscalationStep // Story 31-2: last <= 5 events (defensive copy + clamp)
+	RecentCommits         []string         // Story 31-2: last <= 5 commit subjects with [task:hash] tag
+}
+
+// formatEscalationHistory renders a slice of EscalationStep as a multi-line
+// bulleted block for the diagnostic prompt's "## Escalation History" section
+// (Story 31-2). Format: "- [STEP_NAME] action=<action> result=<result>".
+// Empty input produces empty output (caller's HasEscalationHistory flag should
+// gate the section, but the helper is also safe on empty input).
+func formatEscalationHistory(history []EscalationStep) string {
+	if len(history) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for i, step := range history {
+		if i > 0 {
+			sb.WriteString("\n")
+		}
+		fmt.Fprintf(&sb, "- [%s] action=%s result=%s", step.StepName, step.Action, step.Result)
+	}
+	return sb.String()
 }
 
 // RunDiagnostic runs a Haiku diagnostic session to determine the best recovery action.
 // Returns DiagnosticResult with Action (one of "continue", "rewrite", "prerequisite",
-// "decompose", "epic_regen", "smoke_test") and a one-line Reason.
+// "decompose", "epic_regen", "smoke_test"), a one-line Reason, and (Story 31-2)
+// an optional Analysis field parsed from the new 3-line ANALYSIS/ACTION/REASON
+// response format.
 //
 // On unparseable response, defaults to Action="decompose" (AC-D3.3): decompose is the
 // only action with a convergence guarantee, so it is the safest fallback when the
-// router cannot classify the failure.
+// router cannot classify the failure. Story 31-2 backward compat: responses that
+// omit the ANALYSIS line still parse correctly with Analysis="".
 func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticParams) (*DiagnosticResult, error) {
 	td := config.TemplateData{
-		HasVerifyOutput:   params.VerifyOutput != "",
-		HasLearnings:      params.Learnings != "",
-		HasFileTree:       params.FileTree != "",
-		HasDirtyFiles:     params.DirtyFiles != "",
-		HasRecentFindings: params.RecentFindings != "",
+		HasVerifyOutput:      params.VerifyOutput != "",
+		HasLearnings:         params.Learnings != "",
+		HasFileTree:          params.FileTree != "",
+		HasDirtyFiles:        params.DirtyFiles != "",
+		HasRecentFindings:    params.RecentFindings != "",
+		HasPreviousVerdict:   params.LastDiagnosticVerdict != "",
+		HasEscalationHistory: len(params.EscalationHistory) > 0,
+		HasRecentCommits:     len(params.RecentCommits) > 0,
 	}
 
 	replacements := map[string]string{
@@ -396,6 +445,24 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 	}
 	if params.RecentFindings != "" {
 		replacements["__RECENT_FINDINGS__"] = params.RecentFindings
+	}
+	// Story 31-2: rich factual context replacements. Each gated by populated
+	// data so an empty value never collides with the conditional template
+	// section (HasPreviousVerdict / HasEscalationHistory / HasRecentCommits).
+	if params.LastDiagnosticVerdict != "" {
+		replacements["__LAST_VERDICT__"] = params.LastDiagnosticVerdict
+	}
+	if params.LastDiagnosticReason != "" {
+		replacements["__LAST_REASON__"] = params.LastDiagnosticReason
+	}
+	if params.RecoveryAttempts > 0 {
+		replacements["__RECOVERY_ATTEMPTS__"] = fmt.Sprintf("%d", params.RecoveryAttempts)
+	}
+	if len(params.EscalationHistory) > 0 {
+		replacements["__ESCALATION_HISTORY__"] = formatEscalationHistory(params.EscalationHistory)
+	}
+	if len(params.RecentCommits) > 0 {
+		replacements["__RECENT_COMMITS__"] = strings.Join(params.RecentCommits, "\n")
 	}
 
 	prompt, promptErr := config.AssemblePrompt(diagnosticTemplate, td, replacements)
@@ -446,7 +513,15 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 		reason = strings.TrimSpace(reasonMatch[1])
 	}
 
-	return &DiagnosticResult{Action: action, Reason: reason}, nil
+	// Story 31-2: optional ANALYSIS field (3-line response format). Backward compat
+	// with old 2-line ACTION/REASON: when ANALYSIS line is absent, analysisRE finds
+	// no match and Analysis stays empty.
+	analysis := ""
+	if analysisMatch := analysisRE.FindStringSubmatch(output); analysisMatch != nil {
+		analysis = strings.TrimSpace(analysisMatch[1])
+	}
+
+	return &DiagnosticResult{Action: action, Reason: reason, Analysis: analysis}, nil
 }
 
 // GenerateEnvFixTask calls the replan model to generate a fix-task description for an environment issue.
@@ -802,6 +877,27 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
 		lastVerdict = "<unknown>"
 	}
 
+	// Story 31-2: rich factual context populated from taskEsc + Git.LogForTask.
+	// Graceful degradation on git failure — recovery memory is nice-to-have, not
+	// critical for diagnostic correctness.
+	recentCommits, recentErr := r.Git.LogForTask(ctx, TaskHash(taskEsc.CurrentTaskText), 5)
+	if recentErr != nil {
+		log.Warn("[escalation] git log for task failed during diagnostic",
+			"step", stepName, "error", recentErr.Error())
+		recentCommits = []string{}
+	}
+
+	// Story 31-2: clamp + defensive copy для EscalationHistory. Clamp to last 5
+	// events keeps the prompt within reasonable size; defensive copy prevents
+	// downstream mutations to taskEsc.EscalationHistory from racing with the
+	// rendered prompt buffer.
+	const maxHistoryInPrompt = 5
+	historySlice := taskEsc.EscalationHistory
+	if len(historySlice) > maxHistoryInPrompt {
+		historySlice = historySlice[len(historySlice)-maxHistoryInPrompt:]
+	}
+	historyCopy := append([]EscalationStep(nil), historySlice...)
+
 	params := DiagnosticParams{
 		TaskText:              taskEsc.CurrentTaskText,
 		VerifyOutput:          verifyOutput,
@@ -811,6 +907,11 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
 		RecentFindings:        recentFindings,
 		LastDiagnosticVerdict: lastVerdict,
 		IsEscalatedTier:       isEscalatedTier,
+		// Story 31-2: rich factual context.
+		LastDiagnosticReason: taskEsc.LastDiagnosticReason,
+		RecoveryAttempts:     taskEsc.RecoveryAttempts,
+		EscalationHistory:    historyCopy,
+		RecentCommits:        recentCommits,
 	}
 
 	diagFn := RunDiagnostic

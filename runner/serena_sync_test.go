@@ -377,6 +377,9 @@ func (g *syncTestGitClient) AutoCommit(_ context.Context, _ string) error       
 func (g *syncTestGitClient) EnsureTaskMarker(_ context.Context, _ string) error { return nil }
 func (g *syncTestGitClient) Stash(_ context.Context, _ string) (string, error)  { return "", nil }
 func (g *syncTestGitClient) StashPop(_ context.Context, _ string) error         { return nil }
+func (g *syncTestGitClient) LogForTask(_ context.Context, _ string, _ int) ([]string, error) {
+	return []string{}, nil
+}
 
 // mockCodeIndexerSync is a test mock for CodeIndexerDetector (internal package).
 type mockCodeIndexerSync struct {

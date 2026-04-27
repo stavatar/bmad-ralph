@@ -5347,3 +5347,315 @@ func TestRunner_EnvRecovery_NoEnvIssue_NoFalsePositive(t *testing.T) {
 		t.Errorf("EscalationHistory len = %d, want 0 (no env triggered)", len(taskEsc.EscalationHistory))
 	}
 }
+
+// =============================================================================
+// Story 31-2: Rich factual context + Diagnostic Heuristics + ANALYSIS field
+// =============================================================================
+
+// renderDiagnosticPrompt assembles diagnostic.md template with the given params
+// without invoking the Haiku session. Used by Story 31-2 prompt structure tests
+// (AC-15..AC-21) so substring assertions can verify rendered content directly.
+func renderDiagnosticPrompt(t *testing.T, params DiagnosticParams) string {
+	t.Helper()
+	td := config.TemplateData{
+		HasVerifyOutput:      params.VerifyOutput != "",
+		HasLearnings:         params.Learnings != "",
+		HasFileTree:          params.FileTree != "",
+		HasDirtyFiles:        params.DirtyFiles != "",
+		HasRecentFindings:    params.RecentFindings != "",
+		HasPreviousVerdict:   params.LastDiagnosticVerdict != "",
+		HasEscalationHistory: len(params.EscalationHistory) > 0,
+		HasRecentCommits:     len(params.RecentCommits) > 0,
+	}
+	replacements := map[string]string{"__TASK_TEXT__": params.TaskText}
+	if params.LastDiagnosticVerdict != "" {
+		replacements["__LAST_VERDICT__"] = params.LastDiagnosticVerdict
+	}
+	if params.LastDiagnosticReason != "" {
+		replacements["__LAST_REASON__"] = params.LastDiagnosticReason
+	}
+	if params.RecoveryAttempts > 0 {
+		replacements["__RECOVERY_ATTEMPTS__"] = fmt.Sprintf("%d", params.RecoveryAttempts)
+	}
+	if len(params.EscalationHistory) > 0 {
+		replacements["__ESCALATION_HISTORY__"] = formatEscalationHistory(params.EscalationHistory)
+	}
+	if len(params.RecentCommits) > 0 {
+		replacements["__RECENT_COMMITS__"] = strings.Join(params.RecentCommits, "\n")
+	}
+	prompt, err := config.AssemblePrompt(diagnosticTemplate, td, replacements)
+	if err != nil {
+		t.Fatalf("AssemblePrompt: %v", err)
+	}
+	return prompt
+}
+
+// TestRunDiagnostic_FirstCall_NoHistory_NoSection covers Story 31-2 AC-15:
+// when params have no recovery context (LastDiagnosticVerdict empty, history
+// and commits empty), the three Story 31-2 conditional sections are absent
+// from the rendered prompt.
+func TestRunDiagnostic_FirstCall_NoHistory_NoSection(t *testing.T) {
+	prompt := renderDiagnosticPrompt(t, DiagnosticParams{
+		TaskText: "first task",
+	})
+	for _, section := range []string{
+		"## Previous Recovery Attempt",
+		"## Escalation History",
+		"## Recent Commits for This Task",
+	} {
+		if strings.Contains(prompt, section) {
+			t.Errorf("first call: section %q must be absent", section)
+		}
+	}
+}
+
+// TestRunDiagnostic_SecondCall_HasPreviousVerdict_PromptHasFactualHistory covers
+// Story 31-2 AC-16: when the previous diagnostic recorded a verdict, the
+// Previous Recovery Attempt section appears with factual fields populated and
+// without prescriptive "choose X next" / "must choose" / "mandatory" language.
+func TestRunDiagnostic_SecondCall_HasPreviousVerdict_PromptHasFactualHistory(t *testing.T) {
+	prompt := renderDiagnosticPrompt(t, DiagnosticParams{
+		TaskText:              "second task",
+		LastDiagnosticVerdict: "rewrite",
+		LastDiagnosticReason:  "AC incomplete",
+		RecoveryAttempts:      1,
+	})
+	if !strings.Contains(prompt, "## Previous Recovery Attempt") {
+		t.Errorf("Previous Recovery Attempt section missing")
+	}
+	for _, want := range []string{
+		"Last verdict:** rewrite",
+		"Last reason:** AC incomplete",
+		"Recovery attempts so far:** 1",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing fact substring %q", want)
+		}
+	}
+	for _, prescription := range []string{"choose X next", "must choose", "mandatory"} {
+		if strings.Contains(prompt, prescription) {
+			t.Errorf("prompt contains prescriptive substring %q (anti-rigidity violation)", prescription)
+		}
+	}
+}
+
+// TestPrompt_Diagnostic_NoMandatoryProgression covers Story 31-2 AC-17: the
+// raw template MUST NOT contain "Mandatory progression rules" — locks the
+// anti-rigidity invariant against future drift.
+func TestPrompt_Diagnostic_NoMandatoryProgression(t *testing.T) {
+	if got := strings.Count(diagnosticTemplate, "Mandatory progression rules"); got != 0 {
+		t.Errorf("template contains %d occurrences of 'Mandatory progression rules', want 0", got)
+	}
+}
+
+// TestPrompt_Diagnostic_NoFirstMatchWins covers Story 31-2 AC-18: the raw
+// template MUST NOT contain any of "first-match-wins", "in order of priority",
+// "highest priority". Together with AC-17 these guards lock the anti-rigidity
+// philosophy of Story 31-2 (no Decision Rubric / first-match rules).
+func TestPrompt_Diagnostic_NoFirstMatchWins(t *testing.T) {
+	for _, banned := range []string{"first-match-wins", "in order of priority", "highest priority"} {
+		if got := strings.Count(diagnosticTemplate, banned); got != 0 {
+			t.Errorf("template contains %d occurrences of %q, want 0", got, banned)
+		}
+	}
+}
+
+// TestPrompt_Diagnostic_HasHeuristicQuestions covers Story 31-2 AC-19: the
+// "## Diagnostic Heuristics" section is present exactly once and contains at
+// least 4 numbered questions ("**1.**" / "**2.**" / "**3.**" / "**4.**").
+// Substring count is scoped between "## Diagnostic Heuristics" and the next
+// "## " heading to avoid false positives from numbering elsewhere (e.g. in
+// the Output Format example or Anti-pattern numbered list).
+func TestPrompt_Diagnostic_HasHeuristicQuestions(t *testing.T) {
+	if got := strings.Count(diagnosticTemplate, "## Diagnostic Heuristics"); got != 1 {
+		t.Errorf("'## Diagnostic Heuristics' count = %d, want 1", got)
+	}
+	start := strings.Index(diagnosticTemplate, "## Diagnostic Heuristics")
+	if start < 0 {
+		t.Fatal("Diagnostic Heuristics section missing")
+	}
+	rest := diagnosticTemplate[start+len("## Diagnostic Heuristics"):]
+	end := strings.Index(rest, "\n## ")
+	var section string
+	if end < 0 {
+		section = rest
+	} else {
+		section = rest[:end]
+	}
+	for _, marker := range []string{"**1.**", "**2.**", "**3.**", "**4.**"} {
+		if !strings.Contains(section, marker) {
+			t.Errorf("Diagnostic Heuristics section missing numbered question %q", marker)
+		}
+	}
+}
+
+// TestPrompt_Diagnostic_HasLevelTable covers Story 31-2 AC-20: the level table
+// in Diagnostic Heuristics contains all 6 root-cause levels (Реализация в коде,
+// Описание задачи, План эпика, Размер задачи, Зависимость, Хаос ревью) AND is
+// labelled "карта диагностических уровней" (not first-match-wins).
+func TestPrompt_Diagnostic_HasLevelTable(t *testing.T) {
+	for _, level := range []string{
+		"Реализация в коде",
+		"Описание задачи",
+		"План эпика",
+		"Размер задачи",
+		"Зависимость",
+		"Хаос ревью",
+	} {
+		if !strings.Contains(diagnosticTemplate, level) {
+			t.Errorf("level table missing row %q", level)
+		}
+	}
+	if !strings.Contains(diagnosticTemplate, "карта диагностических уровней") {
+		t.Errorf("level table missing 'карта диагностических уровней' label")
+	}
+}
+
+// TestPrompt_Diagnostic_HasAntiPatternSection covers Story 31-2 AC-21: the
+// "## Anti-pattern" section is present, contains the warning against
+// keyword-matching, and (anti-paradox guard) does NOT include the production
+// keyword "already present" as an example — that would teach Haiku exactly the
+// wrong association.
+func TestPrompt_Diagnostic_HasAntiPatternSection(t *testing.T) {
+	if !strings.Contains(diagnosticTemplate, "## Anti-pattern") {
+		t.Errorf("'## Anti-pattern' section missing")
+	}
+	if !strings.Contains(diagnosticTemplate, "keyword-matching") &&
+		!strings.Contains(diagnosticTemplate, "НЕ используй") {
+		t.Errorf("Anti-pattern section missing 'keyword-matching' or 'НЕ используй' warning")
+	}
+	// Anti-paradox guard: the section must not surface real production-keyword
+	// examples ("already present") that Haiku could associate with a recipe.
+	start := strings.Index(diagnosticTemplate, "## Anti-pattern")
+	if start < 0 {
+		return
+	}
+	rest := diagnosticTemplate[start:]
+	end := strings.Index(rest, "\n## ")
+	var section string
+	if end < 0 {
+		section = rest
+	} else {
+		section = rest[:end]
+	}
+	if strings.Contains(section, "already present") {
+		t.Errorf("Anti-pattern section contains 'already present' (anti-paradox violation)")
+	}
+}
+
+// TestRunDiagnostic_AnalysisFieldParsed covers Story 31-2 AC-22: a 3-line
+// ANALYSIS/ACTION/REASON response parses into DiagnosticResult.Analysis +
+// Action + Reason. Exercised through the parser regex directly because the
+// test does not need a live Claude session.
+func TestRunDiagnostic_AnalysisFieldParsed(t *testing.T) {
+	output := `ANALYSIS: Task requires removal of duplicate registration in import.routes.ts:52, but spec doesn't list it.
+ACTION: rewrite
+REASON: AC missing remove-duplicate deliverable`
+
+	actionMatch := actionRE.FindStringSubmatch(output)
+	if actionMatch == nil {
+		t.Fatal("actionRE did not match")
+	}
+	if got := strings.ToLower(actionMatch[1]); got != "rewrite" {
+		t.Errorf("action = %q, want %q", got, "rewrite")
+	}
+	reasonMatch := reasonRE.FindStringSubmatch(output)
+	if reasonMatch == nil {
+		t.Fatal("reasonRE did not match")
+	}
+	if got := strings.TrimSpace(reasonMatch[1]); got != "AC missing remove-duplicate deliverable" {
+		t.Errorf("reason = %q, want %q", got, "AC missing remove-duplicate deliverable")
+	}
+	analysisMatch := analysisRE.FindStringSubmatch(output)
+	if analysisMatch == nil {
+		t.Fatal("analysisRE did not match")
+	}
+	wantAnalysis := "Task requires removal of duplicate registration in import.routes.ts:52, but spec doesn't list it."
+	if got := strings.TrimSpace(analysisMatch[1]); got != wantAnalysis {
+		t.Errorf("analysis = %q, want %q", got, wantAnalysis)
+	}
+}
+
+// TestRunDiagnostic_ParseFormats covers Story 31-2 AC-23: the parser handles
+// 6 response formats — new canonical, legacy 2-line, inverted order,
+// no-spaces, case-insensitive, multiline ANALYSIS — without panicking, and
+// produces correct Action/Reason/Analysis (Analysis empty when ANALYSIS line
+// is absent in the legacy and no-spaces formats).
+func TestRunDiagnostic_ParseFormats(t *testing.T) {
+	tests := []struct {
+		name         string
+		output       string
+		wantAction   string
+		wantReason   string
+		wantAnalysis string
+	}{
+		{
+			name:         "canonical 3-line",
+			output:       "ANALYSIS: x\nACTION: rewrite\nREASON: y",
+			wantAction:   "rewrite",
+			wantReason:   "y",
+			wantAnalysis: "x",
+		},
+		{
+			name:         "legacy 2-line backward compat",
+			output:       "ACTION: rewrite\nREASON: y",
+			wantAction:   "rewrite",
+			wantReason:   "y",
+			wantAnalysis: "",
+		},
+		{
+			name:         "inverted order ANALYSIS after ACTION",
+			output:       "ACTION: rewrite\nANALYSIS: x\nREASON: y",
+			wantAction:   "rewrite",
+			wantReason:   "y",
+			wantAnalysis: "x",
+		},
+		{
+			name:         "no spaces after colons",
+			output:       "ACTION:rewrite\nREASON:y",
+			wantAction:   "rewrite",
+			wantReason:   "y",
+			wantAnalysis: "",
+		},
+		{
+			name:         "case-insensitive",
+			output:       "Action: Rewrite\nReason: y",
+			wantAction:   "rewrite",
+			wantReason:   "y",
+			wantAnalysis: "",
+		},
+		{
+			name:         "multiline ANALYSIS",
+			output:       "ANALYSIS: line1\nline2\nline3\nACTION: rewrite\nREASON: y",
+			wantAction:   "rewrite",
+			wantReason:   "y",
+			wantAnalysis: "line1\nline2\nline3",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			actionMatch := actionRE.FindStringSubmatch(tc.output)
+			if actionMatch == nil {
+				t.Fatalf("actionRE did not match output %q", tc.output)
+			}
+			gotAction := strings.ToLower(actionMatch[1])
+			if gotAction != tc.wantAction {
+				t.Errorf("action = %q, want %q", gotAction, tc.wantAction)
+			}
+			gotReason := ""
+			if reasonMatch := reasonRE.FindStringSubmatch(tc.output); reasonMatch != nil {
+				gotReason = strings.TrimSpace(reasonMatch[1])
+			}
+			if gotReason != tc.wantReason {
+				t.Errorf("reason = %q, want %q", gotReason, tc.wantReason)
+			}
+			gotAnalysis := ""
+			if analysisMatch := analysisRE.FindStringSubmatch(tc.output); analysisMatch != nil {
+				gotAnalysis = strings.TrimSpace(analysisMatch[1])
+			}
+			if gotAnalysis != tc.wantAnalysis {
+				t.Errorf("analysis = %q, want %q", gotAnalysis, tc.wantAnalysis)
+			}
+		})
+	}
+}
