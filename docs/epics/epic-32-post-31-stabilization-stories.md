@@ -333,7 +333,7 @@ v1 описывал «extract-insights orchestrator gate, который не wi
 **Closes:** Bug C-1
 **Depends on:** none
 <!-- Правка 8 (v2.1) -->
-**Related epics:** 10 (context observability), 29 (review robustness через Story 30-3 R-1 guard), 30 (HighFillPctThreshold integration)
+**Related epics:** 10 (context observability), 30 (review robustness через Story 30-3 R-1 guard, HighFillPctThreshold integration)
 
 **User Story:**
 Как разработчик ралфа, я хочу чтобы для модели `claude-opus-4-7[1m]` runner использовал реальное окно 1M токенов, а не 200K возвращаемое CLI. Сейчас CLI возвращает `contextWindow=200000` (видимо, base-model значение), runner считает fill относительно 200K, попадает в `HighFillPctThreshold` (Story 30-3) и **блокирует чистое ревью**, переводя его в Failed. Это функциональный bug, не только шум в логах.
