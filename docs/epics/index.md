@@ -23,5 +23,6 @@
   - [Epic 28: C-2 Review Capitulation Fix — Stories](epic-28-c2-review-capitulation-fix-stories.md)
   - [Epic 29: Environment Auto-Fix Pipeline — Stories](epic-29-env-fix-pipeline-stories.md)
   - [Epic 30: Review Robustness & Defense-in-Depth — Stories](epic-30-review-robustness-stories.md)
+  - [Epic 31: Diagnostic Memory & Re-invocation — Stories](epic-31-diagnostic-recovery-stories.md)
   - [FR Coverage Matrix](#fr-coverage-matrix)
   - [Summary](#summary)

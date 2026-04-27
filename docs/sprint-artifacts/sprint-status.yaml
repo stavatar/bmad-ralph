@@ -461,3 +461,18 @@ development_status:
   30-2-retry-with-hint: backlog                     # D-2c, ~1-2ч
   30-3-block-clean-on-high-fill: backlog            # R-1, ~2-3ч
   epic-30-retrospective: optional
+
+  # ═══════════════════════════════════════════════════════════════
+  # Эпик 31: Diagnostic Memory & Re-invocation
+  # Триггер: production incident codeLearnPlatform 2026-04-27 (app.ts task стуck → rewrite не помог → exit error).
+  # Закрывает: одноразовая диагностика, отсутствие памяти, неправильный приоритет правил, gap в STUCK path.
+  # Tech-spec: docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md (Final v2.0)
+  # Epic: docs/epics/epic-31-diagnostic-recovery-stories.md (3 stories)
+  # ═══════════════════════════════════════════════════════════════
+
+  # Epic 31: Diagnostic Memory & Re-invocation (3 stories)
+  epic-31: backlog
+  31-1-reset-flag-recovery-counter: backlog         # foundation, ~1.5ч
+  31-2-diagnostic-memory-prompt-rules: backlog      # memory + prompt rule reorder, ~1.5ч
+  31-3-stuck-path-symmetric: backlog                # STUCK ветка симметрия с EXHAUSTED, ~2ч
+  epic-31-retrospective: optional
