@@ -1,12 +1,13 @@
 # Эпик 31 — Diagnostic Memory & Re-invocation Design
 
-**Status:** Final v3.0 (после переосмысления философии диагностики)
+**Status:** Final v3.1 (расширена эскалацией модели диагностики)
 **Author:** Степан + Claude (team-lead)
 **Date:** 2026-04-27
 **Prior versions:**
 - v1.0 + critical review (3 CRITICAL + 5 HIGH closed via JSONL forensics)
 - v2.0 (single counter, prompt rule reorder, mandatory progression rules) — **отвергнута пользователем как слишком жёсткая**
 - v3.0 — переход от прескриптивных правил к фактическому контексту + diagnostic heuristics
+- v3.1 — добавлена прогрессивная эскалация модели диагностики (Haiku → Sonnet → Opus) на повторных попытках
 
 ---
 
@@ -483,22 +484,153 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
 
 ---
 
+### Story 31-4 — Diagnostic Model Escalation (Haiku → Sonnet → Opus)
+
+**Файл:** `config/config.go`, `config/defaults.yaml`, `runner/escalation.go` (RunDiagnostic / runDiagnosticAndRoute), `runner/prompts/diagnostic.md`
+
+**Цель:** прогрессивная эскалация интеллекта модели диагностики при повторных попытках восстановления. Дёшево пробуем Haiku с расширенным контекстом из 31-2; если не разрешилось — повышаем до Sonnet, потом до Opus. Расход на типичный случай (1 попытка) остаётся минимальным; сложные случаи получают больше думающей мощности.
+
+#### Ключевая идея
+
+> **Контекст одинаковый, рассуждение разное.** Если 31-2 даёт Haiku богатый фактический материал, а Haiku всё равно не справляется — проблема не в данных, а в глубине causal-анализа. Sonnet/Opus с теми же фактами могут увидеть то что Haiku пропустила.
+
+#### Изменения в config
+
+```go
+type Config struct {
+    ...
+    DiagnosticModel           string   `yaml:"diagnostic_model"`            // existing, base
+    DiagnosticModelEscalation []string `yaml:"diagnostic_model_escalation"` // new
+}
+
+const DefaultMaxRecoveryAttempts = 3
+// defaults.yaml:
+//   diagnostic_model_escalation:
+//     - claude-sonnet-4-6   # 2-я попытка (RecoveryAttempts=1)
+//     - claude-opus-4-7     # 3-я попытка (RecoveryAttempts=2)
+```
+
+**Validate:** `len(escalation) <= MaxRecoveryAttempts`. Каждая строка непустая. Пустой массив — валидно (escalation отключена → backward compat).
+
+**Helper:**
+```go
+func (cfg *Config) DiagnosticModelForAttempt(attempt int) string {
+    idx := attempt - 1
+    if idx >= 0 && idx < len(cfg.DiagnosticModelEscalation) {
+        return cfg.DiagnosticModelEscalation[idx]
+    }
+    return cfg.DiagnosticModel
+}
+```
+
+#### Изменения в RunDiagnostic
+
+```go
+model := r.Cfg.DiagnosticModelForAttempt(taskEsc.RecoveryAttempts)
+
+params := DiagnosticParams{
+    ...all 31-2 fields...
+    IsEscalatedTier: taskEsc.RecoveryAttempts >= 1,
+    ModelName:       model,
+    PreviousModel:   r.Cfg.DiagnosticModelForAttempt(taskEsc.RecoveryAttempts - 1),
+}
+
+// session.Execute получает --model <model>
+```
+
+#### Новая условная секция в `prompts/diagnostic.md`
+
+```markdown
+{{- if .IsEscalatedTier }}
+
+## Diagnostic Tier
+
+This is an **escalated diagnostic** ({{.ModelName}}) — previous diagnostic
+on {{.PreviousModel}} chose `{{.LastVerdict}}` and that did not resolve the
+issue.
+
+Apply your stronger reasoning capabilities to **critically re-examine** the
+prior analysis. Don't anchor on the previous verdict — verify whether the
+diagnosis was correct or whether a different root-cause level needs to be
+addressed.
+
+The factual context (verify_output, escalation_history, recent_commits) is
+the same data the prior model received. Your edge here is **deeper causal
+reasoning**, not new information.
+{{- end }}
+```
+
+**Anti-anchoring instruction обоснование:** более мощные модели имеют тенденцию соглашаться с предыдущим рассуждением если оно выглядит разумно. Без явного приглашения пересмотреть, Sonnet/Opus могут просто подтвердить вердикт Haiku и потратить токены впустую.
+
+#### Стоимостный анализ
+
+| Attempt | Модель | Цена за вызов (orientation) | Накопленная цена |
+|---|---|---|---|
+| 0 (Haiku) | claude-haiku-4-5 | ~$0.005 | $0.005 |
+| 1 (Sonnet) | claude-sonnet-4-6 | ~$0.05 | $0.055 |
+| 2 (Opus) | claude-opus-4-7 | ~$0.50 | $0.555 |
+
+Worst case за 3 попытки восстановления: ~$0.55 на задачу. Без эскалации (3× Haiku): $0.015. Дельта $0.54 на сложную задачу — приемлемо для autonomous run. Большинство задач разрешается с 1-й попытки → typical cost остаётся $0.005.
+
+#### Acceptance criteria (Story 31-4):
+
+- AC-1: `DiagnosticModelEscalation []string` в `config.Config`
+- AC-2: Validate (длина массива, непустые элементы)
+- AC-3: Helper `DiagnosticModelForAttempt(attempt int) string` с табличным тестом
+- AC-4: `RunDiagnostic` передаёт правильную модель в `session.Execute --model`
+- AC-5: Логирование `tier=escalated attempt=N model=<NAME>` при `RecoveryAttempts >= 1`
+- AC-6: `DiagnosticParams` расширен `IsEscalatedTier`, `ModelName`, `PreviousModel`
+- AC-7: Условная секция `## Diagnostic Tier` в `prompts/diagnostic.md` (рендерится при `IsEscalatedTier=true`)
+- AC-8: Backward compat — пустой массив → fallback на base model, `IsEscalatedTier=false`
+- AC-9: `TestConfig_DiagnosticModelForAttempt_Table` (6 кейсов)
+- AC-10: `TestConfig_Validate_DiagnosticModelEscalation` (5 кейсов)
+- AC-11: `TestRunDiagnostic_FirstAttempt_UsesBaseModel` (mock session check)
+- AC-12: `TestRunDiagnostic_SecondAttempt_UsesSonnet`
+- AC-13: `TestRunDiagnostic_ThirdAttempt_UsesOpus`
+- AC-14: `TestPrompt_Diagnostic_TierSection_FirstAttempt_Absent`
+- AC-15: `TestPrompt_Diagnostic_TierSection_EscalatedAttempt_Present` (substring `critically re-examine` + `Don't anchor`)
+- AC-16: `TestRunDiagnostic_EmptyEscalation_BackwardCompat`
+- AC-17: `TestRunDiagnostic_EscalationLogged`
+- AC-18: build/vet/test green
+
+#### Синергия с Story 31-2
+
+31-2 и 31-4 — ортогональные оси усиления диагностики:
+- 31-2 даёт **информационную** ось (`EscalationHistory`, `RecentCommits`, `LastDiagnosticVerdict`) и **аналитический инструментарий** (Diagnostic Heuristics, ANALYSIS field, Anti-pattern note)
+- 31-4 даёт **интеллектуальную** ось (Haiku → Sonnet → Opus)
+
+Вместе они работают мультипликативно: первая попытка — дёшево с богатым контекстом; если не сработало — больше интеллекта над тем же контекстом.
+
+**Композиция секций промпта** (порядок при наличии всех условных блоков):
+1. `## Diagnostic Tier` (31-4) — задаёт mindset escalation
+2. `## Previous Recovery Attempt` (31-2) — фактическая память
+3. `## Escalation History` (31-2) — фактическая память
+4. `## Recent Commits for This Task` (31-2) — фактическая память
+5. `## Diagnostic Heuristics` (31-2) — таблица уровней + 4 вопроса
+6. `## Anti-pattern` (31-2) — против keyword-matching
+7. `## Output Format` (31-2) — ANALYSIS → ACTION → REASON
+
+---
+
 ## Connection между Stories
 
 ```
-Story 31-1 (reset flag + counter) ────────┐
-                                           ├─► Recovery loop с фактической памятью,
-Story 31-2 (rich context + heuristics) ───┤   гибкими эвристиками вместо правил,
-                                           │   обоснованным выбором verdict'а Haiku.
-Story 31-3 (STUCK symmetric)         ─────┘
+Story 31-1 (reset flag + counter) ─────────┐
+                                            ├─► Recovery loop с фактической памятью,
+Story 31-2 (rich context + heuristics) ────┤   гибкими эвристиками вместо правил,
+                                            │   обоснованным выбором verdict'а
+Story 31-3 (STUCK symmetric)         ──────┤   прогрессивно более умной модели.
+                                            │
+Story 31-4 (model escalation)        ──────┘
 ```
 
 **Dependency:**
 - Story 31-1 — independent foundation
 - Story 31-2 — uses `LastDiagnosticVerdict`/`RecoveryAttempts` fields из 31-1
-- Story 31-3 — uses single-counter logic из 31-1, **независим** от 31-2
+- Story 31-3 — uses single-counter logic из 31-1, **независим** от 31-2 и 31-4
+- Story 31-4 — uses `RecoveryAttempts` из 31-1 для выбора tier модели; **рекомендуется** merge после 31-2 для синергии секций промпта
 
-**Параллельность:** 31-2 и 31-3 могут идти параллельно после 31-1 merge.
+**Параллельность:** 31-2, 31-3 и 31-4 могут идти параллельно после 31-1 merge. Если 31-2 и 31-4 в одном спринте — последний merger ответственен за корректную композицию условных секций промпта.
 
 ---
 
@@ -545,15 +677,16 @@ Story 31-3 (STUCK symmetric)         ─────┘
 
 ## Summary
 
-3 stories, ~150-200 строк production-кода + ~350-450 строк тестов:
+4 stories, ~180-240 строк production-кода + ~500-650 строк тестов:
 
 | Story | Scope | Dependencies | Estimate |
 |---|---|---|---|
 | **31-1** | reset flag + counters + economic guard | — | ~1.5ч |
 | **31-2** | rich factual context + Diagnostic Heuristics + ANALYSIS field | 31-1 | ~2ч |
 | **31-3** | STUCK path symmetric (extract helper) | 31-1 | ~2ч |
+| **31-4** | model escalation (Haiku → Sonnet → Opus) | 31-1 | ~1.5ч |
 
-**Total:** ~5-6 часов работы команды.
+**Total:** ~7 часов работы команды.
 
 **После Эпика 31** ralph сам разберётся с задачей `app.ts`:
 1. Перезапуск ralph

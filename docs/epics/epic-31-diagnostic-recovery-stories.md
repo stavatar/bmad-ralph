@@ -1,6 +1,6 @@
 # Epic 31 — Diagnostic Memory & Re-invocation
 
-**Status:** drafted (v3.0 — переход от прескриптивных правил к фактическому контексту + diagnostic heuristics)
+**Status:** drafted (v3.1 — фактический контекст + diagnostic heuristics + эскалация модели диагностики)
 **Author:** Степан
 **Date:** 2026-04-27
 **Priority:** HIGH
@@ -29,8 +29,9 @@
 | FR1 | 31-1 | HIGH | Reset diagnostic flag + recovery counter + economic convergence guard |
 | FR2 | 31-2 | HIGH | Rich factual context (escalation history + recent commits) + Diagnostic Heuristics + ANALYSIS field — без mandatory progression rules |
 | FR3 | 31-3 | HIGH | STUCK path symmetric coverage (extract `runDiagnosticAndRoute` helper) |
+| FR4 | 31-4 | MEDIUM | Эскалация модели диагностики при повторных попытках (Haiku → Sonnet → Opus) |
 
-**Tech-spec source:** `docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md` (Final v3.0).
+**Tech-spec source:** `docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md` (Final v3.1).
 
 ---
 
@@ -41,8 +42,8 @@
 - `runner/escalation.go` — `TaskEscalation` struct, `handleExhausted`, `handleStuck`, `DiagnosticParams`, `RunDiagnostic`
 - `runner/prompts/diagnostic.md` — промпт диагностики (полная переделка: Diagnostic Heuristics вместо Decision Rubric, ANALYSIS field, Anti-pattern section)
 - `runner/git.go` — новый метод `Git.LogForTask(ctx, taskHash, n) ([]string, error)`
-- `config/config.go` — новый `MaxRecoveryAttempts int` field + Default constant + Validate
-- `config/defaults.yaml` — новый key
+- `config/config.go` — новые поля: `MaxRecoveryAttempts int` (31-1), `DiagnosticModelEscalation []string` (31-4) + Default constants + Validate
+- `config/defaults.yaml` — новые keys: `max_recovery_attempts: 3`, `diagnostic_model_escalation: [claude-sonnet-4-6, claude-opus-4-7]`
 
 **Существующие инварианты (НЕ ломать):**
 - AC-D5.1: «unlimited regens per epic per run» (epic-level) — наш scope task-level, не конфликтует
@@ -66,14 +67,18 @@
 
 ```
 Level 0 (foundation):
-  31-1 (counter + reset)  ←── independent, прокидывает поля для 31-2 и 31-3
+  31-1 (counter + reset)  ←── independent, прокидывает поля для 31-2/31-3/31-4
 
-Level 1 (extensions):
+Level 1 (extensions, параллельно):
   31-2 (rich context + heuristics)  ←── depends on 31-1 (uses LastDiagnosticVerdict + RecoveryAttempts)
-  31-3 (STUCK symmetric)            ←── depends on 31-1 (uses RecoveryAttempts), independent of 31-2
+  31-3 (STUCK symmetric)            ←── depends on 31-1 (uses RecoveryAttempts)
+  31-4 (model escalation)           ←── depends on 31-1 (uses RecoveryAttempts для выбора tier)
+
+Level 2 (integration, если 31-2 и 31-4 идут вместе):
+  31-2 + 31-4 — добавляют условную секцию `## Diagnostic Tier` в промпт когда escalated
 ```
 
-Stories 31-2 и 31-3 могут реализовываться параллельно после 31-1 merge.
+Stories 31-2, 31-3 и 31-4 могут реализовываться параллельно после 31-1 merge. Если 31-2 и 31-4 в одном спринте — последний merger добавляет условную секцию `## Diagnostic Tier` в `prompts/diagnostic.md`.
 
 **Параллельность с другими эпиками:** Эпик 31 не пересекается с Эпиками 28-30 по ключевым файлам, может идти после их merge'а.
 
@@ -407,6 +412,149 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 
 ---
 
+### Story 31-4: Diagnostic Model Escalation (Haiku → Sonnet → Opus)
+
+**Status:** drafted
+**Severity:** MEDIUM
+**Estimate:** ~1.5 часа
+**Dependencies:** Story 31-1 (uses `RecoveryAttempts` для выбора tier модели); рекомендуется merge после 31-2 (для синергии с расширенным контекстом)
+
+#### User Story
+
+As a Ralph user where Haiku correctly receives rich factual context (Story 31-2) but its causal analysis still misses the root cause due to limited reasoning depth,
+I want each subsequent diagnostic call (`RecoveryAttempts >= 1`) to escalate to a stronger model (Sonnet → Opus) along the recovery loop,
+And I want the prompt to be aware of its escalation tier (so the stronger model can critically re-examine prior verdicts instead of anchoring),
+So that complex architectural problems get progressively more intelligence applied to them — without paying Opus prices for the typical 1-shot resolution.
+
+#### Acceptance Criteria
+
+**AC-1:** Новое поле в `config.Config`:
+```go
+DiagnosticModelEscalation []string `yaml:"diagnostic_model_escalation"`
+```
+
+Default из `defaults.yaml`:
+```yaml
+diagnostic_model_escalation:
+  - claude-sonnet-4-6   # 2-я попытка (RecoveryAttempts=1)
+  - claude-opus-4-7     # 3-я попытка (RecoveryAttempts=2)
+```
+
+**AC-2:** Validate range: `len(DiagnosticModelEscalation) <= MaxRecoveryAttempts` (массив не длиннее бюджета). Каждая строка непустая. Пустой массив — валидно (escalation отключена → backward compat).
+
+**AC-3:** Новый helper `(cfg *Config) DiagnosticModelForAttempt(attempt int) string` в `config/config.go`:
+```go
+func (cfg *Config) DiagnosticModelForAttempt(attempt int) string {
+    idx := attempt - 1  // attempt=0 → base model, attempt=1 → escalation[0]
+    if idx >= 0 && idx < len(cfg.DiagnosticModelEscalation) {
+        return cfg.DiagnosticModelEscalation[idx]
+    }
+    return cfg.DiagnosticModel
+}
+```
+
+**AC-4:** `RunDiagnostic` (или `runDiagnosticAndRoute` из 31-3) выбирает модель через `cfg.DiagnosticModelForAttempt(taskEsc.RecoveryAttempts)` и передаёт её в `session.Execute` через `--model` флаг.
+
+**AC-5:** Логируется факт эскалации: при `RecoveryAttempts >= 1` лог содержит `[diagnostic] tier=escalated attempt=N model=<NAME>`.
+
+**AC-6:** Новые поля в `DiagnosticParams` (для рендеринга `## Diagnostic Tier` секции в промпте):
+```go
+IsEscalatedTier  bool    // true если RecoveryAttempts >= 1
+ModelName        string  // имя текущей модели (e.g. "claude-sonnet-4-6")
+PreviousModel    string  // имя предыдущей модели (e.g. "claude-haiku-4-5")
+```
+
+**AC-7:** `prompts/diagnostic.md` содержит условную секцию (рендерится только при `IsEscalatedTier=true`):
+```markdown
+{{- if .IsEscalatedTier }}
+
+## Diagnostic Tier
+
+This is an **escalated diagnostic** ({{.ModelName}}) — previous diagnostic
+on {{.PreviousModel}} chose `{{.LastVerdict}}` and that did not resolve the
+issue.
+
+Apply your stronger reasoning capabilities to **critically re-examine** the
+prior analysis. Don't anchor on the previous verdict — verify whether the
+diagnosis was correct or whether a different root-cause level needs to be
+addressed.
+
+The factual context (verify_output, escalation_history, recent_commits) is
+the same data the prior model received. Your edge here is **deeper causal
+reasoning**, not new information.
+{{- end }}
+```
+
+**AC-8:** Backward compat — если `DiagnosticModelEscalation: []` (пустой массив), `DiagnosticModelForAttempt` возвращает `cfg.DiagnosticModel` для любого attempt'а; `IsEscalatedTier=false` всегда; секция `## Diagnostic Tier` не рендерится.
+
+**AC-9:** `TestConfig_DiagnosticModelForAttempt_Table` — табличный тест:
+- `attempt=0, escalation=[s, o]` → `DiagnosticModel` (base, e.g. "claude-haiku-4-5")
+- `attempt=1, escalation=[s, o]` → `"claude-sonnet-4-6"`
+- `attempt=2, escalation=[s, o]` → `"claude-opus-4-7"`
+- `attempt=3, escalation=[s, o]` → `DiagnosticModel` (за пределами массива → fallback на base)
+- `attempt=1, escalation=[]` → `DiagnosticModel` (пустой массив → fallback)
+- `attempt=-1, escalation=[s, o]` → `DiagnosticModel` (защита от отрицательных)
+
+**AC-10:** `TestConfig_Validate_DiagnosticModelEscalation` — табличный:
+- empty array — valid
+- 1 element — valid
+- 3 elements (= MaxRecoveryAttempts) — valid
+- 4 elements (> MaxRecoveryAttempts=3) — invalid
+- empty string в array — invalid
+
+**AC-11:** `TestRunDiagnostic_FirstAttempt_UsesBaseModel` — `taskEsc.RecoveryAttempts=0` → session.Execute получает `--model claude-haiku-4-5` (через `ReadInvocationArgs` mock check).
+
+**AC-12:** `TestRunDiagnostic_SecondAttempt_UsesSonnet` — `taskEsc.RecoveryAttempts=1` → session.Execute получает `--model claude-sonnet-4-6`.
+
+**AC-13:** `TestRunDiagnostic_ThirdAttempt_UsesOpus` — `taskEsc.RecoveryAttempts=2` → session.Execute получает `--model claude-opus-4-7`.
+
+**AC-14:** `TestPrompt_Diagnostic_TierSection_FirstAttempt_Absent` — `IsEscalatedTier=false` → секция `## Diagnostic Tier` отсутствует в rendered prompt.
+
+**AC-15:** `TestPrompt_Diagnostic_TierSection_EscalatedAttempt_Present` — `IsEscalatedTier=true`, `ModelName="claude-sonnet-4-6"`, `PreviousModel="claude-haiku-4-5"` → секция присутствует с правильными substitutions, содержит фразу `critically re-examine` и `Don't anchor`.
+
+**AC-16:** `TestRunDiagnostic_EmptyEscalation_BackwardCompat` — `DiagnosticModelEscalation=[]`, `taskEsc.RecoveryAttempts=2` → используется `cfg.DiagnosticModel`, `IsEscalatedTier=false`.
+
+**AC-17:** Логирование — `TestRunDiagnostic_EscalationLogged` — при `RecoveryAttempts >= 1` лог содержит `tier=escalated`.
+
+**AC-18:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
+
+#### Tasks / Subtasks
+
+- [ ] **T1:** Добавить `DiagnosticModelEscalation []string` в `config.Config` + Validate.
+- [ ] **T2:** `defaults.yaml` — новый key с `[claude-sonnet-4-6, claude-opus-4-7]`.
+- [ ] **T3:** Реализовать `DiagnosticModelForAttempt` helper в `config/config.go`.
+- [ ] **T4:** Расширить `DiagnosticParams` тремя полями (`IsEscalatedTier`, `ModelName`, `PreviousModel`).
+- [ ] **T5:** В `RunDiagnostic` (или helper'е из 31-3) — populate'ить эти поля + передавать model в session.Execute через `--model`.
+- [ ] **T6:** Добавить условную секцию `## Diagnostic Tier` в `prompts/diagnostic.md` (через `{{- if .IsEscalatedTier }}`).
+- [ ] **T7:** Логирование факта эскалации.
+- [ ] **T8:** Тесты AC-9..AC-17 (~9 unit тестов + 1 integration через mock session).
+- [ ] **T9:** `go build/vet/test` зелёные.
+
+#### Dev Notes
+
+**Production code change:** ~30-40 строк Go (config field + helper + DiagnosticParams expansion + RunDiagnostic model selection). ~15 строк markdown в `diagnostic.md` (условная секция).
+**Tests:** ~150-200 строк (9 unit тестов + integration).
+
+**Стоимостный анализ recovery loop:**
+
+| Attempt | Модель | Цена за вызов (orientation) | Накопленная цена |
+|---|---|---|---|
+| 0 (Haiku) | claude-haiku-4-5 | ~$0.005 | $0.005 |
+| 1 (Sonnet) | claude-sonnet-4-6 | ~$0.05 | $0.055 |
+| 2 (Opus) | claude-opus-4-7 | ~$0.50 | $0.555 |
+
+Worst case за 3 попытки восстановления: ~$0.55 на задачу. Без эскалации (3× Haiku): $0.015. Дельта $0.54 на сложную задачу — приемлемо для autonomous run. Большинство задач разрешается с 1-й попытки → typical cost остаётся $0.005.
+
+**Синергия с Story 31-2:** 31-2 даёт богатый фактический контекст (`EscalationHistory`, `RecentCommits`); 31-4 применяет к этому контексту прогрессивно более глубокое рассуждение. **Контекст одинаковый, рассуждение разное** — ключевая фраза в `## Diagnostic Tier` промпте: «Your edge here is deeper causal reasoning, not new information».
+
+**Anti-anchoring instruction:** прямое указание «Don't anchor on the previous verdict» нужно потому что более мощные модели имеют тенденцию соглашаться с предыдущим рассуждением если оно выглядит разумно. Без явного приглашения пересмотреть, Sonnet/Opus могут просто подтвердить вердикт Haiku и потратить токены впустую.
+
+**Расширяемость:** массив `DiagnosticModelEscalation` позволяет конфигурировать любую эскалационную цепочку (включая «всегда Opus» = `[claude-opus-4-7, claude-opus-4-7]` или «никакой эскалации» = `[]`). Backward compat через пустой массив.
+
+**Интеграция с 31-2 промптом:** `## Diagnostic Tier` секция размещается **перед** `## Diagnostic Heuristics` в промпте — задаёт контекст mindset'а до того как модель приступит к heuristic-анализу. Если 31-2 и 31-4 идут параллельно — последний merger ответственен за корректную композицию секций (порядок: Tier → Previous Recovery → Escalation History → Recent Commits → Diagnostic Heuristics → Anti-pattern → Output Format).
+
+---
+
 ## Order of Implementation
 
 **Phase 1 (Level 0):** Story 31-1 — independent foundation, ~1.5h
@@ -414,8 +562,11 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 **Phase 2 (Level 1, параллельно):**
 - Story 31-2 (rich context + heuristics) — ~2h
 - Story 31-3 (STUCK symmetric) — ~2h
+- Story 31-4 (model escalation) — ~1.5h
 
-**Total estimate:** ~5-6 часов работы команды.
+**Total estimate:** ~7 часов работы команды.
+
+**Рекомендация по порядку merge:** 31-1 → 31-2 → 31-3 → 31-4 (последняя merger 31-4 синхронизирует свою секцию `## Diagnostic Tier` с расширенным промптом из 31-2). Если параллельно — 31-4 разработчику нужно будет сделать rebase на 31-2 для финальной композиции промпта.
 
 ---
 
@@ -431,6 +582,7 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 | Отсутствие требования причинного анализа в формате ответа | ✅ Story 31-2 (ANALYSIS field) |
 | STUCK path не имеет диагностики и сходимости | ✅ Story 31-3 |
 | Convergence guarantee для recovery loop | ✅ Story 31-1 (MaxRecoveryAttempts=3 economic bound) |
+| Haiku не справляется с глубоким архитектурным анализом даже при богатом контексте | ✅ Story 31-4 (эскалация Sonnet → Opus при повторных попытках) |
 
 После merge всех 3 stories → перезапуск ralph на codeLearnPlatform → застрявшая задача `app.ts` разрешается автоматически (Haiku через causal analysis над расширенным контекстом + таблицу уровней корневой проблемы определит что функционал уже реализован в `import.routes.ts` → plan-level issue → `epic_regen`).
 
@@ -440,13 +592,16 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 
 После закрытия Эпика 31 ралф'у достаточно следующего пути для разрешения архитектурного конфликта:
 
-1. **Первое исчерпание** (10 attempts) → диагностика **с богатым фактическим контекстом** (verify_output, learnings, file_tree, escalation_history, recent_commits) → Haiku применяет diagnostic heuristics: `ANALYSIS:` идентифицирует уровень корневой проблемы (план эпика — функционал уже реализован в другом файле) → `ACTION: epic_regen`
+1. **Первое исчерпание** (10 attempts) → диагностика **на Haiku с богатым фактическим контекстом** (verify_output, learnings, file_tree, escalation_history, recent_commits) → Haiku применяет diagnostic heuristics: `ANALYSIS:` идентифицирует уровень корневой проблемы (план эпика — функционал уже реализован в другом файле) → `ACTION: epic_regen`
 2. `handleEpicRegen` перегенерирует план эпика с учётом существующего `import.routes.ts:20` → новые задачи без дублирования
-3. Если конфликт повторится — второе исчерпание → диагностика **с фактической памятью** видит previous=`epic_regen`, RecoveryAttempts=1, EscalationHistory, новые RecentCommits → Haiku **сама** решает: повторить `epic_regen` если есть прогресс, переключиться на `decompose` если ничего не изменилось, или повторить `rewrite` если изменилось но плохо — её judgement, не предписание промпта
-4. Если за 3 попытки не разрешилось → `MaxRecoveryAttempts=3` triggers `escalationHalt` → emergency gate → human review с конкретным контекстом
+3. Если конфликт повторится — второе исчерпание → диагностика **на Sonnet** (Story 31-4 эскалация) **с фактической памятью** видит previous=`epic_regen`, RecoveryAttempts=1, EscalationHistory, новые RecentCommits + промпт явно просит **критически пересмотреть** прежний вердикт → Sonnet **сама** решает: повторить `epic_regen` если есть прогресс, переключиться на `decompose` если ничего не изменилось, или повторить `rewrite` если изменилось но плохо
+4. Если третья попытка нужна — диагностика **на Opus** с тем же контекстом + ещё одной escalation_step в истории → максимально глубокое рассуждение
+5. Если за 3 попытки не разрешилось → `MaxRecoveryAttempts=3` triggers `escalationHalt` → emergency gate → human review с конкретным контекстом
 
-**Wall time worst case:** ~80 минут per задача. Acceptable для autonomous run.
+**Wall time worst case:** ~80 минут per задача (Opus медленнее, но recovery-частота низкая). Acceptable для autonomous run.
 
-**No mandatory rules**, **no keyword matching**, **no rigid progression** — Haiku принимает решения через causal analysis над фактами в рамках economic budget.
+**Cost worst case:** ~$0.55 per задача за 3 диагностики (Haiku $0.005 + Sonnet $0.05 + Opus $0.5). Typical case (1 попытка): $0.005.
+
+**No mandatory rules**, **no keyword matching**, **no rigid progression** — модель (Haiku/Sonnet/Opus) принимает решения через causal analysis над фактами в рамках economic budget. Прогрессивная эскалация интеллекта применяется к **тому же** фактическому контексту.
 
 **No manual fixes** в codeLearnPlatform — соответствует `feedback_no_manual_fixes` memory rule.
