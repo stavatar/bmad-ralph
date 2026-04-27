@@ -120,6 +120,12 @@ type EscalationStep struct {
 	Result   string `json:"result"`
 }
 
+// CurrentEscalationStateVersion is the current version of TaskEscalation
+// JSON-encoding (Story 31-1). State files written by pre-v3.2 ralph code do
+// not have a `state_version` field — JSON unmarshal yields zero, which
+// LoadEscalationState detects as the migration trigger.
+const CurrentEscalationStateVersion = 1
+
 // ErrEnvFixLimit is returned when the env-fix count limit (2) is exceeded for a task.
 var ErrEnvFixLimit = errors.New("env fix limit reached")
 
@@ -127,6 +133,12 @@ var ErrEnvFixLimit = errors.New("env fix limit reached")
 // Created fresh at the start of each task, mutated during execution, removed on task completion.
 // Persisted to .ralph/escalation-state.json after each handler for crash recovery (Story 25.5).
 // On restart, LoadEscalationState restores fields (WasRewritten, ErrorInjectionRetries, etc.).
+//
+// Story 31-1 (Epic 31) added StateVersion (migration sentinel) and three recovery-memory
+// fields (RecoveryAttempts, LastDiagnosticVerdict, LastDiagnosticReason). RecoveryAttempts
+// is incremented by applyRecoveryReset after each escalationRewrite/escalationEpicRegen
+// returned by handle*-functions; handleExhausted halts on RecoveryAttempts >=
+// cfg.MaxRecoveryAttempts (economic-budget convergence guarantee).
 type TaskEscalation struct {
 	ErrorInjectionRetries   int              `json:"error_injection_retries"`
 	WasRewritten            bool             `json:"was_rewritten"`
@@ -134,6 +146,10 @@ type TaskEscalation struct {
 	DiagnosticContinueCount int              `json:"diagnostic_continue_count"`
 	EnvFixCount             int              `json:"env_fix_count"`
 	EnvFixStashRef          string           `json:"env_fix_stash_ref,omitempty"` // Story 29-4 (E-1b): stash ref ("stash@{0}") set by envRecovery before fix-task; consumed by StashPop on the next iteration of the original task. Persisted because the value must survive the fix-task iteration in between (a separate taskEsc) and crash recovery is best-effort: on restart, if the stash no longer exists (manual `git stash drop` or auto-cleanup), StashPop is a no-op-with-error and we continue gracefully.
+	StateVersion            int              `json:"state_version"`             // Story 31-1: migration sentinel; 0 = pre-v3.2 (LoadEscalationState resets DiagnosticDone), 1 = v3.2+ (CurrentEscalationStateVersion). persistEscalation always sets to CurrentEscalationStateVersion before write.
+	RecoveryAttempts        int              `json:"recovery_attempts"`         // Story 31-1: total recovery actions per task (incremented by applyRecoveryReset on escalationRewrite/escalationEpicRegen). handleExhausted halts at >= cfg.MaxRecoveryAttempts.
+	LastDiagnosticVerdict   string           `json:"last_diagnostic_verdict"`   // Story 31-1: last verdict chosen by RunDiagnostic ("rewrite" | "epic_regen" | "decompose" | ""); fact for next diagnostic call's Previous Recovery section (Story 31-2 reads).
+	LastDiagnosticReason    string           `json:"last_diagnostic_reason"`    // Story 31-1: rationale for the last verdict, for diagnostic memory (Story 31-2 reads).
 	BlockerReason           string           `json:"-"`
 	OriginalTaskBackup      string           `json:"-"`
 	CurrentTaskText         string           `json:"-"` // current task text for RewriteParams (set when task starts)
@@ -535,6 +551,43 @@ func (r *Runner) retryEscalationCall(ctx context.Context, stepName string, fn fu
 	return err
 }
 
+// applyRecoveryReset records a successful diagnostic-driven recovery action and
+// prepares the task for the next exhaustion cycle (Story 31-1 / Epic 31).
+//
+// Mutates taskEsc:
+//   - DiagnosticDone = false (next exhaustion re-triggers RunDiagnostic with
+//     factual memory of this verdict)
+//   - RecoveryAttempts++ (economic-budget counter; handleExhausted halts when
+//     RecoveryAttempts >= cfg.MaxRecoveryAttempts)
+//   - LastDiagnosticVerdict = verdict ("rewrite" | "epic_regen")
+//   - LastDiagnosticReason  = reason
+//
+// Then persists the state via persistEscalation (best-effort).
+//
+// taskText is taken as a parameter and NOT read from taskEsc.CurrentTaskText —
+// CurrentTaskText is `json:"-"` and is lost after crash recovery. Every Execute
+// loop callsite has taskText in scope.
+//
+// Called from FOUR Execute-loop callsites (all four handle*-functions that can
+// return escalationRewrite/escalationEpicRegen):
+//
+//	EXHAUSTED       (runner.go ~line 2212)
+//	HIGH_FILL_PCT   (runner.go ~line 2539)
+//	FILTER_TO_ZERO  (runner.go ~line 2919)
+//	SPINNING        (runner.go ~line 3038)
+//
+// Does NOT increment for escalationRetry/escalationContinue (the task context
+// did not change) or escalationDecompose (the parent task is replaced by
+// subtasks via InsertSubtasks; convergence for decomposition is bounded by
+// MaxDecomposeDepth, not MaxRecoveryAttempts).
+func (r *Runner) applyRecoveryReset(taskEsc *TaskEscalation, taskText, verdict, reason string) {
+	taskEsc.DiagnosticDone = false
+	taskEsc.RecoveryAttempts++
+	taskEsc.LastDiagnosticVerdict = verdict
+	taskEsc.LastDiagnosticReason = reason
+	r.persistEscalation(TaskHash(taskText), taskEsc)
+}
+
 // handleExhausted processes a task that exhausted all execute attempts (Step 0).
 // Calls RunDiagnostic to determine recovery action, then routes per the 6-verdict
 // rubric introduced in D.3 (AC-D3.1):
@@ -549,8 +602,26 @@ func (r *Runner) retryEscalationCall(ctx context.Context, stepName string, fn fu
 // On RunDiagnostic error, M-1 limit exceeded, or unknown verdict: fall back to
 // handleDecompose (AC-D3.3: decompose is the only action with a convergence
 // guarantee, same default as RunDiagnostic's unparseable branch and handleSpinning).
+//
+// Story 31-1 (Epic 31) added an economic-budget guard at the top of the function:
+// if RecoveryAttempts >= cfg.MaxRecoveryAttempts the function returns escalationHalt
+// without invoking RunDiagnostic. This bounds total recovery actions per task
+// independent of which verdict Haiku chooses (Haiku is free to repeat verdicts
+// within the budget — convergence is enforced by the budget, not by progression rules).
 func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
 	log := r.logger()
+
+	// Story 31-1: economic-budget guard. Halts before invoking diagnostic when the
+	// total recovery actions reach cfg.MaxRecoveryAttempts. NOT a verdict-selection
+	// rule — a budget limit. Haiku remains free to choose any verdict (including
+	// repeating one) within the budget.
+	if r.Cfg.MaxRecoveryAttempts > 0 && taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
+		log.Warn("[escalation] max recovery attempts reached, halting for human review",
+			"attempts", fmt.Sprintf("%d", taskEsc.RecoveryAttempts),
+			"last_verdict", taskEsc.LastDiagnosticVerdict,
+		)
+		return escalationHalt, nil
+	}
 
 	// Gather context for diagnostic prompt.
 	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
@@ -585,6 +656,12 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 	}
 
 	log.Info("[escalation] diagnostic", "action", result.Action, "reason", result.Reason)
+
+	// Story 31-1 (Epic 31): record diagnostic reason on the escalation state so
+	// the Execute-loop callsite can pass it through to applyRecoveryReset for
+	// memory of the previous verdict (Story 31-2 will read this in subsequent
+	// diagnostic prompts). Stored before delegation so it survives the return path.
+	taskEsc.LastDiagnosticReason = result.Reason
 
 	switch result.Action {
 	case "continue":
@@ -645,6 +722,10 @@ func (r *Runner) handleSpinning(ctx context.Context, taskEsc *TaskEscalation) (e
 	}
 
 	log.Info("[escalation] spinning diagnostic", "action", diag.Action, "reason", diag.Reason)
+
+	// Story 31-1 (Epic 31): record diagnostic reason on the escalation state so
+	// the SPINNING callsite in Execute can pass it through applyRecoveryReset.
+	taskEsc.LastDiagnosticReason = diag.Reason
 
 	switch diag.Action {
 	case "continue":
@@ -707,6 +788,11 @@ func (r *Runner) handleFilterToZero(ctx context.Context, taskEsc *TaskEscalation
 	}
 
 	log.Info("[escalation] filter-to-zero diagnostic", "action", diag.Action, "reason", diag.Reason)
+
+	// Story 31-1 (Epic 31): record diagnostic reason on the escalation state so
+	// the FILTER_TO_ZERO / HIGH_FILL_PCT callsites in Execute can pass it through
+	// applyRecoveryReset.
+	taskEsc.LastDiagnosticReason = diag.Reason
 
 	switch diag.Action {
 	case "continue":
@@ -1755,6 +1841,17 @@ func SaveEscalationState(projectRoot string, state map[string]*TaskEscalation) e
 
 // LoadEscalationState loads persisted per-task escalation state from disk.
 // Returns empty map (not error) when file does not exist.
+//
+// Story 31-1 (Epic 31) migration: any TaskEscalation entry with StateVersion == 0
+// (i.e. either pre-v3.2 state.json that lacked the field, or v3.2+ state.json
+// pinned at zero — both yield zero after JSON unmarshal) is treated as pre-v3.2.
+// If DiagnosticDone is true on such an entry, the loader resets it to false so
+// in-flight tasks running on the upgraded binary can re-trigger the diagnostic
+// on the next exhaustion (pre-v3.2 set the flag once and never cleared it).
+// StateVersion is bumped to CurrentEscalationStateVersion. Migration writes a
+// note to stderr per task migrated. v3.2+ entries (StateVersion >= 1) pass
+// through unchanged — this protects legitimate "DiagnosticDone=true after
+// continue/retry verdict" states from being clobbered.
 func LoadEscalationState(projectRoot string) (map[string]*TaskEscalation, error) {
 	path := escalationStatePath(projectRoot)
 	data, err := os.ReadFile(path)
@@ -1773,6 +1870,21 @@ func LoadEscalationState(projectRoot string) (map[string]*TaskEscalation, error)
 	if sf.Tasks == nil {
 		return make(map[string]*TaskEscalation), nil
 	}
+
+	// Story 31-1: migrate pre-v3.2 entries.
+	for hash, te := range sf.Tasks {
+		if te == nil {
+			continue
+		}
+		if te.StateVersion == 0 {
+			if te.DiagnosticDone {
+				fmt.Fprintf(os.Stderr, "migrating pre-v3.2 state — resetting DiagnosticDone for task %s\n", hash)
+				te.DiagnosticDone = false
+			}
+			te.StateVersion = CurrentEscalationStateVersion
+		}
+	}
+
 	return sf.Tasks, nil
 }
 

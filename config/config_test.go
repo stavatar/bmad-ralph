@@ -2172,6 +2172,8 @@ func TestEscalationDefaults_Values(t *testing.T) {
 		{"DefaultVerifyOutputMax", DefaultVerifyOutputMax, 2000},
 		{"DefaultMaxDecomposeDepth", DefaultMaxDecomposeDepth, 3},
 		{"DefaultDecomposeBranchFactor", DefaultDecomposeBranchFactor, 4},
+		// Story 31-1 (Epic 31): economic-budget bound on diagnostic recovery actions per task.
+		{"DefaultMaxRecoveryAttempts", DefaultMaxRecoveryAttempts, 3},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2214,6 +2216,9 @@ func TestConfig_ApplyEscalationDefaults_ZeroValues(t *testing.T) {
 	if cfg.DecomposeBranchFactor != DefaultDecomposeBranchFactor {
 		t.Errorf("DecomposeBranchFactor = %d, want %d", cfg.DecomposeBranchFactor, DefaultDecomposeBranchFactor)
 	}
+	if cfg.MaxRecoveryAttempts != DefaultMaxRecoveryAttempts {
+		t.Errorf("MaxRecoveryAttempts = %d, want %d", cfg.MaxRecoveryAttempts, DefaultMaxRecoveryAttempts)
+	}
 }
 
 // TestConfig_ApplyEscalationDefaults_ExplicitValues verifies non-zero values are preserved (AC-3).
@@ -2228,6 +2233,7 @@ func TestConfig_ApplyEscalationDefaults_ExplicitValues(t *testing.T) {
 		VerifyCommand:         "go test ./...",
 		MaxDecomposeDepth:     5,
 		DecomposeBranchFactor: 2,
+		MaxRecoveryAttempts:   7,
 	}
 	applyEscalationDefaults(cfg)
 
@@ -2257,6 +2263,9 @@ func TestConfig_ApplyEscalationDefaults_ExplicitValues(t *testing.T) {
 	}
 	if cfg.DecomposeBranchFactor != 2 {
 		t.Errorf("DecomposeBranchFactor = %d, want 2 (preserved)", cfg.DecomposeBranchFactor)
+	}
+	if cfg.MaxRecoveryAttempts != 7 {
+		t.Errorf("MaxRecoveryAttempts = %d, want 7 (preserved)", cfg.MaxRecoveryAttempts)
 	}
 }
 
@@ -2330,6 +2339,67 @@ func TestConfig_Validate_DecomposeRange(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatal("want error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("err = %q, want contains %q", err.Error(), tc.wantErrSubstr)
+			}
+		})
+	}
+}
+
+// TestConfig_Defaults_MaxRecoveryAttempts verifies the default is 3 in a freshly
+// loaded config — covers Story 31-1 AC-18.
+func TestConfig_Defaults_MaxRecoveryAttempts(t *testing.T) {
+	cfg := defaultConfig()
+	applyEscalationDefaults(cfg)
+	if cfg.MaxRecoveryAttempts != DefaultMaxRecoveryAttempts {
+		t.Errorf("MaxRecoveryAttempts = %d, want %d (default)",
+			cfg.MaxRecoveryAttempts, DefaultMaxRecoveryAttempts)
+	}
+	if cfg.MaxRecoveryAttempts != 3 {
+		t.Errorf("DefaultMaxRecoveryAttempts numeric value = %d, want 3",
+			cfg.MaxRecoveryAttempts)
+	}
+}
+
+// TestConfig_Validate_MaxRecoveryAttemptsLimits verifies range validation for the
+// economic-budget bound on diagnostic recovery actions per task — covers Story
+// 31-1 AC-19. Zero is accepted as "not set" (applyEscalationDefaults will
+// substitute the default in Load); negative and > 10 values are rejected as
+// explicit user errors. Mirrors the MaxDecomposeDepth zero-as-default pattern.
+func TestConfig_Validate_MaxRecoveryAttemptsLimits(t *testing.T) {
+	baseCfg := func() *Config {
+		c := defaultConfig()
+		applyPlanDefaults(c)
+		applyEscalationDefaults(c)
+		return c
+	}
+
+	tests := []struct {
+		name          string
+		value         int
+		wantErrSubstr string
+	}{
+		{"negative -1 rejected", -1, "max_recovery_attempts must be in [1, 10]"},
+		{"zero accepted (deferred to applyEscalationDefaults)", 0, ""},
+		{"one accepted (lower boundary)", 1, ""},
+		{"three accepted (default)", 3, ""},
+		{"ten accepted (upper boundary)", 10, ""},
+		{"eleven rejected (above max)", 11, "max_recovery_attempts must be in [1, 10]"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg()
+			cfg.MaxRecoveryAttempts = tc.value
+			err := cfg.Validate()
+			if tc.wantErrSubstr == "" {
+				if err != nil {
+					t.Errorf("unexpected error for value=%d: %v", tc.value, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("want error for value=%d, got nil", tc.value)
 			}
 			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
 				t.Errorf("err = %q, want contains %q", err.Error(), tc.wantErrSubstr)

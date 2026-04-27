@@ -950,8 +950,17 @@ func (r *Runner) recordGateDecision(action string, waitMs int64, taskText string
 
 // persistEscalation saves the current TaskEscalation state for crash recovery (AC-6).
 // Best-effort: errors are logged but do not fail the run.
+//
+// Story 31-1 (Epic 31): always sets taskEsc.StateVersion = CurrentEscalationStateVersion
+// before save. This guarantees that any state.json written by v3.2+ ralph code
+// carries the version sentinel, and lets LoadEscalationState reliably distinguish
+// pre-v3.2 entries (StateVersion == 0) from legitimate v3.2+ states with
+// DiagnosticDone == true (e.g. after a verdict=continue/retry that did not reset
+// the flag). Without this bump, the migration heuristic would clobber legitimate
+// fresh-v3.2 states on every load.
 func (r *Runner) persistEscalation(taskHash string, taskEsc *TaskEscalation) {
 	log := r.logger()
+	taskEsc.StateVersion = CurrentEscalationStateVersion
 	stateMap, loadErr := LoadEscalationState(r.Cfg.ProjectRoot)
 	if loadErr != nil {
 		log.Warn("escalation state load for save failed", "error", loadErr.Error())
@@ -2214,6 +2223,12 @@ func (r *Runner) execute(ctx context.Context) error {
 									consecutiveNoCommit = 0
 									prevFindingsHash = ""
 									hallucCount = 0 // Story 27.2: reset P3 state
+									// Story 31-1 (Epic 31): record recovery action and reset DiagnosticDone
+									// for the next exhaustion. LastDiagnosticReason is empty here because
+									// handleExhausted has already mutated taskEsc internally; future stories
+									// will plumb the reason through. For 31-1 the verdict is sufficient
+									// for the economic-budget counter to advance.
+									r.applyRecoveryReset(&taskEsc, taskText, "rewrite", taskEsc.LastDiagnosticReason)
 									continue
 								case escalationEpicRegen:
 									// Epic regen overwrites sprint-tasks.md — reset counters for new tasks.
@@ -2221,6 +2236,7 @@ func (r *Runner) execute(ctx context.Context) error {
 									consecutiveNoCommit = 0
 									prevFindingsHash = ""
 									hallucCount = 0 // Story 27.2: reset P3 state
+									r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", taskEsc.LastDiagnosticReason)
 									continue
 								case escalationHalt:
 									if haltErr := r.handleHalt(ctx, &taskEsc); haltErr != nil {
@@ -2541,12 +2557,15 @@ func (r *Runner) execute(ctx context.Context) error {
 					consecutiveNoCommit = 0
 					prevFindingsHash = ""
 					hallucCount = 0
+					// Story 31-1 (Epic 31): record recovery action under economic budget.
+					r.applyRecoveryReset(&taskEsc, taskText, "rewrite", taskEsc.LastDiagnosticReason)
 					continue
 				case escalationEpicRegen:
 					reviewCycles = 0
 					consecutiveNoCommit = 0
 					prevFindingsHash = ""
 					hallucCount = 0
+					r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", taskEsc.LastDiagnosticReason)
 					continue
 				case escalationSkipFindings:
 					r.acceptAsClean(ctx, taskText, "HIGH_FILL_PCT", &taskEsc, log)
@@ -2921,12 +2940,15 @@ func (r *Runner) execute(ctx context.Context) error {
 						consecutiveNoCommit = 0
 						prevFindingsHash = ""
 						hallucCount = 0
+						// Story 31-1 (Epic 31): record recovery action under economic budget.
+						r.applyRecoveryReset(&taskEsc, taskText, "rewrite", taskEsc.LastDiagnosticReason)
 						continue
 					case escalationEpicRegen:
 						reviewCycles = 0
 						consecutiveNoCommit = 0
 						prevFindingsHash = ""
 						hallucCount = 0
+						r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", taskEsc.LastDiagnosticReason)
 						continue
 					case escalationSkipFindings:
 						// Smoke-test disagreed with reviewer — accept as clean (cf. handleSpinning case).
@@ -3042,7 +3064,9 @@ func (r *Runner) execute(ctx context.Context) error {
 					consecutiveNoCommit = 0
 					prevFindingsHash = ""
 					hallucCount = 0 // Story 27.2: reset P3 state
-					continue        // restart review cycle loop
+					// Story 31-1 (Epic 31): record recovery action under economic budget.
+					r.applyRecoveryReset(&taskEsc, taskText, "rewrite", taskEsc.LastDiagnosticReason)
+					continue // restart review cycle loop
 
 				case escalationEpicRegen:
 					// Epic regen overwrites sprint-tasks.md — reset counters to give new tasks a chance.
@@ -3050,7 +3074,8 @@ func (r *Runner) execute(ctx context.Context) error {
 					consecutiveNoCommit = 0
 					prevFindingsHash = ""
 					hallucCount = 0 // Story 27.2: reset P3 state
-					continue        // retry with regenerated tasks
+					r.applyRecoveryReset(&taskEsc, taskText, "epic_regen", taskEsc.LastDiagnosticReason)
+					continue // retry with regenerated tasks
 
 				case escalationRetry:
 					continue // retry current task

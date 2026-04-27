@@ -45,6 +45,7 @@ high_fill_pct_retry_limit: 1
 env_fallback_call_limit: 1
 max_decompose_depth: 3
 decompose_branch_factor: 4
+max_recovery_attempts: 3
 plan_validation_enabled: true
 plan_knowledge_bridge_enabled: true
 plan_interleaved: true

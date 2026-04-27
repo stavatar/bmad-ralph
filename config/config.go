@@ -102,6 +102,12 @@ type Config struct {
 	FindingsChunkSize     int     `yaml:"findings_chunk_size"`
 	MaxDecomposeDepth     int     `yaml:"max_decompose_depth"`
 	DecomposeBranchFactor int     `yaml:"decompose_branch_factor"`
+	// Story 31-1 (Epic 31): economic bound on diagnostic-driven recovery actions
+	// per task. Counter (TaskEscalation.RecoveryAttempts) increments after each
+	// escalationRewrite/escalationEpicRegen returned by handle*-functions.
+	// At RecoveryAttempts >= MaxRecoveryAttempts handleExhausted halts without
+	// invoking RunDiagnostic — convergence guarantee independent of verdict choice.
+	MaxRecoveryAttempts int `yaml:"max_recovery_attempts"` // default 3; range [1, 10]
 	LogDir                string  `yaml:"log_dir"`
 	StoriesDir            string  `yaml:"stories_dir"`
 	ProjectRoot           string  `yaml:"-"`
@@ -147,6 +153,10 @@ const (
 	// Recursive-decomposition defaults (Story D.1 / Epic: escalation-decomposition).
 	DefaultMaxDecomposeDepth     = 3
 	DefaultDecomposeBranchFactor = 4
+
+	// Story 31-1 (Epic 31): economic bound on diagnostic-driven recovery actions
+	// per task. After 3 actions handleExhausted halts independent of verdict choice.
+	DefaultMaxRecoveryAttempts = 3
 
 	// C-2 review-capitulation fix limits (Story 28.7). Untyped int literals
 	// (per code-quality-patterns: "Typed constant in untyped const block").
@@ -227,6 +237,9 @@ func applyEscalationDefaults(cfg *Config) {
 	}
 	if cfg.DecomposeBranchFactor == 0 {
 		cfg.DecomposeBranchFactor = DefaultDecomposeBranchFactor
+	}
+	if cfg.MaxRecoveryAttempts == 0 {
+		cfg.MaxRecoveryAttempts = DefaultMaxRecoveryAttempts
 	}
 }
 
@@ -483,6 +496,16 @@ func (c *Config) Validate() error {
 	}
 	if c.DecomposeBranchFactor < 0 || c.DecomposeBranchFactor > 5 {
 		return fmt.Errorf("config: validate: decompose_branch_factor must be in [0, 5], got %d", c.DecomposeBranchFactor)
+	}
+	// Story 31-1 (Epic 31): economic bound on diagnostic recovery actions per
+	// task. Allowed range [1, 10] (1 = diagnostic runs once and halts on first
+	// verdict requiring action; 10 = upper bound mirroring MaxIterations practical
+	// max). Zero is treated as "not set" and substituted by applyEscalationDefaults
+	// before Validate runs in production (Load); hand-built test Configs that
+	// leave the field at zero pass Validate (mirrors MaxDecomposeDepth pattern).
+	// Negative values and values above 10 are explicit user errors.
+	if c.MaxRecoveryAttempts < 0 || c.MaxRecoveryAttempts > 10 {
+		return fmt.Errorf("config: validate: max_recovery_attempts must be in [1, 10], got %d", c.MaxRecoveryAttempts)
 	}
 	return nil
 }

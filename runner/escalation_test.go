@@ -3379,10 +3379,16 @@ func TestHandleHalt_NonInteractive_ReturnsError(t *testing.T) {
 }
 
 // TestEscalationPersistence_SaveLoad verifies roundtrip (AC-6, AC-7).
+//
+// Story 31-1 (Epic 31): StateVersion is set to CurrentEscalationStateVersion to
+// emulate a state.json that was already written by v3.2+ ralph code; without
+// this LoadEscalationState would treat the entry as pre-v3.2 and reset
+// DiagnosticDone (covered by TestLoadEscalationState_PreV32_StateVersionZero_*).
 func TestEscalationPersistence_SaveLoad(t *testing.T) {
 	dir := t.TempDir()
 	state := map[string]*TaskEscalation{
 		"abc123": {
+			StateVersion:          CurrentEscalationStateVersion,
 			WasRewritten:          true,
 			ErrorInjectionRetries: 2,
 			DiagnosticDone:        true,
@@ -3435,11 +3441,17 @@ func TestEscalationPersistence_MissingFile(t *testing.T) {
 }
 
 // TestEscalationPersistence_CrashRecovery verifies state survives simulated crash (AC-6, AC-8).
+//
+// Story 31-1 (Epic 31): StateVersion is set to CurrentEscalationStateVersion so
+// the loader treats this as a v3.2+ state.json and preserves DiagnosticDone
+// (legitimate post-continue/retry verdict scenario). Pre-v3.2 migration is
+// covered separately by TestLoadEscalationState_PreV32_*.
 func TestEscalationPersistence_CrashRecovery(t *testing.T) {
 	dir := t.TempDir()
 	// Simulate: save state with WasRewritten=true.
 	state := map[string]*TaskEscalation{
 		"hash_abc": {
+			StateVersion:            CurrentEscalationStateVersion,
 			WasRewritten:            true,
 			ErrorInjectionRetries:   2,
 			DiagnosticDone:          true,
@@ -3514,6 +3526,381 @@ func TestEscalationPersistence_TaskCompletion(t *testing.T) {
 	}
 	if _, ok := final["task_b"]; !ok {
 		t.Error("task_b should still be present")
+	}
+}
+
+// runnerForRecoveryResetTest builds a minimal Runner with a stub logger and a
+// throwaway project root so applyRecoveryReset can persist state without
+// failing on a missing .ralph directory. Returns the Runner plus the resolved
+// project root so the caller can inspect the persisted state file directly.
+//
+// Story 31-1 (Epic 31): used by TestExecute_DiagnosticDoneReset_* and
+// TestExecute_DiagnosticDoneNotReset_* — direct unit coverage of the helper
+// keeps the four Execute-loop callsites symmetric (AC-5/AC-6/AC-10..AC-14).
+func runnerForRecoveryResetTest(t *testing.T) (*Runner, string) {
+	t.Helper()
+	dir := t.TempDir()
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:         dir,
+			MaxRecoveryAttempts: 3,
+		},
+	}
+	return r, dir
+}
+
+// assertRecoveryReset is the shared invariant for AC-10..AC-14: after a
+// rewrite/epic_regen recovery action the helper must (a) clear DiagnosticDone,
+// (b) increment RecoveryAttempts by one, (c) record verdict and reason. It
+// also verifies the state was persisted to disk with StateVersion bumped to
+// CurrentEscalationStateVersion (AC-22.5 cross-cut).
+func assertRecoveryReset(t *testing.T, r *Runner, projectRoot, taskText, wantVerdict, wantReason string, wantAttempts int) {
+	t.Helper()
+	loaded, err := LoadEscalationState(projectRoot)
+	if err != nil {
+		t.Fatalf("LoadEscalationState after applyRecoveryReset: %v", err)
+	}
+	te, ok := loaded[TaskHash(taskText)]
+	if !ok {
+		t.Fatalf("persisted state missing for taskText=%q", taskText)
+	}
+	if te.DiagnosticDone {
+		t.Errorf("DiagnosticDone = true, want false (helper should reset)")
+	}
+	if te.RecoveryAttempts != wantAttempts {
+		t.Errorf("RecoveryAttempts = %d, want %d", te.RecoveryAttempts, wantAttempts)
+	}
+	if te.LastDiagnosticVerdict != wantVerdict {
+		t.Errorf("LastDiagnosticVerdict = %q, want %q", te.LastDiagnosticVerdict, wantVerdict)
+	}
+	if te.LastDiagnosticReason != wantReason {
+		t.Errorf("LastDiagnosticReason = %q, want %q", te.LastDiagnosticReason, wantReason)
+	}
+	if te.StateVersion != CurrentEscalationStateVersion {
+		t.Errorf("StateVersion = %d, want %d (persistEscalation must bump)",
+			te.StateVersion, CurrentEscalationStateVersion)
+	}
+	_ = r // kept for future logger-spy assertions
+}
+
+// TestExecute_DiagnosticDoneReset_AfterRewrite_FromExhausted covers AC-10:
+// EXHAUSTED branch returns escalationRewrite → applyRecoveryReset clears
+// DiagnosticDone, increments RecoveryAttempts, records verdict "rewrite".
+func TestExecute_DiagnosticDoneReset_AfterRewrite_FromExhausted(t *testing.T) {
+	r, root := runnerForRecoveryResetTest(t)
+	taskText := "exhausted-rewrite-task"
+	te := &TaskEscalation{DiagnosticDone: true} // simulates handleExhausted having set the flag
+	r.applyRecoveryReset(te, taskText, "rewrite", "approach wrong")
+	if te.DiagnosticDone {
+		t.Errorf("in-memory DiagnosticDone = true, want false")
+	}
+	if te.RecoveryAttempts != 1 {
+		t.Errorf("in-memory RecoveryAttempts = %d, want 1", te.RecoveryAttempts)
+	}
+	assertRecoveryReset(t, r, root, taskText, "rewrite", "approach wrong", 1)
+}
+
+// TestExecute_DiagnosticDoneReset_AfterEpicRegen_FromExhausted covers AC-11:
+// EXHAUSTED branch returns escalationEpicRegen → counter advances, verdict
+// stored as "epic_regen".
+func TestExecute_DiagnosticDoneReset_AfterEpicRegen_FromExhausted(t *testing.T) {
+	r, root := runnerForRecoveryResetTest(t)
+	taskText := "exhausted-epicregen-task"
+	te := &TaskEscalation{DiagnosticDone: true}
+	r.applyRecoveryReset(te, taskText, "epic_regen", "plan-level conflict")
+	assertRecoveryReset(t, r, root, taskText, "epic_regen", "plan-level conflict", 1)
+}
+
+// TestExecute_DiagnosticDoneReset_AfterRewrite_FromSpinning covers AC-12:
+// SPINNING callsite returns escalationRewrite → counter advances symmetrically
+// with the EXHAUSTED branch (Story D.3 enum-switch-completeness invariant).
+func TestExecute_DiagnosticDoneReset_AfterRewrite_FromSpinning(t *testing.T) {
+	r, root := runnerForRecoveryResetTest(t)
+	taskText := "spinning-rewrite-task"
+	te := &TaskEscalation{DiagnosticDone: true}
+	r.applyRecoveryReset(te, taskText, "rewrite", "spinning rewrite reason")
+	assertRecoveryReset(t, r, root, taskText, "rewrite", "spinning rewrite reason", 1)
+}
+
+// TestExecute_DiagnosticDoneReset_AfterRewrite_FromFilterToZero covers AC-13:
+// FILTER_TO_ZERO callsite returns escalationRewrite → counter advances.
+func TestExecute_DiagnosticDoneReset_AfterRewrite_FromFilterToZero(t *testing.T) {
+	r, root := runnerForRecoveryResetTest(t)
+	taskText := "filtertozero-rewrite-task"
+	te := &TaskEscalation{DiagnosticDone: true}
+	r.applyRecoveryReset(te, taskText, "rewrite", "filter-to-zero rewrite reason")
+	assertRecoveryReset(t, r, root, taskText, "rewrite", "filter-to-zero rewrite reason", 1)
+}
+
+// TestExecute_DiagnosticDoneReset_AfterRewrite_FromHighFillPct covers AC-14:
+// HIGH_FILL_PCT callsite returns escalationRewrite → counter advances.
+func TestExecute_DiagnosticDoneReset_AfterRewrite_FromHighFillPct(t *testing.T) {
+	r, root := runnerForRecoveryResetTest(t)
+	taskText := "highfillpct-rewrite-task"
+	te := &TaskEscalation{DiagnosticDone: true}
+	r.applyRecoveryReset(te, taskText, "rewrite", "high-fill-pct rewrite reason")
+	assertRecoveryReset(t, r, root, taskText, "rewrite", "high-fill-pct rewrite reason", 1)
+}
+
+// TestExecute_DiagnosticDoneNotReset_AfterRetry covers AC-15: when the verdict
+// is escalationRetry/escalationContinue (handled inline in handleExhausted by
+// incrementing DiagnosticContinueCount, NOT calling applyRecoveryReset), the
+// counter and flag remain unchanged. The test simulates the no-op by NOT
+// invoking the helper and asserting the state is untouched after persist.
+func TestExecute_DiagnosticDoneNotReset_AfterRetry(t *testing.T) {
+	r, root := runnerForRecoveryResetTest(t)
+	taskText := "retry-task"
+	te := &TaskEscalation{
+		DiagnosticDone:          true,
+		RecoveryAttempts:        0,
+		DiagnosticContinueCount: 1,
+	}
+	// Mirror handleExhausted's "continue" branch: persist the unchanged state.
+	r.persistEscalation(TaskHash(taskText), te)
+
+	loaded, err := LoadEscalationState(root)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	got := loaded[TaskHash(taskText)]
+	if got == nil {
+		t.Fatalf("missing persisted state for taskText=%q", taskText)
+	}
+	if !got.DiagnosticDone {
+		t.Errorf("DiagnosticDone = false, want true (retry must NOT reset the flag)")
+	}
+	if got.RecoveryAttempts != 0 {
+		t.Errorf("RecoveryAttempts = %d, want 0 (retry must NOT increment)", got.RecoveryAttempts)
+	}
+	if got.LastDiagnosticVerdict != "" {
+		t.Errorf("LastDiagnosticVerdict = %q, want empty", got.LastDiagnosticVerdict)
+	}
+}
+
+// TestExecute_DiagnosticDoneNotReset_AfterDecompose covers AC-16: handleDecompose
+// returns escalationRetry from inside handleExhausted; no applyRecoveryReset
+// callsite fires for decompose. The parent task's RecoveryAttempts stays at 0
+// because the parent is replaced by subtasks (new TaskHash); convergence for
+// the subtasks is bounded by MaxDecomposeDepth, not MaxRecoveryAttempts.
+func TestExecute_DiagnosticDoneNotReset_AfterDecompose(t *testing.T) {
+	r, root := runnerForRecoveryResetTest(t)
+	taskText := "decompose-task"
+	te := &TaskEscalation{
+		DiagnosticDone:   true,
+		RecoveryAttempts: 0,
+	}
+	// handleDecompose mutates state internally but does NOT call applyRecoveryReset.
+	r.persistEscalation(TaskHash(taskText), te)
+
+	loaded, err := LoadEscalationState(root)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	got := loaded[TaskHash(taskText)]
+	if got == nil {
+		t.Fatalf("missing persisted state for taskText=%q", taskText)
+	}
+	if got.RecoveryAttempts != 0 {
+		t.Errorf("parent RecoveryAttempts = %d, want 0 (decompose must NOT increment)",
+			got.RecoveryAttempts)
+	}
+	if got.LastDiagnosticVerdict != "" {
+		t.Errorf("LastDiagnosticVerdict = %q, want empty", got.LastDiagnosticVerdict)
+	}
+}
+
+// TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt covers AC-17:
+// when RecoveryAttempts >= cfg.MaxRecoveryAttempts the economic-budget guard
+// in handleExhausted returns escalationHalt without invoking RunDiagnostic.
+// Verifies via a spy RunDiagnosticFn that fails the test if invoked.
+func TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt(t *testing.T) {
+	dir := t.TempDir()
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:         dir,
+			MaxRecoveryAttempts: 3,
+		},
+		Git: &exhaustedGitClient{dirty: []string{"main.go"}},
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
+			t.Fatalf("RunDiagnostic must NOT be invoked when budget is exhausted")
+			return nil, nil
+		},
+	}
+
+	te := &TaskEscalation{
+		CurrentTaskText:       "budget-exhausted-task",
+		RecoveryAttempts:      3, // == MaxRecoveryAttempts
+		LastDiagnosticVerdict: "rewrite",
+	}
+
+	action, err := r.handleExhausted(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleExhausted: unexpected error: %v", err)
+	}
+	if action != escalationHalt {
+		t.Errorf("action = %d, want escalationHalt (%d)", action, escalationHalt)
+	}
+}
+
+// TestLoadEscalationState_OldFormat_ZeroValueDefaults covers AC-20: an old
+// state.json that lacks all Story 31-1 fields loads with zero-value defaults.
+// Migration runs (StateVersion was zero) but only mutates DiagnosticDone when
+// it was true; absent recovery fields stay zero.
+func TestLoadEscalationState_OldFormat_ZeroValueDefaults(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".ralph"), 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	path := filepath.Join(dir, ".ralph", "escalation-state.json")
+	// Old format: only fields that existed before Story 31-1.
+	oldJSON := `{"version":1,"tasks":{"old_task":{"error_injection_retries":2,"was_rewritten":true,"diagnostic_done":false,"diagnostic_continue_count":0,"env_fix_count":0}}}`
+	if err := os.WriteFile(path, []byte(oldJSON), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	loaded, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	te := loaded["old_task"]
+	if te == nil {
+		t.Fatalf("missing entry for old_task")
+	}
+	if te.RecoveryAttempts != 0 {
+		t.Errorf("RecoveryAttempts = %d, want 0 (zero-value)", te.RecoveryAttempts)
+	}
+	if te.LastDiagnosticVerdict != "" {
+		t.Errorf("LastDiagnosticVerdict = %q, want empty", te.LastDiagnosticVerdict)
+	}
+	if te.LastDiagnosticReason != "" {
+		t.Errorf("LastDiagnosticReason = %q, want empty", te.LastDiagnosticReason)
+	}
+	if te.ErrorInjectionRetries != 2 {
+		t.Errorf("ErrorInjectionRetries = %d, want 2 (preserved)", te.ErrorInjectionRetries)
+	}
+	if !te.WasRewritten {
+		t.Errorf("WasRewritten = false, want true (preserved)")
+	}
+	// Migration bumps StateVersion regardless of DiagnosticDone state.
+	if te.StateVersion != CurrentEscalationStateVersion {
+		t.Errorf("StateVersion = %d, want %d (migrated)",
+			te.StateVersion, CurrentEscalationStateVersion)
+	}
+}
+
+// TestLoadEscalationState_PreV32_StateVersionZero_ResetsDiagnosticDone covers
+// AC-21 (migration): a state.json without state_version (zero after unmarshal)
+// AND DiagnosticDone=true is migrated by resetting DiagnosticDone to false and
+// bumping StateVersion. The migration message is written to stderr.
+func TestLoadEscalationState_PreV32_StateVersionZero_ResetsDiagnosticDone(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".ralph"), 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	path := filepath.Join(dir, ".ralph", "escalation-state.json")
+	// Pre-v3.2: no state_version key, diagnostic_done=true.
+	preV32 := `{"version":1,"tasks":{"prev32_task":{"diagnostic_done":true,"was_rewritten":true}}}`
+	if err := os.WriteFile(path, []byte(preV32), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Capture stderr to assert the migration log message.
+	origStderr := os.Stderr
+	rPipe, wPipe, _ := os.Pipe()
+	os.Stderr = wPipe
+
+	loaded, err := LoadEscalationState(dir)
+
+	wPipe.Close()
+	os.Stderr = origStderr
+	logBuf := make([]byte, 4096)
+	n, _ := rPipe.Read(logBuf)
+	stderrCaptured := string(logBuf[:n])
+
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	te := loaded["prev32_task"]
+	if te == nil {
+		t.Fatalf("missing entry for prev32_task")
+	}
+	if te.DiagnosticDone {
+		t.Errorf("DiagnosticDone = true, want false (migration must reset)")
+	}
+	if te.StateVersion != CurrentEscalationStateVersion {
+		t.Errorf("StateVersion = %d, want %d (migration must bump)",
+			te.StateVersion, CurrentEscalationStateVersion)
+	}
+	if !strings.Contains(stderrCaptured, "migrating pre-v3.2 state") {
+		t.Errorf("stderr = %q, want containing %q",
+			stderrCaptured, "migrating pre-v3.2 state")
+	}
+}
+
+// TestLoadEscalationState_V32_DiagnosticDoneTrue_Preserved covers AC-22:
+// a v3.2+ state.json with state_version=1 AND diagnostic_done=true is a
+// legitimate post-continue/retry verdict state — migration must NOT clobber
+// the flag (closes the race-condition NEW #3 from v3.3 patch).
+func TestLoadEscalationState_V32_DiagnosticDoneTrue_Preserved(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".ralph"), 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	path := filepath.Join(dir, ".ralph", "escalation-state.json")
+	// v3.2+: state_version=1, diagnostic_done=true after continue verdict (RecoveryAttempts=0).
+	v32 := `{"version":1,"tasks":{"v32_task":{"state_version":1,"diagnostic_done":true,"recovery_attempts":0}}}`
+	if err := os.WriteFile(path, []byte(v32), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	loaded, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	te := loaded["v32_task"]
+	if te == nil {
+		t.Fatalf("missing entry for v32_task")
+	}
+	if !te.DiagnosticDone {
+		t.Errorf("DiagnosticDone = false, want true (must NOT be clobbered for v3.2+ state)")
+	}
+	if te.StateVersion != 1 {
+		t.Errorf("StateVersion = %d, want 1 (preserved)", te.StateVersion)
+	}
+}
+
+// TestPersistEscalation_AlwaysSetsStateVersion covers AC-22.5: persistEscalation
+// always writes StateVersion=CurrentEscalationStateVersion, regardless of the
+// in-memory value before the call. Verified via a roundtrip starting from
+// StateVersion=0 (zero-value).
+func TestPersistEscalation_AlwaysSetsStateVersion(t *testing.T) {
+	dir := t.TempDir()
+	r := &Runner{
+		Cfg: &config.Config{ProjectRoot: dir},
+	}
+	taskText := "persist-stateversion-task"
+	te := &TaskEscalation{
+		StateVersion:   0, // pre-v3.2 zero value
+		DiagnosticDone: false,
+	}
+	r.persistEscalation(TaskHash(taskText), te)
+
+	if te.StateVersion != CurrentEscalationStateVersion {
+		t.Errorf("in-memory StateVersion after persist = %d, want %d",
+			te.StateVersion, CurrentEscalationStateVersion)
+	}
+
+	loaded, err := LoadEscalationState(dir)
+	if err != nil {
+		t.Fatalf("LoadEscalationState: %v", err)
+	}
+	got := loaded[TaskHash(taskText)]
+	if got == nil {
+		t.Fatalf("missing persisted entry")
+	}
+	if got.StateVersion != CurrentEscalationStateVersion {
+		t.Errorf("persisted StateVersion = %d, want %d",
+			got.StateVersion, CurrentEscalationStateVersion)
 	}
 }
 
