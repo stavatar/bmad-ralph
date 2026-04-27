@@ -335,7 +335,7 @@ func TestDiagnosticResult_ZeroValue(t *testing.T) {
 // TestRunVerifyCommand_EmptyCommand verifies no-op when VerifyCommand is empty (AC-6).
 func TestRunVerifyCommand_EmptyCommand(t *testing.T) {
 	cfg := &config.Config{VerifyCommand: ""}
-	output, err := RunVerifyCommand(context.Background(), cfg)
+	output, err := RunVerifyCommand(context.Background(), cfg, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -350,7 +350,7 @@ func TestRunVerifyCommand_Success(t *testing.T) {
 		VerifyCommand: "echo hello world",
 		ProjectRoot:   t.TempDir(),
 	}
-	output, err := RunVerifyCommand(context.Background(), cfg)
+	output, err := RunVerifyCommand(context.Background(), cfg, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -365,7 +365,7 @@ func TestRunVerifyCommand_CommandFails(t *testing.T) {
 		VerifyCommand: "echo failure output >&2; exit 1",
 		ProjectRoot:   t.TempDir(),
 	}
-	output, err := RunVerifyCommand(context.Background(), cfg)
+	output, err := RunVerifyCommand(context.Background(), cfg, nil)
 	if err != nil {
 		t.Fatalf("command failure should not return error when output exists, got: %v", err)
 	}
@@ -393,7 +393,7 @@ func TestRunVerifyCommand_Truncation(t *testing.T) {
 				VerifyCommand: fmt.Sprintf("printf '%%0*d' %d 0", tt.outputLen),
 				ProjectRoot:   t.TempDir(),
 			}
-			output, err := RunVerifyCommand(context.Background(), cfg)
+			output, err := RunVerifyCommand(context.Background(), cfg, nil)
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -423,7 +423,7 @@ func TestRunVerifyCommand_CommandNotFound(t *testing.T) {
 		VerifyCommand: "/nonexistent/command/that/does/not/exist",
 		ProjectRoot:   t.TempDir(),
 	}
-	output, err := RunVerifyCommand(context.Background(), cfg)
+	output, err := RunVerifyCommand(context.Background(), cfg, nil)
 	if err != nil {
 		t.Fatalf("sh -c wraps command errors, should not return exec error, got: %v", err)
 	}
@@ -438,7 +438,7 @@ func TestRunVerifyCommand_InvalidProjectRoot(t *testing.T) {
 		VerifyCommand: "echo test",
 		ProjectRoot:   "/nonexistent/directory/path",
 	}
-	_, err := RunVerifyCommand(context.Background(), cfg)
+	_, err := RunVerifyCommand(context.Background(), cfg, nil)
 	if err == nil {
 		t.Fatal("expected error for invalid project root")
 	}

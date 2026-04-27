@@ -15,6 +15,9 @@ import (
 type LogLevel string
 
 const (
+	// LogLevelDebug is used for verbose diagnostic events (e.g., stderr snippets
+	// from successful external commands). Story 32-0.
+	LogLevelDebug LogLevel = "DEBUG"
 	// LogLevelInfo is used for normal operational events.
 	LogLevelInfo LogLevel = "INFO "
 	// LogLevelWarn is used for recoverable conditions that need attention.
@@ -89,6 +92,13 @@ func (l *RunLogger) Close() error {
 		return fmt.Errorf("runner: log: close: %w", err)
 	}
 	return nil
+}
+
+// Debug logs a DEBUG-level message with optional key=value pairs.
+// Used for verbose diagnostics (e.g., stderr snippets from successful external
+// commands). Story 32-0.
+func (l *RunLogger) Debug(msg string, kvs ...string) {
+	l.write(LogLevelDebug, msg, kvs)
 }
 
 // Info logs an INFO-level message with optional key=value pairs.

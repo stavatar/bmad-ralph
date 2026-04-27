@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -46,6 +47,11 @@ var (
 
 // ExecGitClient implements GitClient (HealthCheck, HeadCommit, RestoreClean)
 // by shelling out to the git binary. Dir is set to config.ProjectRoot by the caller.
+//
+// Story 32-0: external git invocations use RunCommandCapture so that stderr is
+// preserved on failure and surfaced via WrapExecError; sentinel errors
+// (ErrDirtyTree / ErrDetachedHead / ErrMergeInProgress) remain detectable via
+// errors.Is because they are wrapped with %w on the sentinel itself.
 type ExecGitClient struct {
 	Dir string
 }
@@ -57,9 +63,9 @@ func (e *ExecGitClient) HealthCheck(ctx context.Context) error {
 	// Check for merge/rebase in progress (most specific — must precede dirty-tree check)
 	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--git-dir")
 	cmd.Dir = e.Dir
-	gitDirOut, err := cmd.Output()
+	gitDirOut, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return fmt.Errorf("runner: git health check: %w", err)
+		return WrapExecError("git health check", stderr, err)
 	}
 	gitDir := strings.TrimSpace(string(gitDirOut))
 	if !filepath.IsAbs(gitDir) {
@@ -77,23 +83,26 @@ func (e *ExecGitClient) HealthCheck(ctx context.Context) error {
 		}
 	}
 
-	// Check for detached HEAD
+	// Check for detached HEAD. cmd.Run() — only exit code is meaningful, but stderr
+	// is captured via RunCommandCapture so non-detached failures (permission,
+	// repo broken) surface real text instead of bare exit status.
 	cmd = exec.CommandContext(ctx, "git", "symbolic-ref", "-q", "HEAD")
 	cmd.Dir = e.Dir
-	if err := cmd.Run(); err != nil {
+	_, stderr, _, err = RunCommandCapture(ctx, cmd)
+	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			return fmt.Errorf("runner: git health check: %w", ErrDetachedHead)
 		}
-		return fmt.Errorf("runner: git health check: %w", err)
+		return WrapExecError("git health check", stderr, err)
 	}
 
 	// Check for dirty working tree
 	cmd = exec.CommandContext(ctx, "git", "status", "--porcelain")
 	cmd.Dir = e.Dir
-	output, err := cmd.Output()
+	output, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return fmt.Errorf("runner: git health check: %w", err)
+		return WrapExecError("git health check", stderr, err)
 	}
 	if len(strings.TrimSpace(string(output))) > 0 {
 		return fmt.Errorf("runner: git health check: %w", ErrDirtyTree)
@@ -106,9 +115,9 @@ func (e *ExecGitClient) HealthCheck(ctx context.Context) error {
 func (e *ExecGitClient) HeadCommit(ctx context.Context) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", "rev-parse", "HEAD")
 	cmd.Dir = e.Dir
-	output, err := cmd.Output()
+	output, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return "", fmt.Errorf("runner: git head commit: %w", err)
+		return "", WrapExecError("git head commit", stderr, err)
 	}
 	return strings.TrimSpace(string(output)), nil
 }
@@ -117,8 +126,9 @@ func (e *ExecGitClient) HeadCommit(ctx context.Context) (string, error) {
 func (e *ExecGitClient) RestoreClean(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "git", "checkout", "--", ".")
 	cmd.Dir = e.Dir
-	if _, err := cmd.Output(); err != nil {
-		return fmt.Errorf("runner: git restore clean: %w", err)
+	_, stderr, _, err := RunCommandCapture(ctx, cmd)
+	if err != nil {
+		return WrapExecError("git restore clean", stderr, err)
 	}
 	return nil
 }
@@ -136,9 +146,9 @@ func (c *ExecGitClient) DiffStats(ctx context.Context, before, after string) (*D
 
 	cmd := exec.CommandContext(ctx, "git", "diff", "--numstat", before, after)
 	cmd.Dir = c.Dir
-	out, err := cmd.Output()
+	out, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("runner: diff stats: %w", err)
+		return nil, WrapExecError("diff stats", stderr, err)
 	}
 
 	var stats DiffStats
@@ -183,9 +193,9 @@ func (c *ExecGitClient) DiffStats(ctx context.Context, before, after string) (*D
 func (e *ExecGitClient) DirtyFiles(ctx context.Context) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
 	cmd.Dir = e.Dir
-	output, err := cmd.Output()
+	output, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("runner: git dirty files: %w", err)
+		return nil, WrapExecError("git dirty files", stderr, err)
 	}
 	var dirty []string
 	for _, line := range strings.Split(string(output), "\n") {
@@ -210,14 +220,16 @@ func (e *ExecGitClient) DirtyFiles(ctx context.Context) ([]string, error) {
 func (e *ExecGitClient) AutoCommit(ctx context.Context, taskHash string) error {
 	addCmd := exec.CommandContext(ctx, "git", "add", "-u")
 	addCmd.Dir = e.Dir
-	if _, err := addCmd.Output(); err != nil {
-		return fmt.Errorf("runner: git auto-commit: add: %w", err)
+	_, stderr, _, err := RunCommandCapture(ctx, addCmd)
+	if err != nil {
+		return WrapExecError("git auto-commit: add", stderr, err)
 	}
 	msg := fmt.Sprintf("[task:%s] orphaned review fixes", taskHash)
 	commitCmd := exec.CommandContext(ctx, "git", "commit", "-m", msg)
 	commitCmd.Dir = e.Dir
-	if _, err := commitCmd.Output(); err != nil {
-		return fmt.Errorf("runner: git auto-commit: commit: %w", err)
+	_, stderr, _, err = RunCommandCapture(ctx, commitCmd)
+	if err != nil {
+		return WrapExecError("git auto-commit: commit", stderr, err)
 	}
 	return nil
 }
@@ -230,9 +242,9 @@ func (e *ExecGitClient) EnsureTaskMarker(ctx context.Context, taskHash string) e
 	// Get current commit message.
 	cmd := exec.CommandContext(ctx, "git", "log", "-1", "--format=%s")
 	cmd.Dir = e.Dir
-	out, err := cmd.Output()
+	out, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return fmt.Errorf("runner: ensure task marker: read message: %w", err)
+		return WrapExecError("ensure task marker: read message", stderr, err)
 	}
 	subject := strings.TrimSpace(string(out))
 	if strings.Contains(subject, marker) {
@@ -242,8 +254,9 @@ func (e *ExecGitClient) EnsureTaskMarker(ctx context.Context, taskHash string) e
 	newSubject := subject + " " + marker
 	amendCmd := exec.CommandContext(ctx, "git", "commit", "--amend", "-m", newSubject)
 	amendCmd.Dir = e.Dir
-	if _, err := amendCmd.Output(); err != nil {
-		return fmt.Errorf("runner: ensure task marker: amend: %w", err)
+	_, stderr, _, err = RunCommandCapture(ctx, amendCmd)
+	if err != nil {
+		return WrapExecError("ensure task marker: amend", stderr, err)
 	}
 	return nil
 }
@@ -257,9 +270,9 @@ func (e *ExecGitClient) LogOneline(ctx context.Context, n int) ([]string, error)
 	// Use NUL as per-commit separator so multi-line bodies stay in one element.
 	cmd := exec.CommandContext(ctx, "git", "log", "--format=%h %B%x00", fmt.Sprintf("-%d", n))
 	cmd.Dir = e.Dir
-	out, err := cmd.Output()
+	out, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("runner: git log oneline: %w", err)
+		return nil, WrapExecError("git log oneline", stderr, err)
 	}
 	if len(out) == 0 {
 		return nil, nil
@@ -298,9 +311,9 @@ func (e *ExecGitClient) LogForTask(ctx context.Context, taskHash string, n int) 
 		"--format=%s",
 	)
 	cmd.Dir = e.Dir
-	out, err := cmd.Output()
+	out, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("runner: git log for task %s: %w", taskHash, err)
+		return nil, WrapExecError(fmt.Sprintf("git log for task %s", taskHash), stderr, err)
 	}
 	output := strings.TrimSpace(string(out))
 	if output == "" {
@@ -324,12 +337,16 @@ func (e *ExecGitClient) LogForTask(ctx context.Context, taskHash string, n int) 
 // The --include-untracked flag ensures untracked files (e.g., new files Claude
 // just created) are also stashed — without this they would conflict with the
 // fix-task or remain in the worktree as garbage.
+//
+// Story 32-0: stderr from `git stash push` is captured via RunCommandCapture
+// and surfaced through WrapExecError so callers see the actual git message
+// (e.g., "pre-commit hook denied", "fatal: ...") instead of a bare "exit 1".
 func (e *ExecGitClient) Stash(ctx context.Context, message string) (string, error) {
 	statusCmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
 	statusCmd.Dir = e.Dir
-	out, err := statusCmd.Output()
+	out, stderr, _, err := RunCommandCapture(ctx, statusCmd)
 	if err != nil {
-		return "", fmt.Errorf("runner: git stash: status: %w", err)
+		return "", WrapExecError("git stash: status", stderr, err)
 	}
 	if len(strings.TrimSpace(string(out))) == 0 {
 		return "", nil // clean worktree — no-op
@@ -337,8 +354,9 @@ func (e *ExecGitClient) Stash(ctx context.Context, message string) (string, erro
 
 	pushCmd := exec.CommandContext(ctx, "git", "stash", "push", "-m", message, "--include-untracked")
 	pushCmd.Dir = e.Dir
-	if _, err := pushCmd.Output(); err != nil {
-		return "", fmt.Errorf("runner: git stash: push: %w", err)
+	_, stderr, _, err = RunCommandCapture(ctx, pushCmd)
+	if err != nil {
+		return "", WrapExecError("git stash: push", stderr, err)
 	}
 
 	// A fresh stash always sits at index 0 in the stash stack.
@@ -359,17 +377,26 @@ func (e *ExecGitClient) Stash(ctx context.Context, message string) (string, erro
 // Detection of merge conflict: `git stash pop` exits non-zero with stderr
 // containing "CONFLICT" or "Merge conflict" markers. Implementation detects
 // via CombinedOutput substring match — robust across git versions.
+//
+// Story 32-0: CombinedOutput is intentionally retained here (substring match
+// on combined stdout+stderr is the canonical detection pattern) — the
+// RunCommandCapture migration in this story does not change this method.
 func (e *ExecGitClient) StashPop(ctx context.Context, stashRef string) error {
 	if stashRef == "" {
 		return nil // no stash made, no-op
 	}
 	cmd := exec.CommandContext(ctx, "git", "stash", "pop", stashRef)
 	cmd.Dir = e.Dir
-	out, err := cmd.CombinedOutput()
+	// CombinedOutput preserved — detection of CONFLICT keyword spans both
+	// stdout and stderr depending on git version.
+	var combinedBuf bytes.Buffer
+	cmd.Stdout = &combinedBuf
+	cmd.Stderr = &combinedBuf
+	err := cmd.Run()
 	if err == nil {
 		return nil
 	}
-	combined := string(out)
+	combined := combinedBuf.String()
 	if strings.Contains(combined, "CONFLICT") || strings.Contains(combined, "Merge conflict") {
 		return fmt.Errorf("runner: git stash pop: %w: %s", config.ErrStashPopConflict, strings.TrimSpace(combined))
 	}

@@ -243,6 +243,23 @@ func TestExtractCodeContext_BudgetTrim(t *testing.T) {
 	}
 }
 
+// TestExtractCodeContext_GitFails_GracefulDegradation (Story 32-0, AC-10c):
+// when projectRoot is not a git repo, the underlying git command fails;
+// extractCodeContext must still return ("", nil) — graceful degradation is
+// preserved after the migration to runner.RunCommandCapture.
+func TestExtractCodeContext_GitFails_GracefulDegradation(t *testing.T) {
+	// Plain temp dir — no .git directory; git diff --name-only will fail.
+	dir := t.TempDir()
+	cfg := &config.Config{ProjectRoot: dir}
+	result, err := extractCodeContext(cfg, 5000)
+	if err != nil {
+		t.Fatalf("extractCodeContext: graceful degradation broken, got error: %v", err)
+	}
+	if result != "" {
+		t.Errorf("result: want empty (graceful), got %q", result)
+	}
+}
+
 // TestExtractCodeContext_EmptyDiff verifies empty diff returns empty string (AC-6.3.5).
 func TestExtractCodeContext_EmptyDiff(t *testing.T) {
 	dir := testInitGitRepo(t)

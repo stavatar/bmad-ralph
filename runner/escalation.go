@@ -160,15 +160,15 @@ type TaskEscalation struct {
 	// for EscalationHistory post-mortem analysis. Story 31-3: NOT used for
 	// routing — was M-2 fast-path trigger in handleStuck before; that fast
 	// path is removed.
-	WasRewritten bool `json:"was_rewritten"`
+	WasRewritten            bool             `json:"was_rewritten"`
 	DiagnosticDone          bool             `json:"diagnostic_done"`
 	DiagnosticContinueCount int              `json:"diagnostic_continue_count"`
 	EnvFixCount             int              `json:"env_fix_count"`
 	EnvFixStashRef          string           `json:"env_fix_stash_ref,omitempty"` // Story 29-4 (E-1b): stash ref ("stash@{0}") set by envRecovery before fix-task; consumed by StashPop on the next iteration of the original task. Persisted because the value must survive the fix-task iteration in between (a separate taskEsc) and crash recovery is best-effort: on restart, if the stash no longer exists (manual `git stash drop` or auto-cleanup), StashPop is a no-op-with-error and we continue gracefully.
-	StateVersion            int              `json:"state_version"`             // Story 31-1: migration sentinel; 0 = pre-v3.2 (LoadEscalationState resets DiagnosticDone), 1 = v3.2+ (CurrentEscalationStateVersion). persistEscalation always sets to CurrentEscalationStateVersion before write.
-	RecoveryAttempts        int              `json:"recovery_attempts"`         // Story 31-1: total recovery actions per task (incremented by applyRecoveryReset on escalationRewrite/escalationEpicRegen). handleExhausted halts at >= cfg.MaxRecoveryAttempts.
-	LastDiagnosticVerdict   string           `json:"last_diagnostic_verdict"`   // Story 31-1: last verdict chosen by RunDiagnostic ("rewrite" | "epic_regen" | "decompose" | ""); fact for next diagnostic call's Previous Recovery section (Story 31-2 reads).
-	LastDiagnosticReason    string           `json:"last_diagnostic_reason"`    // Story 31-1: rationale for the last verdict, for diagnostic memory (Story 31-2 reads).
+	StateVersion            int              `json:"state_version"`               // Story 31-1: migration sentinel; 0 = pre-v3.2 (LoadEscalationState resets DiagnosticDone), 1 = v3.2+ (CurrentEscalationStateVersion). persistEscalation always sets to CurrentEscalationStateVersion before write.
+	RecoveryAttempts        int              `json:"recovery_attempts"`           // Story 31-1: total recovery actions per task (incremented by applyRecoveryReset on escalationRewrite/escalationEpicRegen). handleExhausted halts at >= cfg.MaxRecoveryAttempts.
+	LastDiagnosticVerdict   string           `json:"last_diagnostic_verdict"`     // Story 31-1: last verdict chosen by RunDiagnostic ("rewrite" | "epic_regen" | "decompose" | ""); fact for next diagnostic call's Previous Recovery section (Story 31-2 reads).
+	LastDiagnosticReason    string           `json:"last_diagnostic_reason"`      // Story 31-1: rationale for the last verdict, for diagnostic memory (Story 31-2 reads).
 	BlockerReason           string           `json:"-"`
 	OriginalTaskBackup      string           `json:"-"`
 	CurrentTaskText         string           `json:"-"` // current task text for RewriteParams (set when task starts)
@@ -206,24 +206,65 @@ type DiagnosticResult struct {
 // Returns ("", nil) when VerifyCommand is empty (no-op).
 // On command failure (non-zero exit), output is still returned (test failures produce useful output).
 // Only truly broken execution (command not found) returns an error.
-func RunVerifyCommand(ctx context.Context, cfg *config.Config) (string, error) {
+//
+// Story 32-0: log is an optional *RunLogger (nil-safe); when present the
+// function emits a DEBUG line before invocation and a DEBUG (success) or INFO
+// (failure) line after, including duration_ms and a stderr_snippet bounded by
+// DefaultStderrSnippetSize. CombinedOutput is intentionally retained — verify
+// scripts (e.g., "go test ./...") interleave stdout/stderr and consumers
+// expect the merged stream.
+func RunVerifyCommand(ctx context.Context, cfg *config.Config, log *RunLogger) (string, error) {
 	if cfg.VerifyCommand == "" {
 		return "", nil
 	}
 
+	if log != nil {
+		log.Debug("verify command starting",
+			"command", cfg.VerifyCommand,
+			"dir", cfg.ProjectRoot,
+		)
+	}
+
 	cmd := exec.CommandContext(ctx, "sh", "-c", cfg.VerifyCommand)
 	cmd.Dir = cfg.ProjectRoot
+	start := time.Now()
 	out, err := cmd.CombinedOutput()
+	elapsed := time.Since(start)
 	output := string(out)
 
 	// Command not found or exec failure with no output — propagate error.
 	if err != nil && len(out) == 0 {
+		if log != nil {
+			log.Info("verify command failed",
+				"command", cfg.VerifyCommand,
+				"duration_ms", fmt.Sprintf("%d", elapsed.Milliseconds()),
+				"error", err.Error(),
+			)
+		}
 		return "", fmt.Errorf("runner: verify command: %w", err)
 	}
 
 	// Truncate to DefaultVerifyOutputMax characters.
 	if len(output) > config.DefaultVerifyOutputMax {
 		output = output[:config.DefaultVerifyOutputMax] + "\n[TRUNCATED]"
+	}
+
+	if log != nil {
+		if err != nil {
+			snippet := output
+			if len(snippet) > DefaultStderrSnippetSize {
+				snippet = snippet[:DefaultStderrSnippetSize]
+			}
+			log.Info("verify command failed",
+				"command", cfg.VerifyCommand,
+				"duration_ms", fmt.Sprintf("%d", elapsed.Milliseconds()),
+				"stderr_snippet", snippet,
+			)
+		} else {
+			log.Debug("verify command finished",
+				"duration_ms", fmt.Sprintf("%d", elapsed.Milliseconds()),
+			)
+		}
 	}
 
 	return output, nil
@@ -645,7 +686,7 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 	if taskEsc.ErrorInjectionRetries < 1 {
 		var injection string
 		if r.Cfg.VerifyCommand != "" {
-			verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+			verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg, r.logger())
 			if verifyErr != nil {
 				log.Warn("verify command error during stuck handling", "error", verifyErr.Error())
 			}
@@ -888,7 +929,7 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
 	log := r.logger()
 
 	// Gather context (preserved from pre-31-3 callDiagnosticRouter).
-	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg, r.logger())
 	if verifyErr != nil {
 		log.Warn("[escalation] verify command error during diagnostic router", "error", verifyErr.Error())
 	}
@@ -1039,7 +1080,7 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
 //
 // Uses r.RunDiagnosticFn when set (test injection), otherwise the real RunDiagnostic.
 func (r *Runner) callDiagnosticRouter(ctx context.Context, taskEsc *TaskEscalation) (*DiagnosticResult, error) {
-	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg, r.logger())
 	if verifyErr != nil {
 		r.logger().Warn("[escalation] verify command error during diagnostic router", "error", verifyErr.Error())
 	}
@@ -1112,7 +1153,7 @@ func (r *Runner) handleDecompose(ctx context.Context, taskEsc *TaskEscalation) (
 		return r.handleSmokeTest(ctx, taskEsc)
 	}
 
-	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg, r.logger())
 	if verifyErr != nil {
 		log.Warn("[escalation] verify command error during decompose", "error", verifyErr.Error())
 	}
@@ -1258,19 +1299,54 @@ func formatSmokeTestFindings(findings []ReviewFinding) string {
 // truncated to DefaultVerifyOutputMax bytes. Returns ("", nil) when sha is empty.
 // Errors are wrapped `runner: smoke test: git show: %w`; callers typically tolerate
 // an empty result rather than aborting the smoke test.
-func gitShow(ctx context.Context, projectRoot, sha string) (string, error) {
+//
+// Story 32-0: log is an optional *RunLogger (nil-safe); when present the
+// function emits DEBUG/INFO lines symmetric with RunVerifyCommand.
+// CombinedOutput is intentionally retained — `git show` interleaves diff body
+// and warnings on a single stream and consumers parse the merged output.
+func gitShow(ctx context.Context, projectRoot, sha string, log *RunLogger) (string, error) {
 	if sha == "" {
 		return "", nil
 	}
+	if log != nil {
+		log.Debug("git show starting", "sha", sha, "dir", projectRoot)
+	}
 	cmd := exec.CommandContext(ctx, "git", "show", sha)
 	cmd.Dir = projectRoot
+	start := time.Now()
 	out, err := cmd.CombinedOutput()
+	elapsed := time.Since(start)
 	output := string(out)
 	if err != nil && len(out) == 0 {
+		if log != nil {
+			log.Info("git show failed",
+				"sha", sha,
+				"duration_ms", fmt.Sprintf("%d", elapsed.Milliseconds()),
+				"error", err.Error(),
+			)
+		}
 		return "", fmt.Errorf("runner: smoke test: git show: %w", err)
 	}
 	if len(output) > config.DefaultVerifyOutputMax {
 		output = output[:config.DefaultVerifyOutputMax] + "\n[TRUNCATED]"
+	}
+	if log != nil {
+		if err != nil {
+			snippet := output
+			if len(snippet) > DefaultStderrSnippetSize {
+				snippet = snippet[:DefaultStderrSnippetSize]
+			}
+			log.Info("git show failed",
+				"sha", sha,
+				"duration_ms", fmt.Sprintf("%d", elapsed.Milliseconds()),
+				"stderr_snippet", snippet,
+			)
+		} else {
+			log.Debug("git show finished",
+				"sha", sha,
+				"duration_ms", fmt.Sprintf("%d", elapsed.Milliseconds()),
+			)
+		}
 	}
 	return output, nil
 }
@@ -1348,7 +1424,7 @@ func (r *Runner) handleSmokeTest(ctx context.Context, taskEsc *TaskEscalation) (
 		sha = ""
 	}
 
-	diff, diffErr := gitShow(ctx, r.Cfg.ProjectRoot, sha)
+	diff, diffErr := gitShow(ctx, r.Cfg.ProjectRoot, sha, r.logger())
 	if diffErr != nil {
 		log.Warn("[escalation] smoke test: git show failed", "error", diffErr.Error())
 		diff = ""
@@ -1454,7 +1530,7 @@ func (r *Runner) handleRewrite(ctx context.Context, taskEsc *TaskEscalation) (es
 	log := r.logger()
 
 	// Gather context for rewrite prompt.
-	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg, r.logger())
 	if verifyErr != nil {
 		log.Warn("[escalation] verify command error during rewrite", "error", verifyErr.Error())
 	}
@@ -1865,7 +1941,7 @@ func (r *Runner) handleEpicRegen(ctx context.Context, taskEsc *TaskEscalation) (
 	}
 
 	// Gather context.
-	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+	verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg, r.logger())
 	if verifyErr != nil {
 		log.Warn("[escalation] verify command error during epic regen", "error", verifyErr.Error())
 	}
@@ -1938,7 +2014,9 @@ const bundleVerifyOutputMax = 2000
 // buildDiagnosticBundle assembles diagnostic context for Step 5 halt.
 // affectedEpics is optional — in standalone mode (no DAG) it should be nil.
 func buildDiagnosticBundle(ctx context.Context, cfg *config.Config, taskEsc *TaskEscalation) DiagnosticBundle {
-	verifyOutput, _ := RunVerifyCommand(ctx, cfg)
+	// buildDiagnosticBundle is a package-level function without RunLogger access;
+	// pass nil — graceful logging skip (Story 32-0).
+	verifyOutput, _ := RunVerifyCommand(ctx, cfg, nil)
 	if len(verifyOutput) > bundleVerifyOutputMax {
 		verifyOutput = verifyOutput[:bundleVerifyOutputMax] + "\n[TRUNCATED]"
 	}

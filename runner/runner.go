@@ -1633,8 +1633,15 @@ func (r *Runner) execute(ctx context.Context) error {
 						if len(parts) > 0 {
 							parentCmd := exec.CommandContext(ctx, "git", "rev-parse", parts[0]+"~1")
 							parentCmd.Dir = r.Cfg.ProjectRoot
-							if out, err := parentCmd.Output(); err == nil {
+							// Story 32-0: graceful degradation preserved (taskBaseSHA falls
+							// back to HeadCommit below); stderr is captured so DEBUG logs
+							// can surface the cause if rev-parse fails unexpectedly.
+							out, stderr, _, err := RunCommandCapture(ctx, parentCmd)
+							if err == nil {
 								taskBaseSHA = strings.TrimSpace(string(out))
+							} else if r.logger() != nil && len(stderr) > 0 {
+								r.logger().Debug("taskBaseSHA rev-parse failed",
+									"stderr", string(stderr[:min(len(stderr), DefaultStderrSnippetSize)]))
 							}
 						}
 						break
@@ -2173,7 +2180,7 @@ func (r *Runner) execute(ctx context.Context) error {
 								}
 							}
 							// Story 22.5: run verify command after commit (independent of diff stats)
-							verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg)
+							verifyOutput, verifyErr := RunVerifyCommand(ctx, r.Cfg, r.logger())
 							if verifyErr != nil {
 								log.Warn("verify command failed", "error", verifyErr.Error())
 							} else {
@@ -3581,9 +3588,9 @@ func RunReview(ctx context.Context, rc RunConfig) error {
 func progressFiles(ctx context.Context, projectRoot string) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "git", "status", "--porcelain")
 	cmd.Dir = projectRoot
-	out, err := cmd.Output()
+	out, stderr, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("runner: progress files: %w", err)
+		return nil, WrapExecError("progress files", stderr, err)
 	}
 
 	lines := strings.Split(strings.TrimRight(string(out), "\r\n"), "\n")
@@ -3608,7 +3615,11 @@ func progressFiles(ctx context.Context, projectRoot string) ([]string, error) {
 func getFileTree(ctx context.Context, projectRoot string) string {
 	cmd := exec.CommandContext(ctx, "git", "ls-files")
 	cmd.Dir = projectRoot
-	out, err := cmd.Output()
+	// Story 32-0: graceful degradation preserved on error (returns ""), stderr
+	// is captured into the buffer but discarded here; if a logger were
+	// available the snippet could be surfaced. Today getFileTree is a
+	// package-level helper without RunLogger access.
+	out, _, _, err := RunCommandCapture(ctx, cmd)
 	if err != nil {
 		return ""
 	}

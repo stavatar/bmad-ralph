@@ -302,9 +302,15 @@ var exportedSymbolRe = regexp.MustCompile(`^(?:func|type|var|const)\s+([A-Z]\w*)
 // Output is trimmed to fit within budget characters.
 // Returns empty string on git errors or empty diff (graceful degradation).
 func extractCodeContext(cfg *config.Config, budget int) (string, error) {
-	cmd := exec.CommandContext(context.Background(), "git", "diff", "--name-only", "HEAD~1..HEAD")
+	ctx := context.Background()
+	cmd := exec.CommandContext(ctx, "git", "diff", "--name-only", "HEAD~1..HEAD")
 	cmd.Dir = cfg.ProjectRoot
-	output, err := cmd.Output()
+	// Story 32-0: stderr is captured into the buffer (truncated at
+	// runner.MaxCapturedStderrSize) and then discarded — graceful degradation
+	// preserved on git error (returns "" without surfacing details). Future
+	// callers with logger access can reuse RunCommandCapture and emit
+	// stderr_snippet at DEBUG level.
+	output, _, _, err := runner.RunCommandCapture(ctx, cmd)
 	if err != nil {
 		// Graceful degradation: git failure is not fatal
 		return "", nil
@@ -581,13 +587,22 @@ func promptWaveFailure(pw io.Writer, reader io.Reader, waveNum int, waveErr erro
 
 // createWaveTag creates a git tag marking a successful wave completion.
 // Tag format: ralph-{runID}-wave-{N}-complete.
-// Failure is non-fatal: logged as warning.
+// Failure is non-fatal: logged as warning. Story 32-0: stderr from
+// `git tag` (e.g., "fatal: tag '...' already exists") is captured via
+// runner.RunCommandCapture and included in the WARN message — previously
+// callers saw only `exit status 1`.
 func createWaveTag(pw io.Writer, projectRoot, runID string, waveNum int) {
 	tagName := fmt.Sprintf("ralph-%s-wave-%d-complete", runID, waveNum)
 	cmd := exec.Command("git", "tag", tagName)
 	cmd.Dir = projectRoot
-	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(pw, "[wave %d] warning: git tag %q failed: %v\n", waveNum, tagName, err)
+	_, stderr, _, err := runner.RunCommandCapture(context.Background(), cmd)
+	if err != nil {
+		trimmed := strings.TrimSpace(string(stderr))
+		if trimmed != "" {
+			fmt.Fprintf(pw, "[wave %d] warning: git tag %q failed: %v: %s\n", waveNum, tagName, err, trimmed)
+		} else {
+			fmt.Fprintf(pw, "[wave %d] warning: git tag %q failed: %v\n", waveNum, tagName, err)
+		}
 	}
 }
 
