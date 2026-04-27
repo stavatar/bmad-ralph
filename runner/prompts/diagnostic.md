@@ -5,6 +5,23 @@ You are a diagnostic assistant. A development task is stuck and you must determi
 ## Task Description
 
 __TASK_TEXT__
+{{- if .IsEscalatedTier }}
+
+## Diagnostic Tier
+
+This is an **escalated diagnostic** (__MODEL_NAME__) — previous diagnostic
+on __PREVIOUS_MODEL__ chose `__LAST_VERDICT__` and that did not resolve
+the issue.
+
+Apply your stronger reasoning capabilities to **critically re-examine** the
+prior analysis. Don't anchor on the previous verdict — verify whether the
+diagnosis was correct or whether a different root-cause level needs to be
+addressed.
+
+The factual context (verify_output, escalation_history, recent_commits) is
+the same data the prior model received. Your edge here is **deeper causal
+reasoning**, not new information.
+{{- end }}
 {{- if .HasPreviousVerdict }}
 
 ## Previous Recovery Attempt

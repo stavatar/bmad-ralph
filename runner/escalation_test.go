@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -5366,15 +5367,14 @@ func renderDiagnosticPrompt(t *testing.T, params DiagnosticParams) string {
 		HasPreviousVerdict:   params.LastDiagnosticVerdict != "",
 		HasEscalationHistory: len(params.EscalationHistory) > 0,
 		HasRecentCommits:     len(params.RecentCommits) > 0,
+		IsEscalatedTier:      params.IsEscalatedTier && params.ModelName != params.PreviousModel,
 	}
 	replacements := map[string]string{"__TASK_TEXT__": params.TaskText}
+	// Story 31-2: when Previous Recovery section renders, ALL its placeholders
+	// must be set (matching RunDiagnostic logic).
 	if params.LastDiagnosticVerdict != "" {
 		replacements["__LAST_VERDICT__"] = params.LastDiagnosticVerdict
-	}
-	if params.LastDiagnosticReason != "" {
 		replacements["__LAST_REASON__"] = params.LastDiagnosticReason
-	}
-	if params.RecoveryAttempts > 0 {
 		replacements["__RECOVERY_ATTEMPTS__"] = fmt.Sprintf("%d", params.RecoveryAttempts)
 	}
 	if len(params.EscalationHistory) > 0 {
@@ -5382,6 +5382,21 @@ func renderDiagnosticPrompt(t *testing.T, params DiagnosticParams) string {
 	}
 	if len(params.RecentCommits) > 0 {
 		replacements["__RECENT_COMMITS__"] = strings.Join(params.RecentCommits, "\n")
+	}
+	// Story 31-4: Diagnostic Tier section placeholders.
+	if td.IsEscalatedTier {
+		if params.ModelName != "" {
+			replacements["__MODEL_NAME__"] = params.ModelName
+		}
+		if params.PreviousModel != "" {
+			replacements["__PREVIOUS_MODEL__"] = params.PreviousModel
+		}
+		// __LAST_VERDICT__ already set above when LastDiagnosticVerdict != "".
+		// Tier section requires it; runDiagnosticAndRoute fills sentinel <unknown>
+		// when verdict is empty on EscalatedTier (Story 31-3 AC-1.5).
+		if _, ok := replacements["__LAST_VERDICT__"]; !ok && params.LastDiagnosticVerdict == "" {
+			replacements["__LAST_VERDICT__"] = "<unknown>"
+		}
 	}
 	prompt, err := config.AssemblePrompt(diagnosticTemplate, td, replacements)
 	if err != nil {
@@ -5657,5 +5672,255 @@ func TestRunDiagnostic_ParseFormats(t *testing.T) {
 				t.Errorf("analysis = %q, want %q", gotAnalysis, tc.wantAnalysis)
 			}
 		})
+	}
+}
+
+// =============================================================================
+// Story 31-4: Diagnostic Model Escalation (Haiku → Sonnet → Opus)
+// =============================================================================
+
+const (
+	story314BaseModelSentinel  = "base-sentinel"
+	story314Tier1ModelSentinel = "tier1-sentinel"
+	story314Tier2ModelSentinel = "tier2-sentinel"
+)
+
+// runnerForModelEscalationTest builds a Runner with sentinel model names so
+// model-selection tests can assert on params.ModelName / params.PreviousModel
+// without depending on real Claude model strings (per Story D.4 retro:
+// "Model-selection sentinels in mock tests").
+func runnerForModelEscalationTest(t *testing.T, capturedParams *DiagnosticParams) *Runner {
+	t.Helper()
+	dir := t.TempDir()
+	tasksFile := filepath.Join(dir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] task\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	return &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:               dir,
+			MaxRecoveryAttempts:       3,
+			MaxDecomposeDepth:         3,
+			DecomposeBranchFactor:     4,
+			DiagnosticModel:           story314BaseModelSentinel,
+			DiagnosticModelEscalation: []string{story314Tier1ModelSentinel, story314Tier2ModelSentinel},
+		},
+		Git:       &exhaustedGitClient{},
+		TasksFile: tasksFile,
+		RunDiagnosticFn: func(_ context.Context, _ *config.Config, p DiagnosticParams) (*DiagnosticResult, error) {
+			*capturedParams = p
+			return &DiagnosticResult{Action: "decompose", Reason: "test"}, nil
+		},
+		DecomposeTaskFn: func(_ context.Context, _ *config.Config, _ DecomposeParams) ([]Subtask, error) {
+			return []Subtask{{Text: "sub", AC: []string{"a"}}}, nil
+		},
+		InsertSubtasksFn: func(_ string, _ int, _ int, _ []Subtask) error { return nil },
+	}
+}
+
+// TestRunDiagnostic_FirstAttempt_UsesBaseModel covers Story 31-4 AC-11
+// (sentinel-positive + negative): RecoveryAttempts=0 selects DiagnosticModel
+// (base) and the params seen by the diagnostic spy contain neither tier1 nor
+// tier2 strings.
+func TestRunDiagnostic_FirstAttempt_UsesBaseModel(t *testing.T) {
+	var captured DiagnosticParams
+	r := runnerForModelEscalationTest(t, &captured)
+	te := &TaskEscalation{RecoveryAttempts: 0, CurrentTaskText: "task"}
+
+	if _, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC"); err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if captured.ModelName != story314BaseModelSentinel {
+		t.Errorf("ModelName = %q, want %q (base on first attempt)", captured.ModelName, story314BaseModelSentinel)
+	}
+	if captured.ModelName == story314Tier1ModelSentinel || captured.ModelName == story314Tier2ModelSentinel {
+		t.Errorf("ModelName = %q must NOT be a tier sentinel on attempt=0", captured.ModelName)
+	}
+}
+
+// TestRunDiagnostic_SecondAttempt_UsesTier1 covers Story 31-4 AC-11:
+// RecoveryAttempts=1 selects escalation[0] (tier1).
+func TestRunDiagnostic_SecondAttempt_UsesTier1(t *testing.T) {
+	var captured DiagnosticParams
+	r := runnerForModelEscalationTest(t, &captured)
+	te := &TaskEscalation{RecoveryAttempts: 1, CurrentTaskText: "task"}
+
+	if _, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC"); err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if captured.ModelName != story314Tier1ModelSentinel {
+		t.Errorf("ModelName = %q, want %q (tier1 on attempt=1)", captured.ModelName, story314Tier1ModelSentinel)
+	}
+	if captured.PreviousModel != story314BaseModelSentinel {
+		t.Errorf("PreviousModel = %q, want %q (base for attempt-1=0)",
+			captured.PreviousModel, story314BaseModelSentinel)
+	}
+	if captured.ModelName == story314Tier2ModelSentinel || captured.ModelName == story314BaseModelSentinel {
+		t.Errorf("ModelName = %q must be tier1 only on attempt=1", captured.ModelName)
+	}
+}
+
+// TestRunDiagnostic_ThirdAttempt_UsesTier2 covers Story 31-4 AC-11:
+// RecoveryAttempts=2 selects escalation[1] (tier2).
+func TestRunDiagnostic_ThirdAttempt_UsesTier2(t *testing.T) {
+	var captured DiagnosticParams
+	r := runnerForModelEscalationTest(t, &captured)
+	te := &TaskEscalation{RecoveryAttempts: 2, CurrentTaskText: "task"}
+
+	if _, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC"); err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if captured.ModelName != story314Tier2ModelSentinel {
+		t.Errorf("ModelName = %q, want %q (tier2 on attempt=2)", captured.ModelName, story314Tier2ModelSentinel)
+	}
+	if captured.PreviousModel != story314Tier1ModelSentinel {
+		t.Errorf("PreviousModel = %q, want %q (tier1 for attempt-1=1)",
+			captured.PreviousModel, story314Tier1ModelSentinel)
+	}
+}
+
+// TestRunDiagnostic_BeyondArrayLength_FallsBackToBase covers Story 31-4 AC-11
+// defensive fallback: RecoveryAttempts beyond len(escalation) returns base.
+// (In production this can only happen if the economic-budget guard is bypassed
+// — Story 31-1 halts at MaxRecoveryAttempts. The test exercises the
+// DiagnosticModelForAttempt branch directly.)
+func TestRunDiagnostic_BeyondArrayLength_FallsBackToBase(t *testing.T) {
+	var captured DiagnosticParams
+	r := runnerForModelEscalationTest(t, &captured)
+	te := &TaskEscalation{RecoveryAttempts: 3, CurrentTaskText: "task"}
+
+	if _, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC"); err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if captured.ModelName != story314BaseModelSentinel {
+		t.Errorf("ModelName = %q, want %q (fallback beyond array)",
+			captured.ModelName, story314BaseModelSentinel)
+	}
+}
+
+// TestPrompt_Diagnostic_TierSection_FirstAttempt_Absent covers Story 31-4
+// AC-12: when IsEscalatedTier=false (first attempt or empty escalation array),
+// the "## Diagnostic Tier" section is NOT rendered.
+func TestPrompt_Diagnostic_TierSection_FirstAttempt_Absent(t *testing.T) {
+	prompt := renderDiagnosticPrompt(t, DiagnosticParams{
+		TaskText: "first call",
+	})
+	for _, banned := range []string{"## Diagnostic Tier", "critically re-examine", "Don't anchor"} {
+		if strings.Contains(prompt, banned) {
+			t.Errorf("first-attempt prompt must NOT contain %q", banned)
+		}
+	}
+}
+
+// TestPrompt_Diagnostic_TierSection_EscalatedAttempt_Present covers Story 31-4
+// AC-13: when IsEscalatedTier=true and ModelName != PreviousModel, the
+// "## Diagnostic Tier" section renders with all expected substrings — model
+// names, last verdict in backticks, and the explicit anti-anchoring instruction.
+//
+// LastDiagnosticReason / RecoveryAttempts are filled because Story 31-2's
+// Previous Recovery Attempt section also activates on the same params and
+// would otherwise leave its own placeholders unreplaced — that section is
+// not the focus of this test, but co-rendering must succeed.
+func TestPrompt_Diagnostic_TierSection_EscalatedAttempt_Present(t *testing.T) {
+	prompt := renderDiagnosticPrompt(t, DiagnosticParams{
+		TaskText:              "escalated",
+		IsEscalatedTier:       true,
+		ModelName:             "tier1-sentinel",
+		PreviousModel:         "base-sentinel",
+		LastDiagnosticVerdict: "rewrite",
+		LastDiagnosticReason:  "previous reason",
+		RecoveryAttempts:      1,
+	})
+	for _, want := range []string{
+		"## Diagnostic Tier",
+		"critically re-examine",
+		"Don't anchor",
+		"tier1-sentinel",
+		"base-sentinel",
+		"`rewrite`",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("escalated-tier prompt missing substring %q", want)
+		}
+	}
+}
+
+// TestPrompt_Diagnostic_TierSection_EmptyVerdict_FallbackRendered covers
+// Story 31-4 AC-14 (and integration with Story 31-3 AC-1.5 sentinel): when
+// IsEscalatedTier=true and LastDiagnosticVerdict was filled with the
+// `<unknown>` sentinel by runDiagnosticAndRoute, the rendered prompt
+// substitutes the sentinel into the Tier section without error.
+func TestPrompt_Diagnostic_TierSection_EmptyVerdict_FallbackRendered(t *testing.T) {
+	prompt := renderDiagnosticPrompt(t, DiagnosticParams{
+		TaskText:              "escalated empty verdict",
+		IsEscalatedTier:       true,
+		ModelName:             "tier1-sentinel",
+		PreviousModel:         "base-sentinel",
+		LastDiagnosticVerdict: "<unknown>",
+		LastDiagnosticReason:  "previous reason",
+		RecoveryAttempts:      1,
+	})
+	if !strings.Contains(prompt, "## Diagnostic Tier") {
+		t.Errorf("Tier section missing despite IsEscalatedTier=true")
+	}
+	if !strings.Contains(prompt, "`<unknown>`") {
+		t.Errorf("rendered prompt missing sentinel `<unknown>` substitution")
+	}
+}
+
+// TestRunDiagnostic_EmptyEscalation_BackwardCompat covers Story 31-4 AC-15:
+// with an empty DiagnosticModelEscalation, attempt=2 still falls back to the
+// base model AND the IsEscalatedTier guard suppresses the Diagnostic Tier
+// section even though RecoveryAttempts >= 1 (since ModelName == PreviousModel).
+func TestRunDiagnostic_EmptyEscalation_BackwardCompat(t *testing.T) {
+	var captured DiagnosticParams
+	r := runnerForModelEscalationTest(t, &captured)
+	r.Cfg.DiagnosticModelEscalation = nil // explicit override of sentinel-tier defaults
+
+	te := &TaskEscalation{RecoveryAttempts: 2, CurrentTaskText: "task"}
+	if _, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC"); err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	if captured.ModelName != story314BaseModelSentinel {
+		t.Errorf("ModelName = %q, want %q (empty escalation → base)",
+			captured.ModelName, story314BaseModelSentinel)
+	}
+	if captured.PreviousModel != story314BaseModelSentinel {
+		t.Errorf("PreviousModel = %q, want %q (empty escalation → base)",
+			captured.PreviousModel, story314BaseModelSentinel)
+	}
+
+	// Render the prompt with the captured params and assert the Tier section
+	// is suppressed (IsEscalatedTier=true but ModelName == PreviousModel).
+	prompt := renderDiagnosticPrompt(t, captured)
+	if strings.Contains(prompt, "## Diagnostic Tier") {
+		t.Errorf("empty escalation array: ## Diagnostic Tier section must be suppressed when ModelName == PreviousModel")
+	}
+}
+
+// TestRunDiagnostic_EscalationLogged covers Story 31-4 AC-16: when the loop
+// escalates (RecoveryAttempts >= 1 AND ModelName != PreviousModel), an Info
+// log record with `tier=escalated` and the chosen model name is emitted via
+// the Runner logger. Captured by injecting a RunLogger whose stderr writer
+// points to a buffer (RunLogger writes structured key=value lines, not slog).
+func TestRunDiagnostic_EscalationLogged(t *testing.T) {
+	var buf bytes.Buffer
+	var captured DiagnosticParams
+	r := runnerForModelEscalationTest(t, &captured)
+	r.Logger = &RunLogger{
+		file:   noopWriteCloser{},
+		stderr: &buf,
+	}
+	te := &TaskEscalation{RecoveryAttempts: 1, CurrentTaskText: "task"}
+
+	if _, err := r.runDiagnosticAndRoute(context.Background(), te, "EXHAUSTED_DIAGNOSTIC"); err != nil {
+		t.Fatalf("runDiagnosticAndRoute: %v", err)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "tier=escalated") {
+		t.Errorf("captured log = %q, want containing '[diagnostic] tier=escalated'", logged)
+	}
+	if !strings.Contains(logged, story314Tier1ModelSentinel) {
+		t.Errorf("captured log = %q, want containing model %q", logged, story314Tier1ModelSentinel)
 	}
 }

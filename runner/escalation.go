@@ -385,6 +385,8 @@ type DiagnosticParams struct {
 	RecoveryAttempts      int              // Story 31-2: total recovery actions on this task (Story 31-1 field)
 	EscalationHistory     []EscalationStep // Story 31-2: last <= 5 events (defensive copy + clamp)
 	RecentCommits         []string         // Story 31-2: last <= 5 commit subjects with [task:hash] tag
+	ModelName             string           // Story 31-4: current attempt's model (cfg.DiagnosticModelForAttempt(RecoveryAttempts)); RunDiagnostic forwards to session.Options.Model
+	PreviousModel         string           // Story 31-4: prior attempt's model (cfg.DiagnosticModelForAttempt(RecoveryAttempts-1)); rendered into the Diagnostic Tier prompt section
 }
 
 // formatEscalationHistory renders a slice of EscalationStep as a multi-line
@@ -426,6 +428,12 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 		HasPreviousVerdict:   params.LastDiagnosticVerdict != "",
 		HasEscalationHistory: len(params.EscalationHistory) > 0,
 		HasRecentCommits:     len(params.RecentCommits) > 0,
+		// Story 31-4 (Epic 31): Diagnostic Tier section gates only when the
+		// recovery loop escalated to a stronger model AND the chosen model
+		// differs from the previous one — the latter guard keeps the section
+		// off when escalation is configured shorter than the recovery budget
+		// (both ModelName and PreviousModel fall back to cfg.DiagnosticModel).
+		IsEscalatedTier: params.IsEscalatedTier && params.ModelName != params.PreviousModel,
 	}
 
 	replacements := map[string]string{
@@ -446,16 +454,17 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 	if params.RecentFindings != "" {
 		replacements["__RECENT_FINDINGS__"] = params.RecentFindings
 	}
-	// Story 31-2: rich factual context replacements. Each gated by populated
-	// data so an empty value never collides with the conditional template
-	// section (HasPreviousVerdict / HasEscalationHistory / HasRecentCommits).
+	// Story 31-2: rich factual context replacements. When the Previous
+	// Recovery Attempt section is rendered (HasPreviousVerdict=true),
+	// ALL placeholders inside that section must be set — otherwise
+	// AssemblePrompt's post-validation rejects the template with
+	// "unreplaced placeholders". Empty reason / zero attempts are
+	// substituted as empty strings (the section's bullet still renders,
+	// just without value). Story 31-3 sentinel `<unknown>` flows through
+	// the same path: HasPreviousVerdict=true, reason may still be empty.
 	if params.LastDiagnosticVerdict != "" {
 		replacements["__LAST_VERDICT__"] = params.LastDiagnosticVerdict
-	}
-	if params.LastDiagnosticReason != "" {
 		replacements["__LAST_REASON__"] = params.LastDiagnosticReason
-	}
-	if params.RecoveryAttempts > 0 {
 		replacements["__RECOVERY_ATTEMPTS__"] = fmt.Sprintf("%d", params.RecoveryAttempts)
 	}
 	if len(params.EscalationHistory) > 0 {
@@ -464,10 +473,35 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 	if len(params.RecentCommits) > 0 {
 		replacements["__RECENT_COMMITS__"] = strings.Join(params.RecentCommits, "\n")
 	}
+	// Story 31-4: model-escalation placeholders for the Diagnostic Tier
+	// section. Gated by the same IsEscalatedTier guard used in TemplateData
+	// so an empty/disabled escalation never produces unreplaced placeholders.
+	if td.IsEscalatedTier {
+		if params.ModelName != "" {
+			replacements["__MODEL_NAME__"] = params.ModelName
+		}
+		if params.PreviousModel != "" {
+			replacements["__PREVIOUS_MODEL__"] = params.PreviousModel
+		}
+		// __LAST_VERDICT__ is already set by Story 31-2 logic above when
+		// LastDiagnosticVerdict is non-empty (sentinel <unknown> applied by
+		// runDiagnosticAndRoute on EscalatedTier with empty verdict —
+		// Story 31-3 AC-1.5).
+	}
 
 	prompt, promptErr := config.AssemblePrompt(diagnosticTemplate, td, replacements)
 	if promptErr != nil {
 		return nil, fmt.Errorf("runner: run diagnostic: assemble prompt: %w", promptErr)
+	}
+
+	// Story 31-4: select the per-attempt model from params (populated by
+	// runDiagnosticAndRoute via cfg.DiagnosticModelForAttempt). Fallback to
+	// cfg.DiagnosticModel keeps RunDiagnostic backward-compatible with legacy
+	// callers that construct DiagnosticParams directly without setting
+	// ModelName (e.g. older tests).
+	modelName := params.ModelName
+	if modelName == "" {
+		modelName = cfg.DiagnosticModel
 	}
 
 	opts := session.Options{
@@ -475,7 +509,7 @@ func RunDiagnostic(ctx context.Context, cfg *config.Config, params DiagnosticPar
 		Dir:                        cfg.ProjectRoot,
 		Prompt:                     prompt,
 		MaxTurns:                   2,
-		Model:                      cfg.DiagnosticModel,
+		Model:                      modelName,
 		OutputJSON:                 true,
 		DangerouslySkipPermissions: true,
 		AllowedTools:               "Read Glob Grep",
@@ -877,6 +911,23 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
 		lastVerdict = "<unknown>"
 	}
 
+	// Story 31-4 (Epic 31): pick the per-attempt model + the prior attempt's
+	// model for the Diagnostic Tier prompt section. Both fall back to
+	// cfg.DiagnosticModel when DiagnosticModelEscalation is empty / shorter
+	// than the recovery budget, in which case ModelName == PreviousModel and
+	// the Tier section gate (IsEscalatedTier && ModelName != PreviousModel,
+	// applied in RunDiagnostic) suppresses rendering the section.
+	modelName := r.Cfg.DiagnosticModelForAttempt(taskEsc.RecoveryAttempts)
+	previousModel := r.Cfg.DiagnosticModelForAttempt(taskEsc.RecoveryAttempts - 1)
+	if isEscalatedTier && modelName != previousModel {
+		log.Info("[diagnostic] tier=escalated",
+			"attempt", fmt.Sprintf("%d", taskEsc.RecoveryAttempts),
+			"model", modelName,
+			"previous_model", previousModel,
+			"step", stepName,
+		)
+	}
+
 	// Story 31-2: rich factual context populated from taskEsc + Git.LogForTask.
 	// Graceful degradation on git failure — recovery memory is nice-to-have, not
 	// critical for diagnostic correctness.
@@ -912,6 +963,9 @@ func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalat
 		RecoveryAttempts:     taskEsc.RecoveryAttempts,
 		EscalationHistory:    historyCopy,
 		RecentCommits:        recentCommits,
+		// Story 31-4: progressive model escalation.
+		ModelName:     modelName,
+		PreviousModel: previousModel,
 	}
 
 	diagFn := RunDiagnostic

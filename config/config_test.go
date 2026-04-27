@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2381,6 +2383,13 @@ func TestConfig_Validate_MaxRecoveryAttemptsLimits(t *testing.T) {
 		c := defaultConfig()
 		applyPlanDefaults(c)
 		applyEscalationDefaults(c)
+		// Story 31-4: clear escalation array so Story 31-1 boundary tests on
+		// MaxRecoveryAttempts (e.g. value=1) do not collide with the default
+		// 2-element escalation array (which would fail
+		// `len(escalation) <= MaxRecoveryAttempts` validation). Story 31-4
+		// escalation length is verified independently by
+		// TestConfig_Validate_DiagnosticModelEscalation.
+		c.DiagnosticModelEscalation = nil
 		return c
 	}
 
@@ -2414,6 +2423,135 @@ func TestConfig_Validate_MaxRecoveryAttemptsLimits(t *testing.T) {
 				t.Errorf("err = %q, want contains %q", err.Error(), tc.wantErrSubstr)
 			}
 		})
+	}
+}
+
+// TestConfig_DiagnosticModelForAttempt_Table covers Story 31-4 AC-9: the
+// helper picks the per-attempt model along the recovery loop, falling back
+// to DiagnosticModel for attempt=0, indices beyond the array, and negative
+// attempts (defensive). Sentinel strings are used so the assertion does not
+// drift when production model names change.
+func TestConfig_DiagnosticModelForAttempt_Table(t *testing.T) {
+	const (
+		baseModelSentinel  = "base-sentinel"
+		tier1ModelSentinel = "tier1-sentinel"
+		tier2ModelSentinel = "tier2-sentinel"
+	)
+	cfg := &Config{
+		DiagnosticModel:           baseModelSentinel,
+		DiagnosticModelEscalation: []string{tier1ModelSentinel, tier2ModelSentinel},
+	}
+	cases := []struct {
+		name    string
+		attempt int
+		want    string
+	}{
+		{"attempt 0 → base", 0, baseModelSentinel},
+		{"attempt 1 → tier1", 1, tier1ModelSentinel},
+		{"attempt 2 → tier2", 2, tier2ModelSentinel},
+		{"attempt 3 → fallback to base (beyond array)", 3, baseModelSentinel},
+		{"attempt -1 → fallback (defensive)", -1, baseModelSentinel},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cfg.DiagnosticModelForAttempt(tc.attempt); got != tc.want {
+				t.Errorf("DiagnosticModelForAttempt(%d) = %q, want %q", tc.attempt, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestConfig_DiagnosticModelForAttempt_EmptyArray covers Story 31-4 AC-9
+// negative case: empty escalation array → all attempts fall back to base
+// (backward compat with pre-31-4 config files lacking the new key).
+func TestConfig_DiagnosticModelForAttempt_EmptyArray(t *testing.T) {
+	const baseModelSentinel = "base-sentinel"
+	cfg := &Config{
+		DiagnosticModel:           baseModelSentinel,
+		DiagnosticModelEscalation: nil,
+	}
+	for _, attempt := range []int{0, 1, 2, 3} {
+		if got := cfg.DiagnosticModelForAttempt(attempt); got != baseModelSentinel {
+			t.Errorf("attempt=%d, got=%q, want %q (empty array → fallback)",
+				attempt, got, baseModelSentinel)
+		}
+	}
+}
+
+// TestConfig_Validate_DiagnosticModelEscalation covers Story 31-4 AC-10:
+// escalation array length must not exceed MaxRecoveryAttempts and entries
+// must be non-empty (TrimSpace check rejects whitespace-only).
+func TestConfig_Validate_DiagnosticModelEscalation(t *testing.T) {
+	baseCfg := func() *Config {
+		c := defaultConfig()
+		applyPlanDefaults(c)
+		applyEscalationDefaults(c)
+		c.DiagnosticModelEscalation = nil
+		return c
+	}
+
+	tests := []struct {
+		name          string
+		escalation    []string
+		maxRecovery   int
+		wantErrSubstr string
+	}{
+		{"empty array valid", nil, 3, ""},
+		{"1 element valid", []string{"tier1"}, 3, ""},
+		{"2 elements valid (matches Epic default)", []string{"tier1", "tier2"}, 3, ""},
+		{"3 elements valid (boundary)", []string{"tier1", "tier2", "tier3"}, 3, ""},
+		{"4 elements rejected (exceeds budget)", []string{"a", "b", "c", "d"}, 3,
+			"diagnostic_model_escalation length (4) exceeds max_recovery_attempts (3)"},
+		{"empty string at index 0 rejected", []string{"", "b"}, 3,
+			"diagnostic_model_escalation[0] is empty"},
+		{"whitespace-only at index 1 rejected (TrimSpace)", []string{"a", "   "}, 3,
+			"diagnostic_model_escalation[1] is empty"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg()
+			cfg.MaxRecoveryAttempts = tc.maxRecovery
+			cfg.DiagnosticModelEscalation = tc.escalation
+			err := cfg.Validate()
+			if tc.wantErrSubstr == "" {
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("want error containing %q, got nil", tc.wantErrSubstr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("err = %q, want contains %q", err.Error(), tc.wantErrSubstr)
+			}
+		})
+	}
+}
+
+// TestConfig_Validate_EscalationShorterThanBudget_LogsWarn covers Story 31-4
+// AC-17: when the escalation array is non-empty but covers fewer than
+// (MaxRecoveryAttempts - 1) tiers, Validate succeeds AND emits a warning
+// via slog.Default — captured by replacing the default logger with a
+// buffered handler for the duration of the test.
+func TestConfig_Validate_EscalationShorterThanBudget_LogsWarn(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	cfg := defaultConfig()
+	applyPlanDefaults(cfg)
+	applyEscalationDefaults(cfg)
+	cfg.MaxRecoveryAttempts = 3
+	cfg.DiagnosticModelEscalation = []string{"tier1-only"} // length 1 < 3-1=2
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: unexpected error: %v", err)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "escalation array shorter than recovery budget") {
+		t.Errorf("captured log = %q, want containing 'escalation array shorter than recovery budget'", logged)
 	}
 }
 

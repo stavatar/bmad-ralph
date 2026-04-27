@@ -57,6 +57,14 @@ type TemplateData struct {
 	HasEscalationHistory bool // true when params.EscalationHistory has entries
 	HasRecentCommits     bool // true when params.RecentCommits has entries
 
+	// Story 31-4 (Epic 31): gate for the "## Diagnostic Tier" section. Set when
+	// the recovery loop has escalated to a stronger diagnostic model AND that
+	// model differs from the previous one (the inequality guard prevents
+	// rendering the section with identical model names when escalation is
+	// configured shorter than the recovery budget — RunDiagnostic populates
+	// this field, callers do not set it directly).
+	IsEscalatedTier bool
+
 	// Stage 2: string fields for caller convenience / type grouping.
 	// Injected via replacements map, NOT via {{.FieldName}} in templates.
 	TaskContent          string

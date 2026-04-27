@@ -32,6 +32,9 @@ serena_sync_trigger: "task"
 findings_chunk_size: 0
 min_progress_turns: 3
 diagnostic_model: "claude-haiku-4-5"
+diagnostic_model_escalation:
+  - claude-sonnet-4-6   # 2nd diagnostic call (RecoveryAttempts=1)
+  - claude-opus-4-7     # 3rd diagnostic call (RecoveryAttempts=2)
 rewrite_model: "claude-haiku-4-5"
 regen_model: "claude-sonnet-4-6"
 tail_replan_max: 1

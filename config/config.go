@@ -4,8 +4,10 @@ import (
 	_ "embed" // Required for //go:embed directive
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -73,6 +75,13 @@ type Config struct {
 	VerifyCommand              string             `yaml:"verify_command"`
 	MinProgressTurns           int                `yaml:"min_progress_turns"`
 	DiagnosticModel            string             `yaml:"diagnostic_model"`
+	// Story 31-4 (Epic 31): progressive model escalation along the recovery
+	// loop. Empty array → escalation disabled (DiagnosticModelForAttempt always
+	// returns DiagnosticModel — backward compat). When non-empty, escalation[i]
+	// is used for recovery attempt i+1 (i.e. attempt 1 → escalation[0],
+	// attempt 2 → escalation[1], ...). Validate enforces
+	// len(escalation) <= MaxRecoveryAttempts and rejects empty entries.
+	DiagnosticModelEscalation  []string           `yaml:"diagnostic_model_escalation"`
 	RewriteModel               string             `yaml:"rewrite_model"`
 	RegenModel                 string             `yaml:"regen_model"`
 	TailReplanMax              int                `yaml:"tail_replan_max"`
@@ -157,7 +166,19 @@ const (
 	// Story 31-1 (Epic 31): economic bound on diagnostic-driven recovery actions
 	// per task. After 3 actions handleExhausted halts independent of verdict choice.
 	DefaultMaxRecoveryAttempts = 3
+)
 
+// DefaultDiagnosticModelEscalation is the default progressive model chain for
+// the recovery loop (Story 31-4 / Epic 31): Haiku → Sonnet → Opus. It is a
+// `var` because Go does not allow const slice literals; consumers MUST treat
+// it as read-only. applyEscalationDefaults defensive-copies it into Config to
+// protect against external mutation.
+var DefaultDiagnosticModelEscalation = []string{
+	"claude-sonnet-4-6", // 2nd attempt (RecoveryAttempts=1)
+	"claude-opus-4-7",   // 3rd attempt (RecoveryAttempts=2)
+}
+
+const (
 	// C-2 review-capitulation fix limits (Story 28.7). Untyped int literals
 	// (per code-quality-patterns: "Typed constant in untyped const block").
 	DefaultReviewSessionFailedRetryLimit = 3 // 3 retries on review session crash without output (type 1)
@@ -219,6 +240,13 @@ func applyEscalationDefaults(cfg *Config) {
 	}
 	if cfg.DiagnosticModel == "" {
 		cfg.DiagnosticModel = DefaultDiagnosticModel
+	}
+	// Story 31-4: defensive copy of DefaultDiagnosticModelEscalation so consumer
+	// mutations to cfg.DiagnosticModelEscalation cannot leak into the package-
+	// level Default* slice. nil → set; non-nil (incl. user-provided empty []) →
+	// preserve as-is (empty array signals "escalation disabled" — backward compat).
+	if cfg.DiagnosticModelEscalation == nil {
+		cfg.DiagnosticModelEscalation = append([]string(nil), DefaultDiagnosticModelEscalation...)
 	}
 	if cfg.RewriteModel == "" {
 		cfg.RewriteModel = DefaultRewriteModel
@@ -507,7 +535,55 @@ func (c *Config) Validate() error {
 	if c.MaxRecoveryAttempts < 1 || c.MaxRecoveryAttempts > 10 {
 		return fmt.Errorf("config: validate: max_recovery_attempts must be in [1, 10], got %d", c.MaxRecoveryAttempts)
 	}
+	// Story 31-4 (Epic 31): diagnostic_model_escalation must not exceed the
+	// recovery budget (each entry maps to attempt index N+1; entries past
+	// MaxRecoveryAttempts can never fire because handleExhausted halts first).
+	// Empty entries are rejected (TrimSpace check) — accidental "" or "   "
+	// would silently fall back to base model on that tier.
+	if len(c.DiagnosticModelEscalation) > c.MaxRecoveryAttempts {
+		return fmt.Errorf("config: validate: diagnostic_model_escalation length (%d) exceeds max_recovery_attempts (%d)",
+			len(c.DiagnosticModelEscalation), c.MaxRecoveryAttempts)
+	}
+	for i, model := range c.DiagnosticModelEscalation {
+		if strings.TrimSpace(model) == "" {
+			return fmt.Errorf("config: validate: diagnostic_model_escalation[%d] is empty", i)
+		}
+	}
+	// Soft warn when the array covers fewer than (MaxRecoveryAttempts - 1)
+	// tiers — late attempts will reuse the base model. Validate stays
+	// non-fatal here; package-level slog.Default is used because Validate
+	// has no Runner.logger context (mirrors Story 31-1 LoadEscalationState
+	// migration log pattern).
+	if len(c.DiagnosticModelEscalation) > 0 && len(c.DiagnosticModelEscalation) < c.MaxRecoveryAttempts-1 {
+		slog.Default().Warn("config: validate: escalation array shorter than recovery budget — late attempts will reuse base model",
+			"escalation_len", len(c.DiagnosticModelEscalation),
+			"max_recovery_attempts", c.MaxRecoveryAttempts,
+		)
+	}
 	return nil
+}
+
+// DiagnosticModelForAttempt returns the diagnostic model name to use for the
+// given recovery attempt index (Story 31-4 / Epic 31). Implements progressive
+// model escalation along the recovery loop:
+//
+//	attempt = 0 → DiagnosticModel (base model used by the first diagnostic call)
+//	attempt = N → DiagnosticModelEscalation[N-1] when N-1 < len(escalation)
+//	otherwise   → DiagnosticModel (defensive fallback)
+//
+// Negative attempt is treated as fallback (defensive — should not happen in
+// production but hand-built test Configs may pass -1 to exercise the branch).
+// Empty DiagnosticModelEscalation array → all attempts return DiagnosticModel
+// (backward compat).
+//
+// Covered by TestConfig_DiagnosticModelForAttempt_Table /
+// TestConfig_DiagnosticModelForAttempt_EmptyArray.
+func (c *Config) DiagnosticModelForAttempt(attempt int) string {
+	idx := attempt - 1
+	if idx >= 0 && idx < len(c.DiagnosticModelEscalation) {
+		return c.DiagnosticModelEscalation[idx]
+	}
+	return c.DiagnosticModel
 }
 
 // ResolvePath resolves a file through the three-level fallback chain:
