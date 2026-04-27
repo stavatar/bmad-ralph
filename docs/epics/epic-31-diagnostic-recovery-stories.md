@@ -1,6 +1,6 @@
 # Epic 31 — Diagnostic Memory & Re-invocation
 
-**Status:** drafted
+**Status:** drafted (v3.0 — переход от прескриптивных правил к фактическому контексту + diagnostic heuristics)
 **Author:** Степан
 **Date:** 2026-04-27
 **Priority:** HIGH
@@ -10,14 +10,15 @@
 
 ## User Value
 
-После закрытия эпика ралф **сам разберётся с архитектурными конфликтами** в задачах, не падая с ошибкой `execute attempts exhausted`:
-- Диагностический советник (Haiku) **видит память** о предыдущих попытках восстановления и не повторяет неудачный вердикт.
+После закрытия эпика ралф **сам разбирается с архитектурными конфликтами** в задачах, не падая с ошибкой `execute attempts exhausted`:
+- Диагностический советник (Haiku) **видит фактическую историю** предыдущих попыток восстановления (`LastDiagnosticVerdict`, `EscalationHistory`, `RecentCommits`) и сам решает что делать.
 - На повторных исчерпаниях диагностика **снова срабатывает** (а не бесшумно падает).
-- В правилах промпта **архитектурный конфликт с существующим кодом** приоритетнее формальной неполноты AC — ралф правильно выбирает `epic_regen` вместо `rewrite` для duplicate-registration сценариев.
+- Промпт диагностики содержит **diagnostic heuristics** (вопросы для собственного анализа Haiku, таблица уровней корневой проблемы), а **не прескриптивные правила first-match-wins** — Haiku применяет judgement, не keyword-matching.
+- Формат ответа требует поле `ANALYSIS:` перед `ACTION:` — заставляет модель **рассуждать о причинах** до выбора verdict'а.
 - STUCK-ветка имеет ту же гарантию что EXHAUSTED — диагностика и сходимость через `MaxRecoveryAttempts`.
-- Сходимость гарантирована: max 3 recovery iterations + halt с явным human-review сигналом.
+- Сходимость гарантирована **экономическим лимитом** (`MaxRecoveryAttempts=3`), не архитектурными правилами — Haiku свободна выбирать любой verdict (включая повторение) пока бюджет не исчерпан.
 
-После Эпика 31 застрявшая задача `app.ts` на codeLearnPlatform разрешится автоматически после перезапуска (без ручных правок целевого проекта — per `feedback_no_manual_fixes`).
+После Эпика 31 застрявшая задача `app.ts` на codeLearnPlatform разрешается автоматически после перезапуска (без ручных правок целевого проекта — per `feedback_no_manual_fixes`).
 
 ---
 
@@ -25,11 +26,11 @@
 
 | FR | Story | Severity | Что закрывает |
 |---|---|---|---|
-| FR1 | 31-1 | HIGH | Reset diagnostic flag + recovery counter convergence (foundation) |
-| FR2 | 31-2 | HIGH | Diagnostic prompt with memory + rule reordering (priority fix) |
-| FR3 | 31-3 | HIGH | STUCK path symmetric coverage (architectural completeness) |
+| FR1 | 31-1 | HIGH | Reset diagnostic flag + recovery counter + economic convergence guard |
+| FR2 | 31-2 | HIGH | Rich factual context (escalation history + recent commits) + Diagnostic Heuristics + ANALYSIS field — без mandatory progression rules |
+| FR3 | 31-3 | HIGH | STUCK path symmetric coverage (extract `runDiagnosticAndRoute` helper) |
 
-**Tech-spec source:** `docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md` (Final v2.0).
+**Tech-spec source:** `docs/analysis/2026-04-27-epic31-diagnostic-recovery-design.md` (Final v3.0).
 
 ---
 
@@ -38,7 +39,8 @@
 **Затрагиваемые модули:**
 - `runner/runner.go:Execute` — Execute loop EXHAUSTED ветка (~lines 2190-2300), STUCK ветка (~lines 1800)
 - `runner/escalation.go` — `TaskEscalation` struct, `handleExhausted`, `handleStuck`, `DiagnosticParams`, `RunDiagnostic`
-- `runner/prompts/diagnostic.md` — промпт диагностики (Decision Rubric reorder + новая memory секция)
+- `runner/prompts/diagnostic.md` — промпт диагностики (полная переделка: Diagnostic Heuristics вместо Decision Rubric, ANALYSIS field, Anti-pattern section)
+- `runner/git.go` — новый метод `Git.LogForTask(ctx, taskHash, n) ([]string, error)`
 - `config/config.go` — новый `MaxRecoveryAttempts int` field + Default constant + Validate
 - `config/defaults.yaml` — новый key
 
@@ -47,6 +49,11 @@
 - Existing `escalationHalt` константа (`escalation.go:112`) с семантикой «halt run, call human, no skip» — **переиспользуем**, не создаём дубликат
 - Story D.3 «Enum switch completeness across ALL callsites» — switch на `result.Action` в `handleExhausted`/`handleSpinning`/`handleFilterToZero` синхронны
 - `WasRewritten` поле остаётся (для логов/тестов), но routing на нём убран в Story 31-3
+
+**Принципиальное отличие v3.0 от v2.0:**
+- НЕ добавляем «Mandatory progression rules» — это зажимало Haiku для новых неожиданных ситуаций
+- НЕ переписываем Decision Rubric с keyword-triggers (`already present`, `duplicate` → `epic_regen`)
+- ВМЕСТО этого: **расширяем фактический контекст** + **заменяем правила на эвристики** + **требуем ANALYSIS поле** в ответе
 
 **Naming convention (v2.25):**
 - Per-task fields: PascalCase (`RecoveryAttempts`, `LastDiagnosticVerdict`)
@@ -62,8 +69,8 @@ Level 0 (foundation):
   31-1 (counter + reset)  ←── independent, прокидывает поля для 31-2 и 31-3
 
 Level 1 (extensions):
-  31-2 (memory + prompt)  ←── depends on 31-1 (uses LastDiagnosticVerdict field)
-  31-3 (STUCK symmetric)  ←── depends on 31-1 (uses RecoveryAttempts), independent of 31-2
+  31-2 (rich context + heuristics)  ←── depends on 31-1 (uses LastDiagnosticVerdict + RecoveryAttempts)
+  31-3 (STUCK symmetric)            ←── depends on 31-1 (uses RecoveryAttempts), independent of 31-2
 ```
 
 Stories 31-2 и 31-3 могут реализовываться параллельно после 31-1 merge.
@@ -85,7 +92,7 @@ Stories 31-2 и 31-3 могут реализовываться параллел�
 
 As a Ralph user encountering a task that exhausted retries (10/10 attempts),
 I want the diagnostic-driven recovery loop to track total recovery attempts and reset the diagnostic flag after each non-trivial recovery action,
-So that a second exhaustion triggers a fresh diagnostic call (with memory of prior verdict via Story 31-2), and convergence is guaranteed via `MaxRecoveryAttempts` config.
+So that a second exhaustion triggers a fresh diagnostic call (with factual memory via Story 31-2), and convergence is guaranteed via `MaxRecoveryAttempts` economic bound.
 
 #### Acceptance Criteria
 
@@ -123,7 +130,7 @@ case escalationRewrite:
 
 **AC-8:** Execute loop **НЕ сбрасывает** флаг после `escalationRetry` / `escalationContinue` — контекст не изменился.
 
-**AC-9:** `handleExhausted` (`escalation.go:552`) convergence guard в самом начале функции:
+**AC-9:** `handleExhausted` (`escalation.go:552`) economic guard в самом начале функции:
 ```go
 if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
     log.Warn("[escalation] max recovery attempts reached, halting for human review",
@@ -132,6 +139,8 @@ if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
     return escalationHalt, nil  // переиспользуем existing escalationHalt
 }
 ```
+
+**Принципиальное замечание:** этот guard — **бюджетный лимит**, не правило выбора verdict'а. Haiku свободна выбрать **любой** verdict (включая повторение `rewrite` если она обоснованно считает что нужен ещё один rewrite на другой части проблемы), пока бюджет не исчерпан.
 
 **AC-10:** `TestExecute_DiagnosticDoneReset_AfterRewrite` — после `escalationRewrite`: `taskEsc.DiagnosticDone == false`, `RecoveryAttempts == 1`, `LastDiagnosticVerdict == "rewrite"`.
 
@@ -149,7 +158,7 @@ if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
 
 **AC-17:** `TestLoadEscalationState_OldFormat_ZeroValueDefaults` — старый state.json без новых полей → корректный load с zero-value.
 
-**AC-18:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все 8 пакетов PASS.
+**AC-18:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
 
 #### Tasks / Subtasks
 
@@ -158,7 +167,7 @@ if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
 - [ ] **T3:** Добавить `MaxRecoveryAttempts` в `config.Config` + `DefaultMaxRecoveryAttempts` + Validate.
 - [ ] **T4:** `defaults.yaml` — новый key.
 - [ ] **T5:** Execute loop — изменить switch для `escalationRewrite`/`escalationEpicRegen`/`escalationDecompose` (3 case'а с counter increment + reset DiagnosticDone + persistEscalation).
-- [ ] **T6:** `handleExhausted` — convergence guard в начале функции.
+- [ ] **T6:** `handleExhausted` — economic guard в начале функции.
 - [ ] **T7:** Тесты AC-10..AC-17 (~8 unit тестов).
 - [ ] **T8:** `go build/vet/test` зелёные.
 
@@ -171,147 +180,137 @@ if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
 
 **Реиспользование `escalationHalt`:** существующая константа (`escalation.go:112`) с handleHalt routing в `runner.go:1005` — НЕ создаём новую константу, переиспользуем семантику «halt run, call human».
 
+**Economic guard, не архитектурное правило:** guard в начале `handleExhausted` ограничивает **общее число recovery actions**, но не предписывает Haiku какой verdict выбрать. Это критическая часть философии v3.0 — конвергенция через бюджет, гибкость через свободу диагностики.
+
 ---
 
-### Story 31-2: Diagnostic memory + prompt rule reordering
+### Story 31-2: Rich factual context + Diagnostic Heuristics (NO prescriptive rules)
 
 **Status:** drafted
 **Severity:** HIGH
-**Estimate:** ~1.5 часа
+**Estimate:** ~2 часа
 **Dependencies:** Story 31-1 (uses `LastDiagnosticVerdict`/`LastDiagnosticReason`/`RecoveryAttempts` fields)
 
 #### User Story
 
-As a Ralph user where the first diagnostic verdict (e.g. `rewrite`) didn't resolve the architectural conflict,
-I want the second diagnostic call to know about the previous verdict and be guided by mandatory progression rules to choose a different action,
-And I want the Decision Rubric to prioritize «conflict with existing implementation» over «AC incomplete»,
-So that ralph correctly escalates from `rewrite` → `epic_regen` → `decompose` → `escalationHalt` instead of looping the same verdict.
+As a Ralph user where the first diagnostic verdict (e.g. `rewrite`) didn't fully resolve the architectural conflict,
+I want the second diagnostic call to receive **rich factual context** about prior attempts (last verdict, escalation history, recent commits) without prescriptive «mandatory progression» rules,
+And I want the prompt to provide **diagnostic heuristics** (analytical questions + level table) instead of first-match-wins keyword-triggered rules,
+And I want the response format to require an `ANALYSIS:` field forcing causal reasoning before `ACTION:`,
+So that Haiku **applies its own judgement** to choose the right verdict (potentially repeating one if there's progress, switching levels if nothing changed) — without being zipped up by rigid rules for unforeseen architectural problems.
 
 #### Acceptance Criteria
 
-**AC-1:** `DiagnosticParams` расширен 3 новыми полями:
+**AC-1:** `DiagnosticParams` расширен 5 новыми полями (фактический контекст, не прескрипции):
 ```go
-LastDiagnosticVerdict string
-LastDiagnosticReason  string
-RecoveryAttempts      int
+LastDiagnosticVerdict   string             // "rewrite" | "epic_regen" | "decompose" | ""
+LastDiagnosticReason    string             // обоснование предыдущего verdict
+RecoveryAttempts        int                // total recovery actions on this task
+EscalationHistory       []EscalationStep   // последние 5 events
+RecentCommits           []string           // последние 3-5 commits с тегом [task:hash]
 ```
 
-**AC-2:** `TemplateData` имеет `HasPreviousVerdict bool`.
+**AC-2:** `TemplateData` имеет `HasPreviousVerdict bool`, `HasEscalationHistory bool`, `HasRecentCommits bool`.
 
-**AC-3:** Новые placeholder'ы `__LAST_VERDICT__`, `__LAST_REASON__`, `__RECOVERY_ATTEMPTS__` в template-replacement map.
+**AC-3:** Новые placeholder'ы `__LAST_VERDICT__`, `__LAST_REASON__`, `__RECOVERY_ATTEMPTS__`, `__ESCALATION_HISTORY__`, `__RECENT_COMMITS__` в template-replacement map.
 
-**AC-4:** В `runner/prompts/diagnostic.md` добавлена секция (рендерится только при `HasPreviousVerdict=true`):
+**AC-4:** Новый Git API `Git.LogForTask(ctx, taskHash string, n int) ([]string, error)` — возвращает commit messages с tag `[task:hash]`, max N штук. Mock в `testutil`.
 
-```markdown
-{{- if .HasPreviousVerdict }}
-
-## Previous Recovery Attempt
-
-Runner already tried recovery on this task once and it did NOT resolve the
-issue (the task is stuck again with same/related symptoms):
-
-- **Last verdict:** __LAST_VERDICT__
-- **Last reason:** __LAST_REASON__
-- **Recovery attempts so far:** __RECOVERY_ATTEMPTS__
-
-**Mandatory progression rules (HIGHEST PRIORITY):**
-
-- If last verdict was `rewrite` → choose `epic_regen` (the rewrite did not
-  fix the underlying conflict; the issue is at the epic plan level, not the
-  task description level).
-- If last verdict was `epic_regen` → choose `decompose` (epic regeneration
-  did not produce a workable plan; force breakdown into smaller pieces).
-- If last verdict was `decompose` → choose `smoke_test` (cross-model verification
-  may reveal whether findings are real before further escalation).
-
-Do NOT repeat the previous verdict — runner has already enforced retry on it.
-{{- end }}
-```
-
-**AC-5:** Decision Rubric в `diagnostic.md` переписан с новой приоритезацией:
-
-```markdown
-## Decision Rubric
-
-Apply these rules in order — the first matching rule wins:
-
-0. (HIGHEST PRIORITY when "Previous Recovery Attempt" section exists) Follow
-   the mandatory progression rules above. Do NOT repeat the previous verdict.
-
-1. AC requires implementing functionality that ALREADY EXISTS in another file
-   in the repo (verify_output shows `already present`, `already registered`,
-   `duplicate`, `redefinition`; OR LEARNINGS / file tree show pre-existing
-   implementation of the same identifier the task names) → `epic_regen`
-   (the conflict is at epic plan level, not task description level).
-
-2. The task covers 2+ independent artifacts, or findings accumulate each
-   cycle (scope too large) → `decompose`.
-
-3. Findings point to a conflict with other tasks in the epic (expected file
-   already modified by a different task, ordering issue, shared-state collision)
-   → `epic_regen`.
-
-4. AC is incomplete, ambiguous, or the executor cannot understand the goal
-   AND no architectural conflict found → `rewrite`.
-
-5. Findings repeat textually (hallucination) or the reviewer contradicts
-   itself → `smoke_test`.
-
-6. Otherwise, if the task is making progress → `continue`; if stalled on a
-   missing prerequisite (module/API/table that does not exist yet) →
-   `prerequisite`.
-```
-
-**AC-6:** `handleExhausted` populate'ит params полями из `taskEsc`:
+**AC-5:** `handleExhausted` populate'ит params расширенными полями:
 ```go
+recentCommits, _ := r.Git.LogForTask(ctx, TaskHash(taskEsc.CurrentTaskText), 5)
+
 params := DiagnosticParams{
-    ...
+    ...existing fields...
     LastDiagnosticVerdict: taskEsc.LastDiagnosticVerdict,
     LastDiagnosticReason:  taskEsc.LastDiagnosticReason,
     RecoveryAttempts:      taskEsc.RecoveryAttempts,
+    EscalationHistory:     taskEsc.EscalationHistory[lastN:],
+    RecentCommits:         recentCommits,
 }
 ```
 
-**AC-7:** `RunDiagnostic` template-rendering обрабатывает `HasPreviousVerdict` корректно (rendering при non-empty `LastDiagnosticVerdict`).
+**AC-6 (anti-pattern guard):** `prompts/diagnostic.md` **НЕ содержит** строки `Mandatory progression rules` (substring count = 0). Это ключевая anti-rigidity проверка.
 
-**AC-8:** `TestRunDiagnostic_FirstCall_NoHistory_NoSection` — `params.LastDiagnosticVerdict==""` → секция «Previous Recovery Attempt» отсутствует в rendered prompt.
+**AC-7 (anti-pattern guard):** `prompts/diagnostic.md` **НЕ содержит** ни одного из substring'ов: `first-match-wins`, `in order of priority`, `highest priority` (substring count = 0). Decision Rubric с приоритезированными правилами должен быть удалён полностью.
 
-**AC-9:** `TestRunDiagnostic_SecondCall_AfterRewrite_PromptHasHistory` — `params.LastDiagnosticVerdict="rewrite"` + `LastDiagnosticReason="..."` → секция присутствует с правильными substitutions.
+**AC-8:** `prompts/diagnostic.md` содержит секцию `## Diagnostic Heuristics` с **четырьмя** пронумерованными группами вопросов (substring count «**1.**», «**2.**», «**3.**», «**4.**» в Heuristics секции ≥ 4):
+- 1. Что именно НЕ работает? (причинно-следственный анализ)
+- 2. На каком уровне находится корневая проблема? (таблица уровней)
+- 3. Что мы УЖЕ пробовали? (использование Previous Recovery section)
+- 4. Изменилось ли что-то с прошлой попытки? (сравнение verify_output / dirty_files / commits)
 
-**AC-10:** `TestPrompt_Diagnostic_HasMandatoryProgressionSection` — substring `Mandatory progression rules` присутствует в template (после `{{- if .HasPreviousVerdict }}`).
+**AC-9:** `prompts/diagnostic.md` содержит таблицу уровней корневой проблемы с **6 строками**: `Реализация в коде`, `Описание задачи`, `План эпика`, `Размер задачи`, `Зависимость`, `Хаос ревью` — каждая строка содержит признаки и подходящий action. Таблица помечена как **карта диагностических уровней**, не правила first-match-wins.
 
-**AC-11:** `TestPrompt_Diagnostic_RuleOneIsConflict` — Decision Rubric rule 1 содержит substring'и `ALREADY EXISTS` AND `already present` AND `epic_regen`.
+**AC-10:** `prompts/diagnostic.md` содержит секцию `## Anti-pattern` с **явным предупреждением** против keyword-matching (substring `keyword-matching` или `НЕ используй` присутствует) и пример причинного анализа.
 
-**AC-12:** `TestPrompt_Diagnostic_RuleFourIsAcIncomplete` — старое «AC incomplete → rewrite» правило теперь rule 4 + содержит фразу `no architectural conflict found`.
+**AC-11:** Формат ответа изменён: добавлено поле `ANALYSIS:` перед `ACTION:`:
+```
+ANALYSIS: <2-3 sentence analysis of root cause and which level the problem is at>
+ACTION: continue|rewrite|prerequisite|decompose|epic_regen|smoke_test
+REASON: <one-line concise reasoning for the chosen action>
+```
 
-**AC-13:** `TestPrompt_Diagnostic_NoFalseDuplicateRules` — НЕТ дублирования правила «conflict with other tasks in the epic» (rule 3 остаётся для intra-epic conflict; rule 1 для existing-code conflict — два разных сценария).
+**AC-12:** Парсер `RunDiagnostic` корректно разбирает 3-строчный формат (ANALYSIS, ACTION, REASON). Если `ANALYSIS:` line отсутствует (старый формат) — backward compat: парсер не падает, поле `Analysis` пустое, ACTION/REASON parse'ятся как раньше.
 
-**AC-14:** Backward compat — `DiagnosticParams` со старыми полями (без LastDiagnosticVerdict) работает (`HasPreviousVerdict=false` skip section, остальной промпт неизменен).
+**AC-13:** `prompts/diagnostic.md` содержит условную секцию `## Previous Recovery Attempt` (рендерится при `HasPreviousVerdict=true`) с **фактическими** данными (Last verdict, Last reason, Recovery attempts so far) и **явным указанием что это факт, не предписание**: «Это факт, не предписание. Используй эту информацию в твоём анализе» + «Возможно нужен тот же verdict ещё раз если он адресовал часть проблемы. Решение — за тобой».
 
-**AC-15:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
+**AC-14:** `prompts/diagnostic.md` содержит условные секции `## Escalation History` и `## Recent Commits for This Task` (рендерятся при соответствующих `Has*` флагах).
+
+**AC-15:** `TestRunDiagnostic_FirstCall_NoHistory_NoSection` — `params.LastDiagnosticVerdict==""` → секции «Previous Recovery Attempt» / «Escalation History» / «Recent Commits» отсутствуют в rendered prompt.
+
+**AC-16:** `TestRunDiagnostic_SecondCall_HasPreviousVerdict_PromptHasFactualHistory` — `params.LastDiagnosticVerdict="rewrite"` → секция присутствует с фактическими substitutions, **И** проверяется что в prompt'е НЕТ прескрипций «choose X next» / «must choose» / «mandatory».
+
+**AC-17:** `TestPrompt_Diagnostic_NoMandatoryProgression` — substring count `Mandatory progression rules` в template = 0.
+
+**AC-18:** `TestPrompt_Diagnostic_NoFirstMatchWins` — substring count `first-match-wins` + `in order of priority` + `highest priority` = 0.
+
+**AC-19:** `TestPrompt_Diagnostic_HasHeuristicQuestions` — substring count `Diagnostic Heuristics` = 1, и количество пронумерованных вопросов («**1.**», «**2.**», «**3.**», «**4.**») в этой секции ≥ 4.
+
+**AC-20:** `TestPrompt_Diagnostic_HasLevelTable` — substring'и `Реализация в коде`, `Описание задачи`, `План эпика`, `Размер задачи`, `Зависимость`, `Хаос ревью` присутствуют (count ≥ 6).
+
+**AC-21:** `TestPrompt_Diagnostic_HasAntiPatternSection` — substring `Anti-pattern` присутствует, substring `keyword-matching` или `НЕ используй` присутствует.
+
+**AC-22:** `TestRunDiagnostic_AnalysisFieldParsed` — ответ Haiku вида `ANALYSIS: ...\nACTION: rewrite\nREASON: ...` корректно парсится (Analysis, Action, Reason все заполнены).
+
+**AC-23:** `TestRunDiagnostic_OldFormat_BackwardCompat` — ответ без `ANALYSIS:` (старый формат `ACTION: ...\nREASON: ...`) парсится корректно (Analysis пустое, Action/Reason заполнены).
+
+**AC-24:** `TestGitClient_LogForTask_ReturnsTaggedCommits` — реальный git тест с фикстурой, 3 commits с тегом `[task:abc123]` → возвращает 3 messages.
+
+**AC-25:** `go build ./...`, `go vet ./...`, `go test ./... -count=1` — все пакеты PASS.
 
 #### Tasks / Subtasks
 
-- [ ] **T1:** Расширить `DiagnosticParams` 3 новыми полями.
-- [ ] **T2:** Расширить `TemplateData` полем `HasPreviousVerdict`.
-- [ ] **T3:** Добавить новые placeholder'ы в template-replacement map в `RunDiagnostic`.
-- [ ] **T4:** Прочитать существующий `prompts/diagnostic.md` (71 строк) для понимания текущего формата.
-- [ ] **T5:** Переписать Decision Rubric в `diagnostic.md` (новый порядок 6 правил + новое rule 0).
-- [ ] **T6:** Добавить секцию `## Previous Recovery Attempt` в шаблон.
-- [ ] **T7:** В `handleExhausted` — populate'ить params полями из taskEsc после Story 31-1 fields доступны.
-- [ ] **T8:** Тесты AC-8..AC-13 (~6 unit тестов).
-- [ ] **T9:** `go build/vet/test` зелёные.
+- [ ] **T1:** Прочитать существующий `prompts/diagnostic.md` (~71 строка) для понимания текущего формата.
+- [ ] **T2:** Расширить `DiagnosticParams` 5 новыми полями.
+- [ ] **T3:** Расширить `TemplateData` тремя `Has*` bool полями.
+- [ ] **T4:** Добавить новые placeholder'ы в template-replacement map в `RunDiagnostic`.
+- [ ] **T5:** Реализовать `Git.LogForTask` (используя `git log --grep='[task:HASH]' -n N --format=%s`).
+- [ ] **T6:** Mock `Git.LogForTask` в `testutil`.
+- [ ] **T7:** **Удалить полностью** существующий Decision Rubric (numbered first-match-wins rules).
+- [ ] **T8:** Написать новую секцию `## Diagnostic Heuristics` (4 пронумерованных вопроса + таблица уровней).
+- [ ] **T9:** Написать секцию `## Anti-pattern` с примером причинного анализа.
+- [ ] **T10:** Изменить `## Output Format` — добавить `ANALYSIS:` line + объяснение «write before choosing ACTION».
+- [ ] **T11:** Добавить условные секции `## Previous Recovery Attempt`, `## Escalation History`, `## Recent Commits for This Task` (через `{{- if .HasX }}`).
+- [ ] **T12:** Расширить парсер `RunDiagnostic` для разбора `ANALYSIS:` (с backward compat).
+- [ ] **T13:** В `handleExhausted` — populate'ить params расширенными полями (после Story 31-1 fields доступны).
+- [ ] **T14:** Тесты AC-15..AC-24 (~10 unit тестов + 1 git integration test).
+- [ ] **T15:** `go build/vet/test` зелёные.
 
 #### Dev Notes
 
-**Production code change:** ~20 строк Go (DiagnosticParams + TemplateData + template-replacement map). ~50 строк markdown в diagnostic.md (новые правила + memory section).
-**Tests:** ~120-150 строк (5-6 unit тестов).
+**Production code change:** ~30-40 строк Go (DiagnosticParams + TemplateData + parser update + Git.LogForTask + handleExhausted populate). ~80-100 строк markdown в diagnostic.md (новые секции Heuristics + Anti-pattern + 3 conditional sections).
+**Tests:** ~250-300 строк (10 unit тестов + git integration test).
 
-**Главное archcитектурное изменение — приоритет правил:**
-- Старый порядок: `rewrite > decompose > epic_regen > smoke_test > continue/prerequisite`
-- Новый порядок: `mandatory progression > existing-code conflict > decompose > intra-epic conflict > rewrite > smoke_test > continue/prerequisite`
+**Принципиальная разница с v2.0:**
+- v2.0 хотел **«Mandatory progression rules»** + новый rule 1 «ALREADY EXISTS» с keywords — **отвергнуто**: зажимает Haiku для новых неожиданных архитектурных проблем
+- v3.0: расширяет **фактический контекст** (escalation history, recent commits) + заменяет правила на **аналитические вопросы** + требует **причинный анализ через ANALYSIS field**
 
-**Production verdict trace** (incident 03:09:43): Haiku написала reason «AC is incomplete — task requires removal of duplicate addContentTypeParser from import.routes.ts:52». **Это classic rule 1 trigger в новом промпте** — `verify_output` показывал `FST_ERR_CTP_ALREADY_PRESENT`, LEARNINGS упоминал дубликат → новый rule 1 («ALREADY EXISTS» / «already present») сработал бы первым → `epic_regen` вместо `rewrite`. Закрывает root cause.
+**Production verdict trace** (incident 03:09:43): Haiku написала reason «AC is incomplete — task requires removal of duplicate addContentTypeParser from import.routes.ts:52». **Это уже корректная диагностика** — Haiku увидела дубликат, увидела что spec не упоминает удаление, увидела LEARNINGS:354. Проблема была не в её анализе, а в том что Decision Rubric с first-match-wins правилами форсировал её на правило 1 «AC incomplete» прежде чем дойти до правила 3 «conflict». В v3.0 промпте таблица уровней показывает Haiku что «функционал уже реализован в другом файле» = **уровень плана эпика** → `epic_regen` — без жёсткой первой строки first-match-wins.
+
+**Свобода повторения verdict'а:** одно из ключевых требований — Haiku должна иметь право повторить тот же verdict если есть прогресс. Это явно прописано в секции «Previous Recovery Attempt»: «Возможно нужен тот же verdict ещё раз если он адресовал часть проблемы». Конвергенция гарантируется не запретом повторений, а economic guard'ом из 31-1.
+
+**Anti-pattern note важен:** прямое предупреждение «НЕ используй keyword-matching» нужно потому что LLM имеют сильный bias на pattern-matching — без явной инструкции рассуждать о причинах, модель скатится к keyword triggers даже без жёстких правил в промпте.
 
 ---
 
@@ -325,8 +324,8 @@ params := DiagnosticParams{
 #### User Story
 
 As a Ralph user where a task ends up stuck (no commit detected, not exhausted),
-I want the STUCK recovery path to use the same diagnostic-with-memory mechanism as EXHAUSTED (instead of hardcoded fast-paths),
-So that STUCK recovery has the same convergence guarantee and benefits from prompt rule improvements.
+I want the STUCK recovery path to use the same diagnostic-with-context mechanism as EXHAUSTED (instead of hardcoded fast-paths),
+So that STUCK recovery has the same convergence guarantee and benefits from rich factual context + diagnostic heuristics from Story 31-2.
 
 #### Acceptance Criteria
 
@@ -339,7 +338,7 @@ So that STUCK recovery has the same convergence guarantee and benefits from prom
 func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
     log := r.logger()
 
-    // 31-3: convergence guard (симметрично с handleExhausted из 31-1)
+    // 31-3: economic guard (симметрично с handleExhausted из 31-1)
     if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
         log.Warn("[escalation] max recovery attempts reached in STUCK path, halting", ...)
         return escalationHalt, nil
@@ -357,7 +356,7 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 }
 ```
 
-**AC-4:** M-2 fast path (`if taskEsc.WasRewritten { return r.handleEpicRegen(ctx, taskEsc) }`) **удалён** из `handleStuck` — routing теперь через диагностику.
+**AC-4:** M-2 fast path (`if taskEsc.WasRewritten { return r.handleEpicRegen(ctx, taskEsc) }`) **удалён** из `handleStuck` — routing теперь через диагностику с фактическим контекстом.
 
 **AC-5:** Step 2 hardcoded escalation (`if taskEsc.ErrorInjectionRetries >= 2 { return r.handleRewrite(ctx, taskEsc) }`) **удалён** — routing через диагностику с памятью.
 
@@ -413,10 +412,10 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 **Phase 1 (Level 0):** Story 31-1 — independent foundation, ~1.5h
 
 **Phase 2 (Level 1, параллельно):**
-- Story 31-2 (memory + prompt) — ~1.5h
+- Story 31-2 (rich context + heuristics) — ~2h
 - Story 31-3 (STUCK symmetric) — ~2h
 
-**Total estimate:** ~5 часов работы команды.
+**Total estimate:** ~5-6 часов работы команды.
 
 ---
 
@@ -427,25 +426,27 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 | Issue | Closed by |
 |---|---|
 | Одноразовая диагностика (`DiagnosticDone` flag never reset) | ✅ Story 31-1 |
-| Диагностика без памяти о предыдущих verdict'ах | ✅ Story 31-2 |
-| Decision Rubric неправильный приоритет (rewrite > epic_regen) | ✅ Story 31-2 |
+| Диагностика без фактического контекста о предыдущих попытках | ✅ Story 31-2 |
+| Decision Rubric с прескриптивными first-match-wins правилами зажимает анализ Haiku | ✅ Story 31-2 (заменён на Diagnostic Heuristics) |
+| Отсутствие требования причинного анализа в формате ответа | ✅ Story 31-2 (ANALYSIS field) |
 | STUCK path не имеет диагностики и сходимости | ✅ Story 31-3 |
-| Convergence guarantee для recovery loop | ✅ Story 31-1 (MaxRecoveryAttempts=3) |
+| Convergence guarantee для recovery loop | ✅ Story 31-1 (MaxRecoveryAttempts=3 economic bound) |
 
-После merge всех 3 stories → перезапуск ralph на codeLearnPlatform → застрявшая задача `app.ts` разрешится автоматически (через `epic_regen` после нового rule 1 в промпте).
+После merge всех 3 stories → перезапуск ralph на codeLearnPlatform → застрявшая задача `app.ts` разрешается автоматически (Haiku через causal analysis над расширенным контекстом + таблицу уровней корневой проблемы определит что функционал уже реализован в `import.routes.ts` → plan-level issue → `epic_regen`).
 
 ---
 
 ## Final Resolution
 
-После закрытия Эпика 31 ralph'у достаточно следующего пути для разрешения архитектурного конфликта:
+После закрытия Эпика 31 ралф'у достаточно следующего пути для разрешения архитектурного конфликта:
 
-1. **Первое исчерпание** (10 attempts) → диагностика → rule 1 в новом промпте триггерится на «verify_output `already present`» → verdict `epic_regen`
+1. **Первое исчерпание** (10 attempts) → диагностика **с богатым фактическим контекстом** (verify_output, learnings, file_tree, escalation_history, recent_commits) → Haiku применяет diagnostic heuristics: `ANALYSIS:` идентифицирует уровень корневой проблемы (план эпика — функционал уже реализован в другом файле) → `ACTION: epic_regen`
 2. `handleEpicRegen` перегенерирует план эпика с учётом существующего `import.routes.ts:20` → новые задачи без дублирования
-3. Если конфликт повторится в новом плане → второе исчерпание → диагностика **с памятью** (previous=`epic_regen`) → mandatory progression выбирает `decompose`
-4. `handleDecompose` разбивает на подзадачи → каждая решается по отдельности
-5. Если всё не помогло → `MaxRecoveryAttempts=3` triggers `escalationHalt` → emergency gate → human review с конкретным контекстом
+3. Если конфликт повторится — второе исчерпание → диагностика **с фактической памятью** видит previous=`epic_regen`, RecoveryAttempts=1, EscalationHistory, новые RecentCommits → Haiku **сама** решает: повторить `epic_regen` если есть прогресс, переключиться на `decompose` если ничего не изменилось, или повторить `rewrite` если изменилось но плохо — её judgement, не предписание промпта
+4. Если за 3 попытки не разрешилось → `MaxRecoveryAttempts=3` triggers `escalationHalt` → emergency gate → human review с конкретным контекстом
 
 **Wall time worst case:** ~80 минут per задача. Acceptable для autonomous run.
+
+**No mandatory rules**, **no keyword matching**, **no rigid progression** — Haiku принимает решения через causal analysis над фактами в рамках economic budget.
 
 **No manual fixes** в codeLearnPlatform — соответствует `feedback_no_manual_fixes` memory rule.

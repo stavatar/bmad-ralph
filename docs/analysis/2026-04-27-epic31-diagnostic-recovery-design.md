@@ -1,24 +1,47 @@
 # Эпик 31 — Diagnostic Memory & Re-invocation Design
 
-**Status:** Final v2.0 (ready for /create-epics-and-stories)
+**Status:** Final v3.0 (после переосмысления философии диагностики)
 **Author:** Степан + Claude (team-lead)
 **Date:** 2026-04-27
-**Prior versions:** v1.0 + critical review (3 CRITICAL + 5 HIGH closed via JSONL forensics + scope decisions)
+**Prior versions:**
+- v1.0 + critical review (3 CRITICAL + 5 HIGH closed via JSONL forensics)
+- v2.0 (single counter, prompt rule reorder, mandatory progression rules) — **отвергнута пользователем как слишком жёсткая**
+- v3.0 — переход от прескриптивных правил к фактическому контексту + diagnostic heuristics
+
+---
+
+## Принципиальное изменение философии (v3.0)
+
+**Что было плохо в v2.0:**
+- «Mandatory progression rules (HIGHEST PRIORITY)» жёстко форсировали последовательность `rewrite → epic_regen → decompose → smoke_test`
+- Новое rule 1 «ALREADY EXISTS» с фиксированными keywords (`already present`, `already registered`, `duplicate`, `redefinition`) — узко затачивает под конкретный incident
+- First-match-wins нумерованная иерархия правил режет способность Haiku взвешивать факторы
+
+**Что не так с этим подходом:**
+- Зажимает Haiku для **новых** архитектурных проблем которые мы не предвидели — другие keywords, другие конфликты
+- Не позволяет повторить тот же verdict если он реально починил часть проблемы (HIGH #3 из ревью v1.0)
+- Прескриптивные правила = pattern-matching на keywords, не **причинно-следственный анализ**
+
+**Цель v3.0:**
+
+**Диагностика-как-аналитик.** Дать Haiku **максимум фактического контекста** и **пространство для собственного рассуждения**, не предписывая выводы. Конвергенция гарантируется **экономическим лимитом** (`MaxRecoveryAttempts=3`), не архитектурными правилами.
+
+**Принцип:**
+
+> Мы НЕ прописываем какой verdict выбрать для какого сигнала. Диагностика должна анализировать причины из фактов, а не сопоставлять keywords с правилами.
 
 ---
 
 ## Контекст триггера
 
-Запуск ралфа на `codeLearnPlatform` 2026-04-27 (Эпики 28+29+30 fixes). Волны 1-2 прошли штатно, 6 задач закрыто. На задаче `app.ts rewrite` (волна 2, эпик `backend-core`) ралф застрял из-за архитектурного конфликта (`FST_ERR_CTP_ALREADY_PRESENT` — pre-existing `import.routes.ts:20` уже регистрирует тот же multipart parser).
+Запуск ралфа на `codeLearnPlatform` 2026-04-27 (Эпики 28+29+30 fixes). Волны 1-2 прошли штатно, 6 задач закрыто. На задаче `app.ts rewrite` ралф застрял из-за архитектурного конфликта (`FST_ERR_CTP_ALREADY_PRESENT` — pre-existing `import.routes.ts:20`). Поведение:
 
-Поведение ралфа:
 1. Исчерпание попыток → диагностика → вердикт `rewrite`
 2. `handleRewrite` сгенерировал новый текст задачи
 3. Счётчик сброшен → новый цикл → снова исчерпание
-4. На втором исчерпании **диагностика не запустилась** → `runner: execute attempts exhausted (10/10)` → run завершился `status=error`
-5. Каскадный пропуск всех зависимых эпиков
+4. На втором исчерпании **диагностика не запустилась** → run завершился `status=error`
 
-## Forensic анализ JSONL диагностической сессии (`88106e0e-440c-4ba9-bffe-4c7c6476f9bf.jsonl` @ 03:09)
+## Forensic анализ JSONL диагностической сессии (`88106e0e@03:09`)
 
 **Полный verdict от Haiku:**
 
@@ -30,21 +53,21 @@ REASON: AC is incomplete — task requires removal of duplicate
         making the task structurally unsatisfiable as written per LEARNINGS.md:354.
 ```
 
-**Что Haiku уже знала:**
-- ✅ Дубликат регистрации в `import.routes.ts:52` (через накопленный LEARNINGS.md)
-- ✅ Спецификация не упоминает удаление дубликата
-- ✅ Задача «structurally unsatisfiable as written»
+**Что Haiku УЖЕ ПРАВИЛЬНО АНАЛИЗИРОВАЛА:**
+- Дубликат регистрации в `import.routes.ts:52`
+- Спецификация не упоминает удаление дубликата
+- Задача «structurally unsatisfiable as written»
 
 **Почему всё-таки выбрала `rewrite` вместо `epic_regen`:**
 
 В `prompts/diagnostic.md` правила в Decision Rubric идут в порядке приоритета (first-match-wins):
 1. AC is incomplete → `rewrite`
 2. Task covers 2+ artifacts → `decompose`
-3. Conflict with other tasks → `epic_regen`
+3. Conflict with other tasks in epic → `epic_regen`
 
-Haiku сработала по правилу 1 («AC is incomplete» — формально верно), не дойдя до правила 3 (которое было бы корректным architecturally).
+Haiku сработала по правилу 1 (первое подошедшее), не дойдя до правила 3.
 
-**Главный инсайт:** проблема **не в недостатке контекста** у диагностики (Haiku видела всё нужное через LEARNINGS), а в **порядке правил в промпте**. Это prompt engineering, не архитектура.
+**Главный вывод:** Haiku **корректно диагностировала** проблему, но жёсткие правила в промпте не дали ей применить полный анализ для выбора verdict'а. **Решение:** убрать жёсткие правила, дать пространство для рассуждения.
 
 ---
 
@@ -62,7 +85,7 @@ if hasDirtyFiles && !taskEsc.DiagnosticDone {
 
 `DiagnosticDone` устанавливается в `true` после первой диагностики и **никогда не сбрасывается**. На втором исчерпании условие ложно → диагностика не вызывается → run падает с ошибкой.
 
-### Недостаток №2 — диагностика без памяти (`escalation.go:323-330`)
+### Недостаток №2 — диагностика без контекста о предыдущих попытках
 
 ```go
 type DiagnosticParams struct {
@@ -70,11 +93,11 @@ type DiagnosticParams struct {
 }
 ```
 
-Нет полей про предыдущие вердикты этой задачи. Промпт `diagnostic.md` соответственно не содержит секции «Previous Recovery Attempts».
+Нет полей про предыдущие вердикты, attempts, escalation history. Haiku работает «свежим взглядом» каждый раз без знания что уже пробовалось.
 
-### Недостаток №3 — приоритет правил в Decision Rubric неправильный
+### Недостаток №3 — Decision Rubric pre-определяет выводы вместо guidance
 
-Правило `rewrite` приоритетнее правила `epic_regen`. На реальном архитектурном конфликте Haiku формально-корректно выбирает `rewrite`, который не помогает.
+Текущие правила прескриптивны (`if X → choose Y`), а не аналитичны. Это ловушка для нестандартных архитектурных проблем.
 
 ### Недостаток №4 — STUCK path игнорирует диагностику (`escalation.go:475`)
 
@@ -82,15 +105,18 @@ type DiagnosticParams struct {
 
 ---
 
-## Дизайн фикса (Final v2.0)
+## Дизайн фикса (Final v3.0)
 
 ### Принцип
 
 **Маршрутизатор-диагностика должна:**
 1. Срабатывать на **каждом** исчерпании попыток (не только первом)
-2. Видеть **историю** предыдущих вердиктов (через единое поле `LastDiagnosticVerdict`)
-3. Иметь **корректный приоритет правил** в промпте — конфликт с существующим кодом важнее формальной неполноты AC
+2. Получать **богатый фактический контекст** о всех предыдущих попытках восстановления — без прескриптивных правил
+3. Иметь **diagnostic heuristics** в промпте (вопросы для анализа, не правила first-match-wins) — Haiku применяет judgement
 4. **Симметрично работать в STUCK ветке** — не только EXHAUSTED
+5. Обосновывать свой выбор через формат `ANALYSIS → ACTION → REASON` для повышения качества рассуждений
+
+---
 
 ### Story 31-1 — Reset diagnostic flag + recovery counter convergence
 
@@ -102,14 +128,14 @@ type DiagnosticParams struct {
 type TaskEscalation struct {
     // ... existing fields ...
 
-    // Story 31-1: единый счётчик и последний verdict для memory.
-    RecoveryAttempts        int    `json:"recovery_attempts"`        // total recovery actions (rewrite/epic_regen/decompose) per task
-    LastDiagnosticVerdict   string `json:"last_diagnostic_verdict"`  // "rewrite" | "epic_regen" | "decompose" | "smoke_test" | "" (no prior)
-    LastDiagnosticReason    string `json:"last_diagnostic_reason"`   // exact one-line reason from prior diagnostic call
+    // Story 31-1: фактическая история recovery actions
+    RecoveryAttempts        int    `json:"recovery_attempts"`        // total recovery actions per task
+    LastDiagnosticVerdict   string `json:"last_diagnostic_verdict"`  // последний выбранный verdict (for memory context)
+    LastDiagnosticReason    string `json:"last_diagnostic_reason"`   // обоснование последнего verdict
 }
 ```
 
-**Изменения в `runner.go:Execute` loop при exhausted ветке:**
+**Изменения в Execute loop (EXHAUSTED ветка):**
 
 ```go
 case escalationRewrite:
@@ -117,84 +143,87 @@ case escalationRewrite:
     consecutiveNoCommit = 0
     prevFindingsHash = ""
     hallucCount = 0
-    taskEsc.DiagnosticDone = false        // 31-1: следующее исчерпание снова вызовет диагностику
-    taskEsc.RecoveryAttempts++             // 31-1: считаем попытки восстановления
+    taskEsc.DiagnosticDone = false        // следующее исчерпание снова вызовет диагностику
+    taskEsc.RecoveryAttempts++
     taskEsc.LastDiagnosticVerdict = "rewrite"
     taskEsc.LastDiagnosticReason  = result.Reason
     r.persistEscalation(TaskHash(taskText), &taskEsc)
     continue
 
 case escalationEpicRegen:
-    executeAttempts = 0
-    // ... аналогично с LastDiagnosticVerdict = "epic_regen"
+    // аналогично с LastDiagnosticVerdict = "epic_regen"
 
 case escalationDecompose:
-    // decompose заменяет parent на подзадачи (новый task hash → новый taskEsc, fresh state)
-    // на parent'е увеличиваем счётчик для backward-trace, потом parent уходит из scope
-    taskEsc.RecoveryAttempts++
-    taskEsc.LastDiagnosticVerdict = "decompose"
-    r.persistEscalation(TaskHash(taskText), &taskEsc)
-    continue
+    // аналогично с LastDiagnosticVerdict = "decompose"
 ```
 
-**`escalationRetry` и `escalationContinue` НЕ сбрасывают флаг** — контекст не изменился, повторная диагностика бессмысленна.
+**`escalationRetry` и `escalationContinue` НЕ сбрасывают флаг** — контекст не изменился.
 
-**Convergence guarantee через `MaxRecoveryAttempts` config (default 3):**
+**Convergence guarantee — economic bound, не архитектурное правило:**
 
 ```go
 // config.go
 const DefaultMaxRecoveryAttempts = 3
 type Config struct {
     ...
-    MaxRecoveryAttempts int `yaml:"max_recovery_attempts"` // default 3, see DefaultMaxRecoveryAttempts
+    MaxRecoveryAttempts int `yaml:"max_recovery_attempts"` // default 3
 }
 ```
 
-В `handleExhausted` (`escalation.go:552`):
+В `handleExhausted` (`escalation.go:552`) — guard в начале:
 
 ```go
 func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
     log := r.logger()
 
-    // 31-1: convergence guard — если задача уже прошла max recovery attempts,
-    // принудительно эмитим halt, не вызывая diagnostic.
+    // 31-1: economic guard — после 3 любых попыток восстановления halt'имся.
+    // НЕ архитектурное правило выбора verdict'а; Haiku свободна выбирать любой
+    // verdict (включая повторение) до достижения этого лимита.
     if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
         log.Warn("[escalation] max recovery attempts reached, halting for human review",
             "attempts", fmt.Sprintf("%d", taskEsc.RecoveryAttempts),
             "last_verdict", taskEsc.LastDiagnosticVerdict)
-        return escalationHalt, nil  // существующий escalationHalt — переиспользуем (CRITICAL #1 ревью)
+        return escalationHalt, nil  // переиспользуем existing escalationHalt
     }
 
-    // ... existing code: gather context, call RunDiagnostic, switch on verdict ...
+    // ... continue with diagnostic call ...
 }
 ```
 
-**Acceptance criteria (Story 31-1):**
+**Принципиальное замечание:** этот guard — **бюджетный лимит**, не правило выбора verdict'а. Haiku может выбрать **любой** verdict (включая `rewrite` повторно если она обоснованно считает что нужен ещё один rewrite на другой части проблемы), пока бюджет не исчерпан.
 
-- AC-1: новые поля `RecoveryAttempts int`, `LastDiagnosticVerdict string`, `LastDiagnosticReason string` в `TaskEscalation` (с json tags)
-- AC-2: новый config `MaxRecoveryAttempts int` (default `DefaultMaxRecoveryAttempts = 3`) + `Validate()` (`>=1, <=10`)
+#### Acceptance criteria (Story 31-1):
+
+- AC-1: новые поля `RecoveryAttempts int`, `LastDiagnosticVerdict string`, `LastDiagnosticReason string` в `TaskEscalation`
+- AC-2: новый config `MaxRecoveryAttempts int` (default 3) + Validate range `[1, 10]`
 - AC-3: `defaults.yaml` содержит `max_recovery_attempts: 3`
-- AC-4: `LoadEscalationState` корректно восстанавливает новые поля; для старого state.json — zero-value defaults (BackCompat)
-- AC-5: Execute loop: после `escalationRewrite` — `DiagnosticDone=false`, `RecoveryAttempts++`, `LastDiagnosticVerdict="rewrite"`, persistEscalation
-- AC-6: Execute loop: симметрично после `escalationEpicRegen` — `LastDiagnosticVerdict="epic_regen"`
-- AC-7: Execute loop: симметрично после `escalationDecompose` — `LastDiagnosticVerdict="decompose"`
-- AC-8: Execute loop: НЕ сбрасывает флаг после `escalationRetry`/`escalationContinue`
-- AC-9: `handleExhausted` guard — при `RecoveryAttempts >= cfg.MaxRecoveryAttempts` → `return escalationHalt, nil` (переиспользует существующий `escalationHalt`, не создаёт новый)
-- AC-10: тест `TestExecute_DiagnosticDoneReset_AfterRewrite` — после `escalationRewrite`, `taskEsc.DiagnosticDone == false`, `taskEsc.RecoveryAttempts == 1`, `LastDiagnosticVerdict == "rewrite"`
-- AC-11: тест `TestExecute_DiagnosticDoneReset_AfterEpicRegen` — аналогично с `"epic_regen"`
-- AC-12: тест `TestExecute_DiagnosticDoneReset_AfterDecompose` — аналогично с `"decompose"`
-- AC-13: тест `TestExecute_DiagnosticDoneNotReset_AfterRetry` — после `escalationRetry`, `DiagnosticDone == true`, `RecoveryAttempts == 0`
-- AC-14: тест `TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt` — при `RecoveryAttempts >= 3`, диагностика не вызывается, return `escalationHalt`
-- AC-15: тест `TestConfig_Defaults_MaxRecoveryAttempts` — default 3
-- AC-16: тест `TestConfig_Validate_MaxRecoveryAttemptsLimits` — табличный (-1 invalid, 0 invalid, 1 valid, 3 valid, 10 valid, 11 invalid)
-- AC-17: тест `TestLoadEscalationState_OldFormat_ZeroValueDefaults` — старый state.json без новых полей → `RecoveryAttempts == 0`, `LastDiagnosticVerdict == ""`
+- AC-4: `LoadEscalationState` корректно восстанавливает новые поля; старый state.json → zero-value
+- AC-5: Execute loop при `escalationRewrite` — reset DiagnosticDone, RecoveryAttempts++, LastDiagnosticVerdict="rewrite", persistEscalation
+- AC-6: симметрично для `escalationEpicRegen` (LastDiagnosticVerdict="epic_regen")
+- AC-7: симметрично для `escalationDecompose` (LastDiagnosticVerdict="decompose")
+- AC-8: НЕ сбрасывает флаг для `escalationRetry`/`escalationContinue`
+- AC-9: `handleExhausted` economic guard — `RecoveryAttempts >= MaxRecoveryAttempts` → `escalationHalt`
+- AC-10: `TestExecute_DiagnosticDoneReset_AfterRewrite` — корректное состояние после rewrite
+- AC-11: `TestExecute_DiagnosticDoneReset_AfterEpicRegen`
+- AC-12: `TestExecute_DiagnosticDoneReset_AfterDecompose`
+- AC-13: `TestExecute_DiagnosticDoneNotReset_AfterRetry`
+- AC-14: `TestHandleExhausted_MaxRecoveryAttemptsReached_ReturnsHalt`
+- AC-15: `TestConfig_Defaults_MaxRecoveryAttempts`
+- AC-16: `TestConfig_Validate_MaxRecoveryAttemptsLimits`
+- AC-17: `TestLoadEscalationState_OldFormat_ZeroValueDefaults`
 - AC-18: build/vet/test green
 
 ---
 
-### Story 31-2 — Diagnostic prompt with previous-verdict memory
+### Story 31-2 — Rich factual context + diagnostic heuristics (NO prescriptive rules)
 
 **Файл:** `runner/escalation.go` (DiagnosticParams, RunDiagnostic), `runner/prompts/diagnostic.md`
+
+**Принципиальное отличие от v2.0:** мы НЕ добавляем «Mandatory progression rules» и НЕ переписываем Decision Rubric с keyword-triggers. Вместо этого:
+
+1. **Расширяем фактический контекст** — больше данных для собственного анализа Haiku
+2. **Заменяем Decision Rubric на Diagnostic Heuristics** — вопросы для размышления, не правила first-match-wins
+3. **Изменяем формат ответа** — добавляем `ANALYSIS:` field перед `ACTION:` для обоснования
 
 **Изменения в `DiagnosticParams`:**
 
@@ -202,16 +231,24 @@ func (r *Runner) handleExhausted(ctx context.Context, taskEsc *TaskEscalation) (
 type DiagnosticParams struct {
     // ... existing fields ...
 
-    // 31-2: history for second-iteration diagnostic
-    LastDiagnosticVerdict string  // "rewrite" | "epic_regen" | "decompose" | "" (no prior)
-    LastDiagnosticReason  string  // one-line reason from prior call
-    RecoveryAttempts      int     // count from TaskEscalation
+    // 31-2: фактический контекст о предыдущих попытках восстановления
+    LastDiagnosticVerdict   string  // "rewrite" | "epic_regen" | "decompose" | "" (no prior)
+    LastDiagnosticReason    string  // обоснование предыдущего verdict
+    RecoveryAttempts        int     // total recovery actions on this task
+
+    // 31-2: история эскалаций для понимания пути задачи
+    EscalationHistory       []EscalationStep  // последние 5 events (SPINNING/EXHAUSTED/FILTER_TO_ZERO/ENV_RECOVERY)
+
+    // 31-2: коммиты на этой задаче (что Claude уже зафиксировал)
+    RecentCommits           []string  // последние 3-5 commit messages с tag [task:hash]
 }
 ```
 
-**`handleExhausted` populate'ит history:**
+**`handleExhausted` populate'ит расширенные params:**
 
 ```go
+recentCommits, _ := r.Git.LogForTask(ctx, TaskHash(taskEsc.CurrentTaskText), 5)
+
 params := DiagnosticParams{
     TaskText:              taskEsc.CurrentTaskText,
     VerifyOutput:          verifyOutput,
@@ -222,95 +259,154 @@ params := DiagnosticParams{
     LastDiagnosticVerdict: taskEsc.LastDiagnosticVerdict,
     LastDiagnosticReason:  taskEsc.LastDiagnosticReason,
     RecoveryAttempts:      taskEsc.RecoveryAttempts,
+    EscalationHistory:     taskEsc.EscalationHistory[lastN:],
+    RecentCommits:         recentCommits,
 }
 ```
 
 **Изменения в `prompts/diagnostic.md`:**
 
-Добавить условную секцию (рендерится при `HasPreviousVerdict`):
+#### A. Заменяем Decision Rubric на Diagnostic Heuristics
+
+```markdown
+## Diagnostic Heuristics
+
+Прежде чем выбрать action, проведи собственный анализ — не сопоставляй keywords
+с правилами, а **рассуждай о причинах**.
+
+### Вопросы для анализа
+
+**1. Что именно НЕ работает?**
+- Анализируй `verify_output`, `dirty_files`, `recent_findings`, `escalation_history`.
+- Ищи **причинно-следственную связь**: какой код / какое решение / какая структура
+  плана приводит к текущему сбою.
+
+**2. На каком уровне находится корневая проблема?**
+
+   | Уровень | Признаки | Подходящий action |
+   |---|---|---|
+   | **Реализация в коде** | Тесты падают на ошибке которая выглядит как баг логики; previous verdict "continue" не helped | `rewrite` (если описание задачи вводит в заблуждение) или `continue` (если просто нужны ещё попытки) |
+   | **Описание задачи** | AC требует чего-то неоднозначного / противоречивого / физически нереализуемого как написано | `rewrite` |
+   | **План эпика** | Задача требует функционал который **уже реализован** в другом файле, или конфликтует с другой задачей того же эпика, или нарушает порядок зависимостей | `epic_regen` |
+   | **Размер задачи** | Findings накапливаются цикл за циклом; задача описывает 2+ независимых артефакта | `decompose` |
+   | **Зависимость** | Задача требует компонент который ещё не существует и не может быть создан в её рамках | `prerequisite` |
+   | **Хаос ревью** | Findings повторяются текстуально, ревьюер противоречит себе (возможна галлюцинация) | `smoke_test` |
+
+   Это **не правила first-match-wins** — это карта диагностических уровней. Применяй
+   judgement; иногда проблема комбинированная и нужно выбрать **доминирующий**
+   уровень.
+
+**3. Что мы УЖЕ пробовали (если есть Previous Recovery section)?**
+
+Если предыдущая попытка восстановления зафиксирована:
+- Какой был verdict? Что он попытался изменить?
+- **Помогло ли это** в какой-то части? Изменился ли `verify_output` / `findings`?
+- Если **ничего не изменилось** — текущий уровень анализа не решает проблему,
+  стоит подумать **на уровень выше** (например, не описание задачи, а план эпика).
+- Если **частично помогло** — возможно нужен **тот же verdict ещё раз** на
+  оставшейся части проблемы (например, ещё один `rewrite` на другую часть).
+
+**Это не предписывание прогрессии.** Если ты обоснованно считаешь что повторение
+того же verdict'а правильно — выбирай его.
+
+**4. Изменилось ли что-то с прошлой попытки?**
+- `verify_output` идентичен? → текущий подход не помогает, нужна другая стратегия.
+- `dirty_files` другие? → есть прогресс, но в другом направлении (может быть
+  scope creep).
+- Новые `recent_commits`? → задача частично коммичена, осталась только часть.
+```
+
+#### B. Изменяем формат ответа
+
+```markdown
+## Output Format
+
+Respond with exactly three lines:
+
+ANALYSIS: <2-3 sentence analysis of root cause and which level the problem is at>
+ACTION: continue|rewrite|prerequisite|decompose|epic_regen|smoke_test
+REASON: <one-line concise reasoning for the chosen action>
+
+The ANALYSIS field forces explicit reasoning — write it BEFORE choosing
+ACTION. Don't pattern-match on keywords; reason from facts.
+```
+
+#### C. Условная секция «Previous Recovery Attempt» — фактическая, не прескриптивная
 
 ```markdown
 {{- if .HasPreviousVerdict }}
 
 ## Previous Recovery Attempt
 
-Runner already tried recovery on this task once and it did NOT resolve the
-issue (the task is stuck again with same/related symptoms):
+Runner already tried recovery on this task and it did not fully resolve the issue:
 
 - **Last verdict:** __LAST_VERDICT__
 - **Last reason:** __LAST_REASON__
 - **Recovery attempts so far:** __RECOVERY_ATTEMPTS__
 
-**Mandatory progression rules (HIGHEST PRIORITY):**
+Это **факт**, не предписание. Используй эту информацию в твоём анализе:
+- Подумай, почему предыдущий verdict не помог. Что осталось нерешённым?
+- Возможно проблема находится **на другом уровне** (см. таблицу уровней выше).
+- Возможно нужен **тот же verdict ещё раз** если он адресовал часть проблемы.
+- Решение — за тобой; единственный жёсткий лимит — общее число попыток
+  (`max_recovery_attempts`).
 
-- If last verdict was `rewrite` → choose `epic_regen` (the rewrite did not
-  fix the underlying conflict; the issue is at the epic plan level, not the
-  task description level).
-- If last verdict was `epic_regen` → choose `decompose` (epic regeneration
-  did not produce a workable plan; force breakdown into smaller pieces).
-- If last verdict was `decompose` → choose `smoke_test` (cross-model verification
-  may reveal whether findings are real before further escalation).
+{{- end }}
 
-Do NOT repeat the previous verdict — runner has already enforced retry on it.
+{{- if .HasEscalationHistory }}
+
+## Escalation History (recent 5 events)
+
+__ESCALATION_HISTORY__
+
+{{- end }}
+
+{{- if .HasRecentCommits }}
+
+## Recent Commits for This Task
+
+__RECENT_COMMITS__
+
 {{- end }}
 ```
 
-**Усиление Decision Rubric (rule priority reorder + new rule):**
+#### D. Anti-prescription note (пример анти-паттерна в промпте)
 
 ```markdown
-## Decision Rubric
+## Anti-pattern
 
-Apply these rules in order — the first matching rule wins:
+**НЕ используй** keyword-matching: «verify_output содержит `already present` →
+выбери epic_regen». Это поверхностное pattern-matching.
 
-0. (HIGHEST PRIORITY when "Previous Recovery Attempt" section exists) Follow
-   the mandatory progression rules above. Do NOT repeat the previous verdict.
-
-1. AC requires implementing functionality that ALREADY EXISTS in another file
-   in the repo (verify_output shows `already present`, `already registered`,
-   `duplicate`, `redefinition`; OR LEARNINGS / file tree show pre-existing
-   implementation of the same identifier the task names) → `epic_regen`
-   (the conflict is at epic plan level, not task description level).
-
-2. The task covers 2+ independent artifacts, or findings accumulate each
-   cycle (scope too large) → `decompose`.
-
-3. Findings point to a conflict with other tasks in the epic (expected file
-   already modified by a different task, ordering issue, shared-state collision)
-   → `epic_regen`.
-
-4. AC is incomplete, ambiguous, or the executor cannot understand the goal
-   AND no architectural conflict found → `rewrite`.
-
-5. Findings repeat textually (hallucination) or the reviewer contradicts
-   itself → `smoke_test`.
-
-6. Otherwise, if the task is making progress → `continue`; if stalled on a
-   missing prerequisite (module/API/table that does not exist yet) →
-   `prerequisite`.
+**Используй** причинный анализ: «verify_output показывает дубликат регистрации;
+file_tree подтверждает что та же регистрация существует в другом файле; это
+plan-level issue не task-level → epic_regen выглядит уместнее».
 ```
 
-**Ключевые изменения относительно текущего промпта:**
-- Новое rule 0 — обязательная прогрессия для повторных диагностик
-- Новое rule 1 — конфликт с существующим кодом приоритетнее формальной неполноты AC (закрывает root cause incident'а 03:09)
-- Старое rule 1 (AC incomplete) ушло на 4 место + сужено `AND no architectural conflict found`
+#### Acceptance criteria (Story 31-2):
 
-**Acceptance criteria (Story 31-2):**
-
-- AC-1: `DiagnosticParams` расширен 3 новыми полями (LastDiagnosticVerdict, LastDiagnosticReason, RecoveryAttempts)
-- AC-2: `TemplateData` имеет `HasPreviousVerdict bool`
-- AC-3: новые placeholder'ы `__LAST_VERDICT__`, `__LAST_REASON__`, `__RECOVERY_ATTEMPTS__`
-- AC-4: секция `## Previous Recovery Attempt` рендерится только при `HasPreviousVerdict=true`
-- AC-5: Decision Rubric содержит новое **rule 0** (mandatory progression)
-- AC-6: Decision Rubric содержит новое **rule 1** (existing implementation conflict → epic_regen)
-- AC-7: Старое «AC incomplete → rewrite» правило ушло на 4 позицию + добавлено условие «AND no architectural conflict found»
-- AC-8: `handleExhausted` populate'ит params полями из `taskEsc`
-- AC-9: тест `TestRunDiagnostic_FirstCall_NoHistory_NoSection` — без previous verdict секция отсутствует в промпте
-- AC-10: тест `TestRunDiagnostic_SecondCall_AfterRewrite_PromptHasHistory` — секция присутствует с `LAST_VERDICT=rewrite`
-- AC-11: тест `TestPrompt_Diagnostic_HasMandatoryProgressionSection` — substring «Mandatory progression rules» присутствует
-- AC-12: тест `TestPrompt_Diagnostic_RuleOneIsConflict` — Decision Rubric rule 1 содержит «ALREADY EXISTS» / «already present»
-- AC-13: тест `TestPrompt_Diagnostic_RuleFourIsAcIncomplete` — старое «AC incomplete → rewrite» теперь rule 4 + содержит «no architectural conflict»
-- AC-14: backward compat — `DiagnosticParams` со старыми полями работает (`HasPreviousVerdict=false` skip section)
-- AC-15: build/vet/test green
+- AC-1: `DiagnosticParams` расширен 5 новыми полями (`LastDiagnosticVerdict`, `LastDiagnosticReason`, `RecoveryAttempts`, `EscalationHistory`, `RecentCommits`)
+- AC-2: `TemplateData` имеет `HasPreviousVerdict bool`, `HasEscalationHistory bool`, `HasRecentCommits bool`
+- AC-3: новые placeholder'ы `__LAST_VERDICT__`, `__LAST_REASON__`, `__RECOVERY_ATTEMPTS__`, `__ESCALATION_HISTORY__`, `__RECENT_COMMITS__`
+- AC-4: новый Git API `Git.LogForTask(ctx, taskHash string, n int) ([]string, error)` — возвращает commit messages с tag `[task:hash]`, max N штук. Mock в `testutil`.
+- AC-5: `handleExhausted` populate'ит `EscalationHistory` (last 5) + `RecentCommits` (last 5)
+- AC-6: **`prompts/diagnostic.md` НЕ содержит** «Mandatory progression rules» секции (anti-pattern check)
+- AC-7: **`prompts/diagnostic.md` НЕ содержит** «first-match-wins» / «in order of priority» / «highest priority» в Decision Rubric (anti-pattern check)
+- AC-8: `prompts/diagnostic.md` содержит секцию `## Diagnostic Heuristics` с четырьмя группами вопросов
+- AC-9: `prompts/diagnostic.md` содержит таблицу «Уровень корневой проблемы» с 6 строками (реализация / описание / план / размер / зависимость / хаос ревью)
+- AC-10: `prompts/diagnostic.md` содержит `## Anti-pattern` секцию с примером
+- AC-11: формат ответа изменён: `ANALYSIS:` line добавлена перед `ACTION:`
+- AC-12: парсер `RunDiagnostic` разбирает 3-строчный формат (ANALYSIS, ACTION, REASON); если `ANALYSIS` отсутствует — backward compat (старый формат accepted)
+- AC-13: тест `TestRunDiagnostic_FirstCall_NoHistory_NoSection` — без previous verdict секция отсутствует
+- AC-14: тест `TestRunDiagnostic_SecondCall_HasPreviousVerdict_PromptHasFactualHistory` — секция содержит фактические данные, **НЕ содержит** прескрипций «choose X next»
+- AC-15: тест `TestPrompt_Diagnostic_NoMandatoryProgression` — substring count `Mandatory progression rules` = 0
+- AC-16: тест `TestPrompt_Diagnostic_HasHeuristicQuestions` — substring count «**1.**», «**2.**», «**3.**», «**4.**» в Diagnostic Heuristics ≥ 4
+- AC-17: тест `TestPrompt_Diagnostic_HasLevelTable` — substring count `Реализация в коде`, `Описание задачи`, `План эпика`, `Размер задачи`, `Зависимость`, `Хаос ревью` ≥ 6
+- AC-18: тест `TestPrompt_Diagnostic_HasAntiPatternSection` — substring `Anti-pattern` присутствует
+- AC-19: тест `TestRunDiagnostic_AnalysisFieldParsed` — ответ Haiku с `ANALYSIS:` line корректно парсится
+- AC-20: тест `TestRunDiagnostic_OldFormat_BackwardCompat` — ответ без `ANALYSIS:` (старый формат) парсится корректно
+- AC-21: тест `TestGitClient_LogForTask_ReturnsTaggedCommits` — реальный git тест, фикстура с 3 commits с тегом, возвращает 3 messages
+- AC-22: build/vet/test green
 
 ---
 
@@ -318,7 +414,7 @@ Apply these rules in order — the first matching rule wins:
 
 **Файл:** `runner/runner.go` (Execute STUCK ветка), `runner/escalation.go` (handleStuck)
 
-**Цель:** STUCK path должен иметь те же гарантии что EXHAUSTED — диагностика на каждом срабатывании, memory + recovery counter convergence.
+**Цель:** STUCK path должен иметь те же гарантии что EXHAUSTED — диагностика на каждом срабатывании, фактический контекст, convergence через `MaxRecoveryAttempts`.
 
 **Текущее поведение `handleStuck` (escalation.go:475):**
 
@@ -334,86 +430,75 @@ func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (esca
 }
 ```
 
-**Проблема:** в STUCK ветке диагностика **никогда не вызывается** — есть только error injection (Step 1) → rewrite (Step 2 при ErrorInjectionRetries >=2) → epic_regen (M-2 fast path при WasRewritten).
-
 **Изменение:**
-
-Заменить хардкод-routing в `handleStuck` на вызов диагностики:
 
 ```go
 func (r *Runner) handleStuck(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
     log := r.logger()
 
-    // 31-3: convergence guard
+    // 31-3: economic guard (симметрично с handleExhausted из 31-1)
     if taskEsc.RecoveryAttempts >= r.Cfg.MaxRecoveryAttempts {
-        log.Warn("[escalation] max recovery attempts reached in STUCK, halting for human review", ...)
+        log.Warn("[escalation] max recovery attempts reached in STUCK path, halting", ...)
         return escalationHalt, nil
     }
 
-    // 31-3: Step 1 (error injection) теперь только при первом срабатывании
-    // (когда ErrorInjectionRetries < 1), чтобы дать модели один шанс с подсказкой.
-    // Дальше — диагностика как в handleExhausted.
+    // 31-3: Step 1 (error injection) только при первом срабатывании stuck'а
     if taskEsc.ErrorInjectionRetries < 1 {
-        // existing Step 1 logic: inject verify_command errors, increment ErrorInjectionRetries
+        // existing Step 1 logic: inject verify_command errors → escalationRetry
         ...
         return escalationRetry, nil
     }
 
-    // 31-3: после первой error-injection попытки — вызываем диагностику симметрично с handleExhausted.
-    return r.handleStuckDiagnostic(ctx, taskEsc)
+    // 31-3: после error-injection — диагностика симметрично с EXHAUSTED.
+    return r.runDiagnosticAndRoute(ctx, taskEsc)
 }
 
-// 31-3: новая функция, симметричная handleExhausted, но без double-diagnostic.
-func (r *Runner) handleStuckDiagnostic(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
-    // gather context, call RunDiagnostic, switch on verdict — точная копия handleExhausted body
-    // (либо извлечь общий helper)
+// 31-3: extract helper, симметрично используется в handleExhausted и handleStuck.
+func (r *Runner) runDiagnosticAndRoute(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
+    // gather context (Story 31-2 fields), call RunDiagnostic, switch on verdict
+    // (extracted из handleExhausted body)
 }
 ```
 
-**Реальная имплементация — extract helper.** Текущий `handleExhausted` (escalation.go:552-611) делает:
-1. gather context (verify, learnings, file tree, dirty files)
-2. call RunDiagnostic
-3. switch on verdict
+**Удаляем M-2 fast path и Step 2 hardcoded escalation.** Поле `WasRewritten` остаётся (для логов/тестов), но routing на нём убран.
 
-Это можно вынести в helper `r.runDiagnosticAndRoute(ctx, taskEsc) (escalationAction, error)`, который вызывается из обоих `handleExhausted` и `handleStuck`. DRY-фикс.
+#### Acceptance criteria (Story 31-3):
 
-**Удаляем M-2 fast path.** Поле `WasRewritten` остаётся как информационное (для логов/тестов), но routing на нём больше не строится.
-
-**Acceptance criteria (Story 31-3):**
-
-- AC-1: новый helper `r.runDiagnosticAndRoute(ctx, taskEsc)` (приватный) — extract из `handleExhausted`, симметрично используется в `handleStuck`
-- AC-2: `handleStuck` после Step 1 (error-injection попытки 0..0) вызывает `runDiagnosticAndRoute` (вместо хардкод-routing'а)
-- AC-3: M-2 fast path (`if taskEsc.WasRewritten { return handleEpicRegen }`) удалён — routing теперь через диагностику
-- AC-4: `WasRewritten` поле остаётся (для логирования/тестов) но не используется в routing'е
-- AC-5: `handleStuck` имеет тот же convergence guard `RecoveryAttempts >= MaxRecoveryAttempts → escalationHalt`
-- AC-6: тест `TestHandleStuck_AfterErrorInjection_CallsDiagnostic` — после ErrorInjectionRetries=1 диагностика вызывается
-- AC-7: тест `TestHandleStuck_NoMoreFastPathBypass` — задача с `WasRewritten=true` идёт через диагностику, НЕ через `handleEpicRegen` напрямую
-- AC-8: тест `TestHandleStuck_MaxRecoveryReached_ReturnsHalt` — convergence guard работает в STUCK ветке
-- AC-9: тест `TestRunDiagnosticAndRoute_SharedLogic` — helper возвращает корректные actions для всех 6 verdict'ов (continue/rewrite/prerequisite/decompose/epic_regen/smoke_test)
-- AC-10: regression — все существующие `TestHandleExhausted_*` тесты PASS (helper extracts существующую логику)
-- AC-11: regression — все существующие `TestHandleStuck_*` тесты PASS (плюс адаптация под новое поведение Step 1)
-- AC-12: build/vet/test green
+- AC-1: новый приватный helper `(r *Runner) runDiagnosticAndRoute(ctx, taskEsc)` — extract из `handleExhausted`
+- AC-2: `handleExhausted` переписан для использования helper'а (DRY-фикс)
+- AC-3: `handleStuck` после `ErrorInjectionRetries >= 1` вызывает `runDiagnosticAndRoute`
+- AC-4: M-2 fast path (`if WasRewritten { return handleEpicRegen }`) удалён
+- AC-5: Step 2 hardcoded (`if ErrorInjectionRetries >= 2 { return handleRewrite }`) удалён
+- AC-6: `WasRewritten` field остаётся, routing на нём не строится; doc-comment обновлён
+- AC-7: `handleStuck` имеет economic guard `RecoveryAttempts >= MaxRecoveryAttempts → escalationHalt`
+- AC-8: `TestHandleStuck_AfterErrorInjection_CallsDiagnostic`
+- AC-9: `TestHandleStuck_NoMoreFastPathBypass`
+- AC-10: `TestHandleStuck_MaxRecoveryReached_ReturnsHalt`
+- AC-11: `TestRunDiagnosticAndRoute_AllSixVerdicts` — табличный для всех 6 verdict'ов
+- AC-12: `TestRunDiagnosticAndRoute_ContinueLimitReached_ForcesDecompose` (М-1 invariant)
+- AC-13: `TestRunDiagnosticAndRoute_DiagnosticError_DefaultsDecompose`
+- AC-14: regression — все existing `TestHandleExhausted_*` PASS
+- AC-15: regression — все existing `TestHandleStuck_*` PASS (с adaptation под новое поведение)
+- AC-16: build/vet/test green
 
 ---
 
 ## Connection между Stories
 
 ```
-Story 31-1 (reset DiagnosticDone + counter) ─────┐
-                                                  ├─► All work together: на 2-м/3-м исчерпании
-Story 31-2 (memory + prompt rewrite)        ─────┤   диагностика срабатывает (31-1) с памятью (31-2),
-                                                  │   и в STUCK ветке тоже (31-3). Convergence гарантирован
-Story 31-3 (STUCK path symmetric)           ─────┘   через max 3 recovery → escalationHalt.
+Story 31-1 (reset flag + counter) ────────┐
+                                           ├─► Recovery loop с фактической памятью,
+Story 31-2 (rich context + heuristics) ───┤   гибкими эвристиками вместо правил,
+                                           │   обоснованным выбором verdict'а Haiku.
+Story 31-3 (STUCK symmetric)         ─────┘
 ```
 
 **Dependency:**
 - Story 31-1 — independent foundation
-- Story 31-2 — uses `LastDiagnosticVerdict`/`LastDiagnosticReason`/`RecoveryAttempts` fields из 31-1 → blocked by 31-1
-- Story 31-3 — uses single-counter logic из 31-1 → blocked by 31-1; **независим** от 31-2 (extract helper не зависит от prompt changes)
+- Story 31-2 — uses `LastDiagnosticVerdict`/`RecoveryAttempts` fields из 31-1
+- Story 31-3 — uses single-counter logic из 31-1, **независим** от 31-2
 
-**Параллельность:**
-- 31-1 first
-- После 31-1 merge: 31-2 и 31-3 могут идти параллельно
+**Параллельность:** 31-2 и 31-3 могут идти параллельно после 31-1 merge.
 
 ---
 
@@ -421,67 +506,61 @@ Story 31-3 (STUCK path symmetric)           ─────┘   через max 
 
 После всех 3 фиксов maximum recovery path для одной задачи:
 
-1. **Первое исчерпание** (10 attempts, EXHAUSTED) → диагностика → V1 (any from 6 verdicts)
+1. Первое исчерпание (10 attempts, EXHAUSTED) → диагностика **с богатым контекстом** → `ANALYSIS` + verdict V1 (любой из 6 verdict'ов, выбран Haiku judgement'ом)
 2. Если V1 ∈ {`rewrite`, `epic_regen`, `decompose`} → recovery action → `RecoveryAttempts=1`, reset `DiagnosticDone`
-3. **Второе исчерпание** → диагностика **с памятью** видит previous=V1 → mandatory progression rule выбирает V2 ≠ V1
+3. Второе исчерпание → диагностика **с историей** видит previous=V1, `EscalationHistory`, `RecentCommits` → **Haiku сама решает** какой verdict подходит (тот же V1 если есть прогресс, другой если ничего не изменилось — это её judgement)
 4. Если V2 ∈ {`rewrite`, `epic_regen`, `decompose`} → recovery action → `RecoveryAttempts=2`
-5. **Третье исчерпание** → диагностика видит previous=V2, `RecoveryAttempts=2` → progression rule
-6. **Четвёртое исчерпание** → guard `RecoveryAttempts >= 3` → forced `escalationHalt` (без вызова диагностики)
-7. `escalationHalt` через `handleHalt` (existing code) → emergency gate / human review signal
+5. Третье исчерпание → аналогично, `RecoveryAttempts=3` (после action)
+6. Четвёртое исчерпание → guard `RecoveryAttempts >= 3` → forced `escalationHalt` без вызова диагностики
+7. `escalationHalt` через `handleHalt` (existing) → human review signal
 
-**Wall time bound:** 4 × (10 attempts × ~30s) ≈ 20 минут per attempt cycle = ~80 минут в худшем случае на одну задачу. Acceptable production budget.
+**Wall time bound:** 4 × (10 attempts × ~30s) ≈ 80 минут per task worst case. Acceptable.
 
-**No infinite loops:** convergence guard в `handleExhausted` И `handleStuck` (31-3) гарантирует что `RecoveryAttempts` всегда увеличивается до `MaxRecoveryAttempts` и затем halt, без зависимости от Haiku verdict'а.
+**No infinite loops:** economic guard в `handleExhausted` И `handleStuck` (31-3) гарантирует что после 3 любых recovery actions → halt, **независимо** от Haiku verdict'ов.
 
-**Edge case — `decompose` создаёт subtasks:** parent task получает `RecoveryAttempts++`, но дальше выходит из scope (subtasks имеют свой taskEsc с zero counters). Если subtask тоже застрянет — она пройдёт свой recovery cycle до 3 attempts независимо. Это корректно.
+**Гибкость для Haiku:** в рамках бюджета Haiku **полностью свободна** в выборе verdict'а — может повторить тот же если прогресс есть, может выбрать любой из 6 на основе анализа фактов.
 
 ---
 
-## Closed Open Questions из Critical Review
+## Closed Findings из критических ревью
 
-1. **STUCK path** → ✅ Story 31-3 (in scope)
-2. **Single counter vs three** → ✅ единый `RecoveryAttempts` + `LastDiagnosticVerdict` (Story 31-1)
-3. **Точный verdict первой диагностики (JSONL forensic)** → ✅ confirmed `rewrite` from `88106e0e-440c-4ba9-bffe-4c7c6476f9bf.jsonl` @ 03:09
-4. **`escalationHalt` naming** → ✅ переиспользуем existing `escalationHalt`, не создаём новый
-5. **Soft progression / VerifyOutput hash** → ❌ deferred — `MaxRecoveryAttempts=3` уже даёт три шанса; soft progression можно добавить отдельной story при реальном triggering
-6. **Migration EscalationHistory → LastDiagnosticVerdict** → ❌ deferred — backward compat zero-value достаточен для MVP
-7. **Wall time budget** → ✅ acceptable (~80 минут worst case, configurable через `MaxRecoveryAttempts`)
+### Из v1.0 critical review
 
-## Closed Critical Findings
+- **CRITICAL #1 (escalationHalt naming)** — ✅ переиспользуем existing
+- **CRITICAL #2 (convergence proof)** — ✅ economic guard через single counter
+- **CRITICAL #3 (STUCK path)** — ✅ Story 31-3
+- **HIGH #1 (false-negative grep)** — ✅ N/A — Story 31-3 переделана на prompt-only fix; v3.0 расширяет контекст через `EscalationHistory` + `RecentCommits` (не git grep)
+- **HIGH #2 (4KB false-positive)** — ✅ N/A
+- **HIGH #3 (mandatory progression too rigid)** — ✅ закрыт принципиальной переделкой v3.0 (убраны mandatory rules полностью)
+- **HIGH #4 (mock for grep)** — ✅ N/A
+- **HIGH #5 (orphaned TaskEscalation entries)** — ❌ deferred — known limitation, MVP acceptable
 
-- **CRITICAL #1 (escalationHalt naming)** → ✅ переиспользуем existing
-- **CRITICAL #2 (convergence proof)** → ✅ closed через single-counter + guard, см. proof выше
-- **CRITICAL #3 (STUCK path)** → ✅ Story 31-3
+### Из v2.0 user feedback (главное)
 
-## Closed High Findings
-
-- **HIGH #1 (false-negative grep)** → ✅ N/A, Story 31-3 переделана на prompt-only fix (rule reordering); grep helper не нужен
-- **HIGH #2 (4KB false-positive)** → ✅ N/A
-- **HIGH #3 (mandatory progression too rigid)** → ✅ acceptable trade-off — `MaxRecoveryAttempts=3` даёт baseline; soft progression backlog
-- **HIGH #4 (mock for grep)** → ✅ N/A
-- **HIGH #5 (orphaned TaskEscalation entries)** → ❌ deferred — known limitation, MVP acceptable
+- **«Жёсткие правила в промпте зажимают Haiku для новых ситуаций»** — ✅ закрыт через переход к Diagnostic Heuristics + Anti-pattern note
+- **«Диагностика должна сама анализировать причины, не сопоставлять keywords»** — ✅ закрыт через ANALYSIS field в формате ответа + причинный анализ в промпте
+- **«Если первая операция диагностики не сработала — следующая не должна быть зажата прескриптивными правилами»** — ✅ закрыт через factual context (LastVerdict, EscalationHistory, RecentCommits) без mandatory progression
 
 ---
 
 ## Summary
 
-3 stories, ~150-200 строк production-кода + ~250-350 строк тестов:
+3 stories, ~150-200 строк production-кода + ~350-450 строк тестов:
 
 | Story | Scope | Dependencies | Estimate |
 |---|---|---|---|
-| **31-1** | reset flag + counters + convergence guard | — | ~1.5ч |
-| **31-2** | diagnostic memory + prompt rule reordering | 31-1 | ~1.5ч |
-| **31-3** | STUCK path symmetric coverage | 31-1 | ~2ч |
+| **31-1** | reset flag + counters + economic guard | — | ~1.5ч |
+| **31-2** | rich factual context + Diagnostic Heuristics + ANALYSIS field | 31-1 | ~2ч |
+| **31-3** | STUCK path symmetric (extract helper) | 31-1 | ~2ч |
 
-**Total:** ~5 часов работы команды.
+**Total:** ~5-6 часов работы команды.
 
 **После Эпика 31** ralph сам разберётся с задачей `app.ts`:
-1. Перезапуск ralph (`ralph run --no-interactive`)
-2. Volna 2 эпик `backend-core` regenerated (после первого `epic_regen` verdict — Haiku увидит существующий `import.routes.ts:20` через rule 1 «existing implementation conflict»)
-3. Новый план без дублирующей задачи
-4. Если всё-таки conflict повторится — повторная диагностика (через 31-1+31-2) выберет `decompose`
-5. Если всё-таки не помогло — `escalationHalt` через 80 минут wall time с явным human-review signal
+1. Перезапуск ralph
+2. Первое исчерпание → диагностика **с богатым контекстом** (verify_output показывает `FST_ERR_CTP_ALREADY_PRESENT`, file_tree показывает `import.routes.ts`, learnings упоминает дубликат) → Haiku **через causal analysis** определяет это как plan-level issue → `epic_regen`
+3. Если `epic_regen` не помог → диагностика **с памятью** видит previous=`epic_regen` + `EscalationHistory` + новый `verify_output` → Haiku **сама** решает: ещё `epic_regen` (если виден прогресс) или `decompose` (если ничего не изменилось) или повтор `rewrite` (если изменилось но плохо)
+4. Если за 3 попытки не разрешилось → `escalationHalt` → human review
 
-**Ничего не правим вручную** в codeLearnPlatform — ralph справляется сам через расширенную recovery logic.
+**No mandatory rules**, **no keyword matching**, **no rigid progression**. Haiku принимает решения через causal analysis над фактами.
 
 Ready for `/create-epics-and-stories` workflow.
