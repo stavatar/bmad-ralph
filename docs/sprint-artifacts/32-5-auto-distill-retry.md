@@ -276,11 +276,12 @@ return fmt.Errorf("runner: distill: budget exhausted after %d attempts (last_val
 
 ```go
 // ValidateDistillation checks 3 criteria on distillation output (v6 simplified):
-//  1. Budget guard: total lines in CompressedLearnings <= budgetLimit
-//  2. Entry count preservation: at least 30% of original entries by ## header
-//     count must be retained — guards against Claude returning empty or
-//     near-empty output. Citation exact-match was REMOVED in earlier refactor
-//     because distill legitimately rewrites/merges citations.
+//  1. Budget guard: total lines in CompressedLearnings <= budgetLimit.
+//  2. Non-zero entries when source non-empty: when oldContent contains ≥1
+//     "## " header, the output must contain ≥1 "## " header. Guards against
+//     Claude returning empty or near-empty output. Citation exact-match was
+//     REMOVED in earlier refactor because distill legitimately rewrites/merges
+//     citations.
 //  3. [needs-formatting] count guard: tag count must not increase — distill
 //     instructed to fix [needs-formatting] entries (Instruction #3), so topic
 //     names may change but tag count must monotonically decrease or stay equal.
@@ -408,7 +409,24 @@ Compress to <= __COMPRESSION_TARGET_LINES__ lines (__COMPRESSION_TARGET_PCT__% o
 
 - [ ] **T4 (distill prompt параметризация):** В `runner/prompts/distill.md` line 5 заменить hardcoded `<= 100 lines (50% of budget)` на placeholder'ы `<= __COMPRESSION_TARGET_LINES__ lines (__COMPRESSION_TARGET_PCT__% of budget)`.
 
-- [ ] **T5 (RestoreDistillationBackups + log параметр):** Расширить сигнатуру `RestoreDistillationBackups(projectRoot string, log *RunLogger)`. Заменить `fmt.Fprintf(os.Stderr, "Backups restored\n")` (line 217) на `if log != nil { log.Info("distill backups restored") }`. Все callsite'ы обновлены — минимум 1 (`defer` на line 830). Verifier проверит grep `RestoreDistillationBackups(` для completeness.
+- [ ] **T5 (RestoreDistillationBackups + log параметр):** Расширить сигнатуру `RestoreDistillationBackups(projectRoot string, log *RunLogger)`. Заменить `fmt.Fprintf(os.Stderr, "Backups restored\n")` (line 217) на `if log != nil { log.Info("distill backups restored") }`.
+
+  **Точная enumeration callsite'ов (3 — verified grep'ом по HEAD):**
+
+  | # | File | Line | Тип | Что передаём |
+  |---|---|---|---|---|
+  | 1 | `runner/knowledge_distill.go` | 830 | Production: defer в AutoDistill | `log` (logger captured через AutoDistill сигнатуру — см. подраздел ниже) |
+  | 2 | `runner/knowledge_distill_test.go` | 1042 | Test callsite | `nil` (nil-safe per Story 32-0 RunVerifyCommand convention) |
+  | 3 | `runner/knowledge_distill_test.go` | 1094 | Test callsite | `nil` (nil-safe) |
+
+  **AutoDistill logger source:** Текущая сигнатура `AutoDistill(ctx, cfg, state) error` НЕ принимает logger. Чтобы defer на line 830 имел доступ к `*RunLogger`, **AutoDistill сигнатура расширяется новым параметром**:
+  ```go
+  // Было:
+  func AutoDistill(ctx context.Context, cfg *config.Config, state *DistillState) error
+  // Становится:
+  func AutoDistill(ctx context.Context, cfg *config.Config, state *DistillState, log *RunLogger) error
+  ```
+  Это **inflates AC-1 scope** на 1 дополнительный параметр. Все callsite'ы `AutoDistill(` обновляются (verifier перепроверит grep). На основе brief'а / production code: минимум 1 production callsite (`runner/runner.go:1472`) — передаёт `r.logger()`; existing test'ы (`runner/coverage_external_test.go:97+` 4-5 функций; `runner/knowledge_distill_test.go:1207+`) — передают `nil`. **Adapt notice раздел ниже** содержит полный список.
 
 - [ ] **T6 (caller ERROR log на runner/runner.go:1473):** Per AC-2 — расширить вызов условным Error/Warn через `errors.Is(distillErr, ErrDistillBudgetExhausted)`.
 
@@ -528,9 +546,21 @@ Story 32-5 = ОДИН commit. Все 5 файлов в одном:
 
 ### Adapt notice для existing tests
 
-`runner/coverage_external_test.go:97+` (existing AutoDistill tests) могут потребовать adapt'а:
-- Mock JSONL должен возвращать valid output на **первый** step. Если old test setup expects single iteration but mock-Claude scenario не имеет step #2 setup — retry call может попасть на нет-mock (panic). Verifier перепроверит.
-- Если existing happy-path test проверяет invocation count == 1 — assertion остаётся valid (retry triggers ТОЛЬКО на budget exceeded fail; happy path = первый attempt succeeds = 1 invocation).
+**Существующие AutoDistill test callsite'ы (verified grep'ом):**
+
+| File:line | Action |
+|---|---|
+| `runner/coverage_external_test.go:97+` | 4-5 функций — обновить вызовы `AutoDistill(...)` передавать `nil` для нового `log *RunLogger` параметра. Mock-Claude должен возвращать valid output на **первый** step (legacy happy-path semantics). Если test проверяет invocation count == 1 — assertion остаётся valid (retry triggers ТОЛЬКО на budget exceeded fail). |
+| `runner/knowledge_distill_test.go:1207` | `TestAutoDistill_TimeoutError` — обновить вызов передавать `nil` для log. |
+
+**Существующие RestoreDistillationBackups test callsite'ы (2 — verified grep'ом):**
+
+| File:line | Action |
+|---|---|
+| `runner/knowledge_distill_test.go:1042` | Передать `nil` для log параметра (nil-safe per Story 32-0 RunVerifyCommand convention). |
+| `runner/knowledge_distill_test.go:1094` | Передать `nil` для log параметра. |
+
+**Total signature-migration scope:** 7-8 callsite'ов (1 production AutoDistill + ~5 test AutoDistill + 1 production defer + 2 test RestoreDistillationBackups).
 
 ### Production code claim verification (per Story D.5 + Epic 29+30 retro)
 
