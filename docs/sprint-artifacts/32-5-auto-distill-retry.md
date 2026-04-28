@@ -250,27 +250,64 @@ return fmt.Errorf("runner: distill: budget exhausted after %d attempts (last_val
 ```
 `%v` для `lastValidateErr` (читаемый текст с подробностями criterion 1 line counts), `%w` для `ErrDistillBudgetExhausted` (sentinel propagation).
 
-**AC-3 (ordering audit — log sequence):** В HEAD текущая последовательность fail-path:
+**AC-3 (ordering audit — caller-side restore + structured log):** В HEAD текущая последовательность fail-path:
 1. AutoDistill returns error (line 887).
-2. defer triggers `RestoreDistillationBackups` → `Backups restored` log on line 217.
-3. Caller (runner.go:1473) log'ит WARN с error.
+2. defer внутри AutoDistill (line 830) triggers `RestoreDistillationBackups`, который пишет `fmt.Fprintf(os.Stderr, "Backups restored\n")` (line 217) — **unstructured** stderr write, обходит RunLogger.
+3. Caller (runner.go:1473) после получения error пишет `log.Warn(...)` через RunLogger в **structured** stderr log.
 
-**Brief team-lead'а** упоминает что в production "Backups restored" появляется ДО "validation failed" — это ошибка наблюдения **либо** в caller-side wrapper (где-то ralph-stderr.log preserves original-attempt error after restore message). **Real check:**
+**Проблема:** mixing unstructured `fmt.Fprintf(os.Stderr, ...)` с structured logger output создаёт ordering surprise: stderr buffer flushing может interleave с RunLogger output, в результате `Backups restored` появляется **до** `validation failed` в логе (наблюдение из smoke-test).
 
-`runner/knowledge_distill.go:217` `Backups restored` — это `fmt.Fprintf(os.Stderr, ...)` (НЕ через RunLogger). Это пишется defer'ом ПОСЛЕ Step 8 validation fail return. Caller (runner.go:1473) после получения error пишет `log.Warn(...)` — это идёт через RunLogger в **structured** stderr log. Mixing of unstructured `fmt.Fprintf(os.Stderr, ...)` и structured logger output создаёт ordering surprise: defer execution может interleave с return path.
+**AC-3 fix (Variant B — caller-side ordering):** **Никаких signature changes.** Переработать ordering на стороне вызывающего:
 
-**AC-3 fix:** заменить `fmt.Fprintf(os.Stderr, "Backups restored\n")` (line 217) на структурированный INFO лог через RunLogger. Однако `RestoreDistillationBackups` — package-level helper без RunLogger access (как RunVerifyCommand до Story 32-0). **Decision:** добавить параметр `log *RunLogger` (nil-safe) в `RestoreDistillationBackups` сигнатуру, по аналогии с Story 32-0 RunVerifyCommand pattern. Тогда:
-1. Validation fail → `return err`.
-2. defer triggers `RestoreDistillationBackups(projectRoot, log)`.
-3. Внутри: `if log != nil { log.Info("distill backups restored") }`.
-4. Caller (runner.go:1473) log'ит ERROR/Warn AFTER восстановления.
+1. **Удалить unstructured write** на `runner/knowledge_distill.go:217` — заменить на silent restore (без `fmt.Fprintf`). `RestoreDistillationBackups` становится pure file-restore без log side-effect'а.
+2. **Удалить `defer RestoreDistillationBackups(...)`** из `AutoDistill` (line 825-832) — distill становится pure compute, без implicit side-effect управления backup'ами.
+3. **Caller `runner/runner.go:1473`** делает explicit restore + structured log в правильном порядке:
 
-Это даёт **deterministic ordering** в structured log: validation error → backups restored → caller's WARN/ERROR — все через RunLogger в правильном порядке.
+```go
+// runner/runner.go:1466-1490 (caller block, обновлённый)
+if r.DistillFn != nil {
+    log.Info("auto-distill triggered at run start (over budget)",
+        "lines", fmt.Sprintf("%d/%d", budgetStatus.Lines, budgetStatus.Limit),
+    )
+    if distillErr := AutoDistill(ctx, r.Cfg, &DistillState{}); distillErr != nil {
+        // Story 32-5 AC-3: explicit caller-side restore + structured log
+        // for deterministic ordering (validation failed → restore → caller WARN/ERROR).
+        if errors.Is(distillErr, ErrDistillBudgetExhausted) {
+            log.Error("auto-distill at run start failed: budget exhausted after retries",
+                "error", distillErr.Error(),
+                "current_lines", fmt.Sprintf("%d", budgetStatus.Lines),
+                "budget_limit", fmt.Sprintf("%d", budgetStatus.Limit),
+                "retry_target_pct", fmt.Sprintf("%d", RetryDistillTargetPct),
+            )
+        } else {
+            log.Warn("auto-distill at run start failed, continuing", "error", distillErr.Error())
+        }
+        // Restore explicitly after error log (deterministic order).
+        if restoreErr := RestoreDistillationBackups(r.Cfg.ProjectRoot); restoreErr != nil {
+            log.Warn("distill backup restore failed", "error", restoreErr.Error())
+        } else {
+            log.Info("distill backups restored")
+        }
+    }
+}
+```
 
-**Note for verifier:** AC-3 fix требует:
-- `RestoreDistillationBackups` сигнатура расширяется `log *RunLogger`.
-- Все callsite'ы обновлены (минимум 1 — `defer` в `AutoDistill` line 830).
-- `BackupDistillationFiles` для симметрии тоже может получить log параметр (но это **out-of-scope**, оставить если не было сообщений).
+**Result ordering** — все через RunLogger, детерминистический порядок:
+1. AutoDistill returns wrapped error (no stderr side-effect).
+2. Caller log.Error/Warn о distill failure.
+3. Caller invokes RestoreDistillationBackups (pure restore, no side-effect).
+4. Caller log.Info "distill backups restored" (или log.Warn если restore fail'нул).
+
+**Trade-off (зафиксирован в Dev Notes Decision #4):** AutoDistill теряет defer-on-panic guarantee — если внутри AutoDistill происходит panic (а не error return), backups не восстановятся автоматически. Mitigation:
+- В impl AutoDistill **нет panic точек** (только `return err` paths). Все error pathways покрыты caller-side restore.
+- Если в будущем появятся panic-prone changes — caller может добавить `defer` в `runner.go:1473` block (обернуть AutoDistill+restore блок в anonymous function с defer recover).
+- Pattern parallels existing Go convention: package-level helpers — pure compute; orchestration (включая cleanup ordering) — caller's responsibility.
+
+**Migration scope (Variant B):** **0 callsite migrations** для production code (все signatures preserved). Изменения только в:
+- `runner/knowledge_distill.go:217` — удалить `fmt.Fprintf(os.Stderr, "Backups restored\n")`.
+- `runner/knowledge_distill.go:825-832` — удалить `defer RestoreDistillationBackups(...)` block + `backupRestored` flag.
+- `runner/knowledge_distill.go:909` — удалить `backupRestored = true` строку (commit succeeded path).
+- `runner/runner.go:1466-1490` — расширить caller block (~15 строк replacement).
 
 **AC-4 (Validate doc-comment sync):** `runner/knowledge_distill.go:664-668` doc-comment обновляется чтобы criterion 2 описывал реальную impl (entry count preservation, не "Citation preservation >= 80%"):
 
@@ -409,24 +446,16 @@ Compress to <= __COMPRESSION_TARGET_LINES__ lines (__COMPRESSION_TARGET_PCT__% o
 
 - [ ] **T4 (distill prompt параметризация):** В `runner/prompts/distill.md` line 5 заменить hardcoded `<= 100 lines (50% of budget)` на placeholder'ы `<= __COMPRESSION_TARGET_LINES__ lines (__COMPRESSION_TARGET_PCT__% of budget)`.
 
-- [ ] **T5 (RestoreDistillationBackups + log параметр):** Расширить сигнатуру `RestoreDistillationBackups(projectRoot string, log *RunLogger)`. Заменить `fmt.Fprintf(os.Stderr, "Backups restored\n")` (line 217) на `if log != nil { log.Info("distill backups restored") }`.
+- [ ] **T5 (caller-side ordering refactor — Variant B):** **Никаких signature changes.** Изменения per AC-3:
 
-  **Точная enumeration callsite'ов (3 — verified grep'ом по HEAD):**
+  | # | File | Line(s) | Действие |
+  |---|---|---|---|
+  | 1 | `runner/knowledge_distill.go` | 217 | Удалить `fmt.Fprintf(os.Stderr, "Backups restored\n")` — restore становится silent (только file rename'ы). |
+  | 2 | `runner/knowledge_distill.go` | 825-832 | Удалить `defer func() { if !backupRestored { _ = RestoreDistillationBackups(...) } }()` block + `backupRestored := false` declaration. |
+  | 3 | `runner/knowledge_distill.go` | 909 | Удалить `backupRestored = true` строку (commit succeeded path). |
+  | 4 | `runner/runner.go` | 1466-1490 | Расширить caller block: conditional ERROR/WARN log + explicit `RestoreDistillationBackups` call + `log.Info("distill backups restored")`. См. AC-3 code listing. |
 
-  | # | File | Line | Тип | Что передаём |
-  |---|---|---|---|---|
-  | 1 | `runner/knowledge_distill.go` | 830 | Production: defer в AutoDistill | `log` (logger captured через AutoDistill сигнатуру — см. подраздел ниже) |
-  | 2 | `runner/knowledge_distill_test.go` | 1042 | Test callsite | `nil` (nil-safe per Story 32-0 RunVerifyCommand convention) |
-  | 3 | `runner/knowledge_distill_test.go` | 1094 | Test callsite | `nil` (nil-safe) |
-
-  **AutoDistill logger source:** Текущая сигнатура `AutoDistill(ctx, cfg, state) error` НЕ принимает logger. Чтобы defer на line 830 имел доступ к `*RunLogger`, **AutoDistill сигнатура расширяется новым параметром**:
-  ```go
-  // Было:
-  func AutoDistill(ctx context.Context, cfg *config.Config, state *DistillState) error
-  // Становится:
-  func AutoDistill(ctx context.Context, cfg *config.Config, state *DistillState, log *RunLogger) error
-  ```
-  Это **inflates AC-1 scope** на 1 дополнительный параметр. Все callsite'ы `AutoDistill(` обновляются (verifier перепроверит grep). На основе brief'а / production code: минимум 1 production callsite (`runner/runner.go:1472`) — передаёт `r.logger()`; existing test'ы (`runner/coverage_external_test.go:97+` 4-5 функций; `runner/knowledge_distill_test.go:1207+`) — передают `nil`. **Adapt notice раздел ниже** содержит полный список.
+  **AutoDistill сигнатура НЕ меняется** (`(ctx, cfg, state) error` сохраняется). `RestoreDistillationBackups(projectRoot string) error` сигнатура НЕ меняется. **0 callsite migrations** в test files — все existing tests AutoDistill / RestoreDistillationBackups продолжают компилироваться и PASS без adapt'а сигнатуры.
 
 - [ ] **T6 (caller ERROR log на runner/runner.go:1473):** Per AC-2 — расширить вызов условным Error/Warn через `errors.Is(distillErr, ErrDistillBudgetExhausted)`.
 
@@ -486,21 +515,37 @@ Production observation: смок-test'е fail случай выдал 225 lines 
 
 Различение через `errors.Is(err, ErrDistillBudgetExhausted)`.
 
-### AC-3 ordering fix — replace fmt.Fprintf with structured log
+### Decision #4 (Variant B): caller-side ordering, no signature changes
 
-Current code on `runner/knowledge_distill.go:217`:
+Текущий код `runner/knowledge_distill.go:217`:
 ```go
 fmt.Fprintf(os.Stderr, "Backups restored\n")
 ```
 
-Это unstructured stderr write — НЕ через RunLogger → НЕ синхронизирован с structured log buffer'ом. Может появиться before или after structured WARN/ERROR в каprint output.
+Это unstructured stderr write — НЕ через RunLogger → НЕ синхронизирован с structured log buffer. Может появиться before или after structured WARN/ERROR в captured output.
 
-Fix: `RestoreDistillationBackups(projectRoot, log)` принимает logger; вызов `log.Info("distill backups restored")` идёт через тот же RunLogger что и caller'ский `log.Warn` — детерминистический ordering.
+**Rejected alternative (Variant A — был в spec v2):** расширить `RestoreDistillationBackups` сигнатуру `+log *RunLogger` параметром (по pattern Story 32-0 RunVerifyCommand). Это требует 16 callsite migrations (включая `AutoDistill` сигнатуру для defer access + 5+ test files). Scope inflation непропорционален MEDIUM severity story.
+
+**Accepted (Variant B — текущий spec v3):** Caller-side ordering без signature changes:
+- Удалить `defer RestoreDistillationBackups(...)` из `AutoDistill` (становится pure compute).
+- Удалить `fmt.Fprintf(os.Stderr, "Backups restored\n")` из `RestoreDistillationBackups` (становится silent file-restore).
+- Caller `runner/runner.go:1473` делает explicit restore + structured log в детерминистическом порядке.
+
+**Преимущества Variant B:**
+- 0 callsite migrations production code.
+- 0 test file adapt'ов (signatures preserved).
+- RunLogger timestamps гарантируют deterministic ordering без signature surgery.
+- Pattern parallels existing Go convention: package-level helpers — pure compute; orchestration cleanup — caller responsibility.
+
+**Trade-off:** AutoDistill теряет defer-on-panic guarantee. Mitigation:
+- Impl AutoDistill **не имеет panic точек** (только `return err` paths) — все paths покрыты caller-side restore.
+- Если future changes введут panic-prone code — caller может добавить `defer` в `runner.go:1473` block (обернуть в anonymous function с defer-recover).
+- Trade-off pure semantic: defer-on-panic теряем (low-probability scenario), gain — 0 callsite migrations + чище architecture.
 
 ### Atomic commit
 
 Story 32-5 = ОДИН commit. Все 5 файлов в одном:
-- `runner/knowledge_distill.go` (+ retry loop + constants + sentinel + opts helper + Validate doc + RestoreDistillationBackups signature).
+- `runner/knowledge_distill.go` (+ retry loop + constants + sentinel + opts helper + Validate doc-comment; **удаление** defer block + backupRestored flag + fmt.Fprintf "Backups restored").
 - `runner/knowledge_distill_test.go` (+3 теста).
 - `runner/runner.go` (caller ERROR log на :1473).
 - `runner/runner_test.go` (+1 test для AC-6b).
@@ -546,28 +591,27 @@ Story 32-5 = ОДИН commit. Все 5 файлов в одном:
 
 ### Adapt notice для existing tests
 
-**Существующие AutoDistill test callsite'ы (verified grep'ом):**
+**Variant B (caller-side ordering) — 0 signature migrations.** Все existing test callsite'ы `AutoDistill(...)` и `RestoreDistillationBackups(...)` продолжают компилироваться без adapt'а. Сигнатуры сохранены идентичными HEAD.
+
+**Семантические adapt'ы (только новое поведение):**
 
 | File:line | Action |
 |---|---|
-| `runner/coverage_external_test.go:97+` | 4-5 функций — обновить вызовы `AutoDistill(...)` передавать `nil` для нового `log *RunLogger` параметра. Mock-Claude должен возвращать valid output на **первый** step (legacy happy-path semantics). Если test проверяет invocation count == 1 — assertion остаётся valid (retry triggers ТОЛЬКО на budget exceeded fail). |
-| `runner/knowledge_distill_test.go:1207` | `TestAutoDistill_TimeoutError` — обновить вызов передавать `nil` для log. |
+| `runner/coverage_external_test.go:97+` (4-5 функций existing AutoDistill happy-path tests) | Mock-Claude должен возвращать valid output на **первый** step (legacy happy-path semantics). Если test fixture провоцирует criterion 1 fail (output >budget) — Story 32-5 retry trigger'нётся; нужно либо обновить fixture (output ≤budget на первом attempt), либо добавить step #2 в mock scenario. |
+| `runner/knowledge_distill_test.go:1207` (`TestAutoDistill_TimeoutError`) | Без изменений — timeout error path orthogonal к retry. |
+| `runner/knowledge_distill_test.go:1042, :1094` (RestoreDistillationBackups callsite'ы) | Без изменений — сигнатура helper'а identical, removal of `fmt.Fprintf` invisible для test callsite'ов. |
 
-**Существующие RestoreDistillationBackups test callsite'ы (2 — verified grep'ом):**
-
-| File:line | Action |
-|---|---|
-| `runner/knowledge_distill_test.go:1042` | Передать `nil` для log параметра (nil-safe per Story 32-0 RunVerifyCommand convention). |
-| `runner/knowledge_distill_test.go:1094` | Передать `nil` для log параметра. |
-
-**Total signature-migration scope:** 7-8 callsite'ов (1 production AutoDistill + ~5 test AutoDistill + 1 production defer + 2 test RestoreDistillationBackups).
+**Backup ordering adapt:** Если existing test проверяет `Backups restored\n` substring в captured stderr (через `os.Pipe`-based capture pattern в `coverage_external_test.go`) — assertion остаётся valid через captured RunLogger output, но **формат сообщения** изменился: `"Backups restored\n"` (unstructured) → `INFO ... distill backups restored` (structured RunLogger format). Тесты захватывающие RunLogger output получают новое сообщение; тесты захватывающие raw stderr через `os.Pipe` после Story 32-5 НЕ найдут оригинальный substring `"Backups restored"` в stderr — они должны быть adapt'нуты на новый log channel. **Verifier перепроверит** наличие таких pipe-capture'ов в existing AutoDistill tests.
 
 ### Production code claim verification (per Story D.5 + Epic 29+30 retro)
 
 Reviewer обязан **открыть файлы** и независимо подтвердить:
 1. `grep -n "MaxDistillAttempts" runner/knowledge_distill.go` → 1 const + 1 body usage.
 2. `grep -n "ErrDistillBudgetExhausted" runner/knowledge_distill.go runner/runner.go` → declaration + 2 use-sites (wrap + errors.Is).
-3. `grep -n "fmt.Fprintf(os.Stderr.*Backups restored" runner/knowledge_distill.go` → **0** (replaced by structured log).
+3. `grep -n "fmt.Fprintf(os.Stderr.*Backups restored" runner/knowledge_distill.go` → **0** (removed entirely per AC-3 Variant B; structured log moved to caller `runner/runner.go:1473`).
+3a. `grep -n "defer.*RestoreDistillationBackups" runner/knowledge_distill.go` → **0** (defer block removed; explicit caller-side restore replaces it).
+3b. `grep -n "RestoreDistillationBackups" runner/runner.go` → **1** (explicit call в caller block после WARN/ERROR log).
+3c. `grep -n "log.Info.*distill backups restored" runner/runner.go` → **1** (structured log на caller-стороне).
 4. `runner/prompts/distill.md:5` содержит `__COMPRESSION_TARGET_LINES__` И `__COMPRESSION_TARGET_PCT__` placeholders (НЕ hardcoded `100` / `50%`).
 5. `runner/runner.go:1473` callsite — conditional Error/Warn через `errors.Is(distillErr, ErrDistillBudgetExhausted)`.
 6. `runner/knowledge_distill.go:664-668 ValidateDistillation` doc-comment — criterion 2 описывает entry count preservation (НЕ citation preservation).
@@ -613,14 +657,14 @@ Story 32-5 — **MEDIUM** (понижено HIGH→MEDIUM в Epic v2.1) task Э�
 - **Эпик 6 distill core:** retry mechanism — defensive layer над existing distill pipeline. Existing distill semantics (Backup/Validate/Commit/Index) сохранены.
 - **Production observability:** ERROR log на budget exhausted — clear signal что нужно human attention (raise budget, manual cleanup, или другое).
 
-### Production code change actual (estimated)
+### Production code change actual (estimated, Variant B caller-side ordering)
 
 | Файл | Изменения | Estimate |
 |---|---|---|
-| `runner/knowledge_distill.go` | + 3 константы + 1 sentinel + retry loop в AutoDistill + RestoreDistillationBackups signature + Validate doc-comment + opts helper | +80 / -20 |
+| `runner/knowledge_distill.go` | + 3 константы + 1 sentinel + retry loop в AutoDistill + Validate doc-comment + opts helper. **Удаление:** `defer RestoreDistillationBackups` + `backupRestored` flag block (line 825-832) + `fmt.Fprintf(os.Stderr, "Backups restored\n")` (line 217) + `backupRestored = true` (line 909). Сигнатуры `AutoDistill` и `RestoreDistillationBackups` НЕ меняются. | +60 / -15 |
 | `runner/knowledge_distill_test.go` | 3 новых теста | +180 |
-| `runner/runner.go` | caller conditional log на :1473 | +10 / -3 |
+| `runner/runner.go` | caller block: ERROR/WARN routing + explicit RestoreDistillationBackups + log.Info "distill backups restored" | +20 / -3 |
 | `runner/runner_test.go` | 1 integration test | +60 |
 | `runner/prompts/distill.md` | 1 line параметризация | +1 / -1 |
 
-**Total estimate:** ~340 строк добавлено, ~25 модифицировано, **1 атомарный commit**.
+**Total estimate:** ~260 строк добавлено, ~20 модифицировано, **1 атомарный commit**. Variant B сократил scope с ~340/25 (Variant A) до ~260/20 — на ~30% меньше за счёт удаления signature migration burden.
