@@ -63,6 +63,9 @@ func runDistill(cmd *cobra.Command, _ []string) error {
 	fmt.Fprintf(os.Stderr, "LEARNINGS.md: %d lines\n", lineCount)
 	fmt.Fprintf(os.Stderr, "Retry? [y/N]: ")
 
+	// Story 32-4 audit: stdlib default 64 KB scanner buffer is sufficient
+	// for the y/N retry prompt — single-character user input. No Buffer
+	// expansion needed (unlike runner.DetectEnvIssues which parses JSONL).
 	scanner := bufio.NewScanner(os.Stdin)
 	if scanner.Scan() {
 		answer := strings.TrimSpace(scanner.Text())

@@ -35,6 +35,11 @@ type readResult struct {
 // until an empty line is entered. Lines are trimmed and joined with space.
 // All errors are wrapped with "gates: prompt:" prefix.
 func Prompt(ctx context.Context, gate Gate) (*config.GateDecision, error) {
+	// Story 32-4 audit: stdlib default 64 KB scanner buffer is sufficient for
+	// interactive CLI prompt input (typical user line <100 bytes; longest
+	// realistic gate-feedback paragraph well under 4 KB). Unlike
+	// runner.DetectEnvIssues which parses ~MB JSONL tool_result blocks, this
+	// callsite reads typed user input — no Buffer expansion needed.
 	scanner := bufio.NewScanner(gate.Reader)
 	lineCh := make(chan readResult, 1)
 

@@ -1,6 +1,9 @@
 package runner
 
 import (
+	"bufio"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -490,5 +493,100 @@ func TestBuildJSONLPath_Formats(t *testing.T) {
 				t.Errorf("BuildJSONLPath(%q, %q) = %q, want suffix %q", tt.projectRoot, tt.sessionID, result, tt.wantSuffix)
 			}
 		})
+	}
+}
+
+// --- Story 32-4 (Bug H-1): scanner buffer expansion tests ---
+
+// buildJSONLLineWithToolResult constructs a JSONL line with a tool_result
+// block whose Content equals body. Uses encoding/json to escape body
+// correctly (5 MB+ payload of "x" plus a real error keyword needs proper
+// JSON escaping; raw string concatenation would mis-escape if body ever
+// contained quotes or backslashes).
+func buildJSONLLineWithToolResult(t *testing.T, body string) string {
+	t.Helper()
+	type contentBlk struct {
+		Type    string `json:"type"`
+		IsError bool   `json:"is_error"`
+		Content string `json:"content"`
+	}
+	type message struct {
+		Role    string       `json:"role"`
+		Content []contentBlk `json:"content"`
+	}
+	type line struct {
+		SessionID string  `json:"sessionId"`
+		Message   message `json:"message"`
+	}
+	l := line{
+		SessionID: "s1",
+		Message: message{
+			Role: "assistant",
+			Content: []contentBlk{
+				{Type: "tool_result", IsError: true, Content: body},
+			},
+		},
+	}
+	out, err := json.Marshal(l)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return string(out)
+}
+
+// TestDetectEnvIssues_LargeToolResultBlock (AC-3): a JSONL line whose
+// tool_result block is ~5 MB MUST be parsed end-to-end and the EADDRINUSE
+// keyword embedded in the payload MUST be detected as port_in_use. Without
+// the Story 32-4 scanner.Buffer(MaxJSONLLineSize) expansion this test fails
+// with bufio.Scanner: token too long and DetectEnvIssues silently surfaces
+// no env issues — masking the very signal it must catch.
+func TestDetectEnvIssues_LargeToolResultBlock(t *testing.T) {
+	dir := t.TempDir()
+	padding := strings.Repeat("x", 5*1024*1024)
+	body := padding + "\nEADDRINUSE: address already in use :3000"
+	jsonlLine := buildJSONLLineWithToolResult(t, body)
+	path := filepath.Join(dir, "large.jsonl")
+	if err := os.WriteFile(path, []byte(jsonlLine+"\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	issues, err := DetectEnvIssues(path)
+	if err != nil {
+		t.Fatalf("DetectEnvIssues: unexpected error: %v", err)
+	}
+	if len(issues) != 1 {
+		t.Fatalf("len(issues) = %d, want 1 (port_in_use); large tool_result was likely truncated by default 64 KB buffer", len(issues))
+	}
+	if issues[0].Category != "port_in_use" {
+		t.Errorf("Category = %q, want %q", issues[0].Category, "port_in_use")
+	}
+}
+
+// TestDetectEnvIssues_OversizedLine (AC-4): a JSONL line beyond
+// MaxJSONLLineSize must surface a wrapped error detectable via
+// errors.Is(err, bufio.ErrTooLong) — guards against silent truncation when
+// hitting the 16 MB hard ceiling and against panics if the limit ever gets
+// raised (or removed).
+func TestDetectEnvIssues_OversizedLine(t *testing.T) {
+	dir := t.TempDir()
+	// Bypass JSON marshaling and write a single token longer than the limit
+	// directly so the scanner cannot complete the line. Content does not
+	// need to be valid JSON — DetectEnvIssues skips malformed lines, so a
+	// pure-byte fixture isolates the buffer-overflow path from JSON parsing.
+	oversized := strings.Repeat("x", MaxJSONLLineSize+1024)
+	path := filepath.Join(dir, "oversized.jsonl")
+	if err := os.WriteFile(path, []byte(oversized), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	_, err := DetectEnvIssues(path)
+	if err == nil {
+		t.Fatal("DetectEnvIssues: want error for line > MaxJSONLLineSize, got nil")
+	}
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Errorf("errors.Is(err, bufio.ErrTooLong): want true, got false; err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "runner: detect env: read:") {
+		t.Errorf("error message = %q, want prefix %q", err.Error(), "runner: detect env: read:")
 	}
 }

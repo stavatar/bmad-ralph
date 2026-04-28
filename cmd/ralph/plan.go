@@ -570,6 +570,9 @@ const codeContextBudget = 4000
 // Returns the user's chosen action. On EOF, returns ActionAbort.
 func promptWaveFailure(pw io.Writer, reader io.Reader, waveNum int, waveErr error) WaveFailureAction {
 	fmt.Fprintf(pw, "[wave %d] Ошибка: %v\n[R]etry / [S]kip / [A]bort? ", waveNum, waveErr)
+	// Story 32-4 audit: stdlib default 64 KB scanner buffer is sufficient
+	// for the R/S/A menu — single-character user input. No Buffer expansion
+	// needed (unlike runner.DetectEnvIssues which parses JSONL).
 	scanner := bufio.NewScanner(reader)
 	for scanner.Scan() {
 		switch strings.ToLower(strings.TrimSpace(scanner.Text())) {

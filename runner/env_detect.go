@@ -10,6 +10,26 @@ import (
 	"strings"
 )
 
+// MaxJSONLLineSize bounds the per-line buffer of bufio.Scanner used by
+// DetectEnvIssues at 16 MB (initial capacity 64 KB).
+//
+// Story 32-4 (Bug H-1): Claude Code CLI emits JSONL session lines whose
+// tool_result blocks may exceed the stdlib default 64 KB buffer (typical
+// worst case ~5 MB; ENV_BLOCKED detection on broken Node.js stack traces
+// observed at 1-3 MB). Without explicit Buffer expansion the scanner
+// returned bufio.ErrTooLong and DetectEnvIssues silently surfaced no env
+// issues — masking the very signals it is supposed to catch.
+//
+// Convention: every NEW callsite in this codebase that reads JSONL / log /
+// file content with bufio.Scanner MUST install
+//
+//	scanner.Buffer(make([]byte, 0, 64*1024), MaxJSONLLineSize)
+//
+// BEFORE the first scanner.Scan() (stdlib panics if Buffer is called after
+// Scan starts). Stdin / CLI prompt callsites in gates/ and cmd/ralph/ are
+// exempt — see "Story 32-4 audit:" doc-comments at those sites.
+const MaxJSONLLineSize = 16 * 1024 * 1024
+
 // EnvPattern defines a pattern for detecting environment issues in JSONL tool_result errors.
 type EnvPattern struct {
 	Pattern     *regexp.Regexp
@@ -132,6 +152,10 @@ func DetectEnvIssues(jsonlPath string) ([]EnvIssue, error) {
 	// Collect error texts from tool_result blocks with is_error=true.
 	var errorTexts []string
 	scanner := bufio.NewScanner(f)
+	// Story 32-4: expand line buffer up to MaxJSONLLineSize (16 MB) so
+	// large tool_result blocks do not trip bufio.ErrTooLong (default 64 KB).
+	// MUST be called before scanner.Scan() per stdlib contract.
+	scanner.Buffer(make([]byte, 0, 64*1024), MaxJSONLLineSize)
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		var jl jsonlLine
