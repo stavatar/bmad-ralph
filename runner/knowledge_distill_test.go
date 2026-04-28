@@ -675,8 +675,11 @@ func TestWriteDistillIndex_MarkdownTable(t *testing.T) {
 func TestDistillPrompt_Instructions(t *testing.T) {
 	required := []string{
 		"compression agent",
-		"<= 100 lines",
-		"50% of budget",
+		// Story 32-5: target line count and percentage are now placeholders
+		// filled per-attempt by AssemblePrompt (default 50%/100 lines or
+		// retry 80%/160 lines on budget=200).
+		"__COMPRESSION_TARGET_LINES__",
+		"__COMPRESSION_TARGET_PCT__",
 		"stale-cited entries",
 		"merge duplicate",
 		"[needs-formatting]",

@@ -2,7 +2,7 @@ You are a knowledge compression agent. Your task is to distill LEARNINGS.md into
 
 ## Compression Target
 
-Compress to <= 100 lines (50% of budget). Remove stale entries, merge duplicates, fix formatting issues.
+Compress to <= __COMPRESSION_TARGET_LINES__ lines (__COMPRESSION_TARGET_PCT__% of budget). Remove stale entries, merge duplicates, fix formatting issues.
 
 ## Instructions
 

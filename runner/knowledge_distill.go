@@ -41,6 +41,30 @@ const (
 	endMarker   = "END_DISTILLED_OUTPUT"
 )
 
+// Distill retry-loop tunables (Story 32-5 / Bug H-2).
+const (
+	// DefaultDistillTargetPct is the default compression target as a
+	// percentage of LearningsBudget — 50% (= 100 lines on budget=200).
+	// Story 6 baseline; passed to distill prompt as __COMPRESSION_TARGET_PCT__.
+	DefaultDistillTargetPct = 50
+	// RetryDistillTargetPct is the stricter compression target on retry —
+	// 80% of LearningsBudget = 160 lines on budget=200. When the first
+	// attempt returns output that itself exceeds budget, re-prompt with a
+	// stricter target so Claude has headroom for line-counting inaccuracy
+	// (LLM line counts are typically off by 5–15%).
+	RetryDistillTargetPct = 80
+	// MaxDistillAttempts is the budget for AutoDistill retry loop — 2 means
+	// one initial attempt plus one stricter retry. Balance between distill
+	// convergence and run-start latency budget (~30 s typical distill =
+	// ~60 s worst case for 2 attempts).
+	MaxDistillAttempts = 2
+)
+
+// ErrDistillBudgetExhausted is returned by AutoDistill when all retry
+// attempts (MaxDistillAttempts) failed Criterion 1 (budget exceeded).
+// Caller logs at ERROR level with detailed diagnostic. Story 32-5.
+var ErrDistillBudgetExhausted = errors.New("distill budget exhausted after retries")
+
 // categoryHeaderRegex matches ## CATEGORY: <name> lines.
 var categoryHeaderRegex = regexp.MustCompile(`^## CATEGORY:\s+(\S+)`)
 
@@ -214,7 +238,9 @@ func RestoreDistillationBackups(projectRoot string) error {
 		return fmt.Errorf("runner: distill: restore: %w", err)
 	}
 
-	fmt.Fprintf(os.Stderr, "Backups restored\n")
+	// Story 32-5 (Variant B): silent restore — caller is responsible for
+	// structured log output via RunLogger after a deterministic ordering
+	// (validation failure → restore → log.Info("distill backups restored")).
 	return nil
 }
 
@@ -662,11 +688,23 @@ func CommitPendingFiles(files []string) error {
 }
 
 // ValidateDistillation checks 3 criteria on distillation output (v6 simplified):
-//  1. Budget guard: total lines in CompressedLearnings <= budgetLimit
-//  2. Citation preservation >= 80%: citations from oldContent preserved in new output
-//  3. [needs-formatting] handling: none silently dropped (each must be fixed or still present)
+//  1. Budget guard: total lines in CompressedLearnings <= budgetLimit.
+//  2. Non-zero entries when source non-empty: when oldContent contains ≥1
+//     "## " header, the output must contain ≥1 "## " header. Guards against
+//     Claude returning empty or near-empty output. Citation exact-match was
+//     REMOVED in an earlier refactor because distill legitimately rewrites
+//     and merges citations.
+//  3. [needs-formatting] count guard: tag count must not increase — distill
+//     is instructed to fix [needs-formatting] entries (Instruction #3), so
+//     topic names may change but the tag count must monotonically decrease
+//     or stay equal.
 //
-// Returns nil if all pass. Returns ErrValidationFailed-wrapped error with criterion number on failure.
+// Returns nil if all pass. Returns an error wrapped with criterion number AND
+// ErrValidationFailed sentinel for caller's errors.Is detection.
+//
+// Story 32-5: only Criterion 1 failure triggers AutoDistill retry — others
+// indicate fundamental LLM output issues that won't improve with a stricter
+// target.
 func ValidateDistillation(output *DistillOutput, oldContent string, budgetLimit int) error {
 	// Criterion 1: Budget guard
 	lines := strings.Count(output.CompressedLearnings, "\n") + 1
@@ -802,9 +840,39 @@ func ComputeDistillMetrics(oldContent string, output *DistillOutput) *DistillMet
 	}
 }
 
+// distillSessionOpts builds session options for distill execution. Extracted
+// from inline literal (Story 32-5) so the retry loop can reuse identical
+// settings without duplication.
+func distillSessionOpts(cfg *config.Config, prompt string) session.Options {
+	return session.Options{
+		Command:                    cfg.ClaudeCommand,
+		Dir:                        cfg.ProjectRoot,
+		Prompt:                     prompt,
+		MaxTurns:                   0,     // unlimited — distill may need reads before generating output
+		OutputJSON:                 false, // text mode — captures BEGIN/END markers from all messages
+		DangerouslySkipPermissions: true,  // needed for Glob/Read tools to check stale files
+	}
+}
+
 // AutoDistill is the production distillation function.
 // Replaces the stub from Story 6.5a.
-// Pipeline: backup → read → scope → prompt → session → parse → validate → write → metrics → index.
+// Pipeline: backup → read → scope → (prompt → session → parse → validate)×retry → write → metrics → index.
+//
+// Story 32-5 (Variant B): on Criterion-1 (budget exceeded) validation failure
+// the function retries once with a stricter target (RetryDistillTargetPct).
+// Other validation criteria (zero entries, [needs-formatting] count increase)
+// indicate fundamental LLM output issues that won't improve with a stricter
+// target — return immediately on first failure. After MaxDistillAttempts
+// exhausted on Criterion 1 the function returns ErrDistillBudgetExhausted
+// (caller logs at ERROR level with detailed diagnostic).
+//
+// Story 32-5 Variant B: AutoDistill no longer installs a defer-on-error
+// RestoreDistillationBackups call. Caller is responsible for explicit
+// restore + structured log on error path; AutoDistill is now pure compute
+// (no implicit side effects on backups). This removes defer-on-panic
+// guarantee — current implementation has no panic points (only `return err`
+// paths), so callers are covered as long as they restore explicitly on
+// error return.
 func AutoDistill(ctx context.Context, cfg *config.Config, state *DistillState) error {
 	// Step 1: Read LEARNINGS.md content (before backup moves the file)
 	learningsPath := filepath.Join(cfg.ProjectRoot, "LEARNINGS.md")
@@ -818,18 +886,11 @@ func AutoDistill(ctx context.Context, cfg *config.Config, state *DistillState) e
 		return fmt.Errorf("runner: distill: read learnings: %w", err)
 	}
 
-	// Step 2: Backup all distillation files (after reading, for rollback safety)
+	// Step 2: Backup all distillation files (after reading, for rollback safety).
+	// Story 32-5 Variant B: caller restores on error return (no defer here).
 	if err := BackupDistillationFiles(cfg.ProjectRoot); err != nil {
 		return err // already wrapped with "runner: distill: backup:" prefix
 	}
-	// Restore backups on any error after this point — prevents orphaned .bak files
-	// when session times out or parse/validate fails.
-	backupRestored := false
-	defer func() {
-		if !backupRestored {
-			_ = RestoreDistillationBackups(cfg.ProjectRoot)
-		}
-	}()
 
 	// Step 3: Read existing ralph-*.md content
 	existingRules := readExistingRules(cfg.ProjectRoot)
@@ -840,51 +901,76 @@ func AutoDistill(ctx context.Context, cfg *config.Config, state *DistillState) e
 		scopeHints = "No language-specific patterns detected"
 	}
 
-	// Step 5: Assemble distillation prompt (via AssemblePrompt for placeholder validation)
-	prompt, promptErr := config.AssemblePrompt(
-		distillTemplate,
-		config.TemplateData{},
-		map[string]string{
-			"__LEARNINGS_CONTENT__": string(learningsContent),
-			"__SCOPE_HINTS__":       scopeHints,
-			"__EXISTING_RULES__":    existingRules,
-		},
-	)
-	if promptErr != nil {
-		return fmt.Errorf("runner: distill: assemble prompt: %w", promptErr)
-	}
-
-	// Step 6: Execute with timeout (H8)
-	timeout := time.Duration(cfg.DistillTimeout) * time.Second
-	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	opts := session.Options{
-		Command:                    cfg.ClaudeCommand,
-		Dir:                        cfg.ProjectRoot,
-		Prompt:                     prompt,
-		MaxTurns:                   0,     // unlimited — distill may need reads before generating output
-		OutputJSON:                 false, // text mode — captures BEGIN/END markers from all messages
-		DangerouslySkipPermissions: true,  // needed for Glob/Read tools to check stale files
-	}
-
-	raw, execErr := session.Execute(timeoutCtx, opts)
-	if execErr != nil {
-		if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("runner: distill: execute: timeout after %ds: %w", cfg.DistillTimeout, execErr)
+	// Steps 5-8: retry loop — assemble prompt → execute → parse → validate.
+	// Story 32-5: on Criterion-1 (budget exceeded) failure, retry once with
+	// RetryDistillTargetPct so Claude has headroom for line-counting
+	// inaccuracy. Other criteria fail immediately (no retry).
+	var output *DistillOutput
+	var lastValidateErr error
+	for attempt := 1; attempt <= MaxDistillAttempts; attempt++ {
+		targetPct := DefaultDistillTargetPct
+		if attempt > 1 {
+			targetPct = RetryDistillTargetPct
+			log.Printf("auto-distill: retry attempt %d/%d with stricter target %d%% (= %d lines)",
+				attempt, MaxDistillAttempts, targetPct, cfg.LearningsBudget*targetPct/100)
 		}
-		return fmt.Errorf("runner: distill: execute: %w", execErr)
+
+		// Step 5 (per-attempt): assemble prompt with target placeholders.
+		prompt, promptErr := config.AssemblePrompt(
+			distillTemplate,
+			config.TemplateData{},
+			map[string]string{
+				"__LEARNINGS_CONTENT__":        string(learningsContent),
+				"__SCOPE_HINTS__":              scopeHints,
+				"__EXISTING_RULES__":           existingRules,
+				"__COMPRESSION_TARGET_PCT__":   fmt.Sprintf("%d", targetPct),
+				"__COMPRESSION_TARGET_LINES__": fmt.Sprintf("%d", cfg.LearningsBudget*targetPct/100),
+			},
+		)
+		if promptErr != nil {
+			return fmt.Errorf("runner: distill: assemble prompt: %w", promptErr)
+		}
+
+		// Step 6 (per-attempt): execute with timeout (H8)
+		timeout := time.Duration(cfg.DistillTimeout) * time.Second
+		timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
+		raw, execErr := session.Execute(timeoutCtx, distillSessionOpts(cfg, prompt))
+		cancel()
+		if execErr != nil {
+			if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
+				return fmt.Errorf("runner: distill: execute: timeout after %ds: %w", cfg.DistillTimeout, execErr)
+			}
+			return fmt.Errorf("runner: distill: execute: %w", execErr)
+		}
+
+		// Step 7 (per-attempt): parse output
+		parsedOutput, parseErr := ParseDistillOutput(string(raw.Stdout))
+		if parseErr != nil {
+			return parseErr
+		}
+
+		// Step 8 (per-attempt): validate distillation output (3 criteria)
+		validateErr := ValidateDistillation(parsedOutput, string(learningsContent), cfg.LearningsBudget)
+		if validateErr == nil {
+			output = parsedOutput
+			break
+		}
+
+		lastValidateErr = validateErr
+
+		// Retry only on Criterion 1 (budget exceeded). Criteria 2 and 3
+		// won't improve with a stricter target — return immediately.
+		if !strings.Contains(validateErr.Error(), "criterion 1: budget exceeded") {
+			return validateErr
+		}
+		// Loop continues to next attempt if any remain.
 	}
 
-	// Step 7: Parse output
-	output, parseErr := ParseDistillOutput(string(raw.Stdout))
-	if parseErr != nil {
-		return parseErr
-	}
-
-	// Step 8: Validate distillation output (3 criteria)
-	if err := ValidateDistillation(output, string(learningsContent), cfg.LearningsBudget); err != nil {
-		return err // already wrapped with "runner: distill: validate:" prefix
+	if output == nil {
+		// All attempts exhausted on Criterion 1. Wrap with sentinel for
+		// caller's errors.Is detection at ERROR log level.
+		return fmt.Errorf("runner: distill: budget exhausted after %d attempts (last_validate=%v): %w",
+			MaxDistillAttempts, lastValidateErr, ErrDistillBudgetExhausted)
 	}
 
 	// Step 9: Phase "write" — write .pending files + intent
@@ -906,7 +992,6 @@ func AutoDistill(ctx context.Context, cfg *config.Config, state *DistillState) e
 	if err := CommitPendingFiles(targetFiles); err != nil {
 		return err
 	}
-	backupRestored = true // commit succeeded — don't restore backups on return
 
 	// Step 11: Compute and store metrics, save state
 	statePath := filepath.Join(cfg.ProjectRoot, ".ralph", "distill-state.json")

@@ -5513,6 +5513,76 @@ func TestRunner_Execute_BudgetUnderLimit(t *testing.T) {
 	}
 }
 
+// TestRunner_StartupDistill_BudgetExhausted_LogsError (Story 32-5 AC-6b):
+// when startup AutoDistill returns ErrDistillBudgetExhausted (mock-Claude
+// scenario: budget=0 forces both attempts to fail Criterion 1), caller logs
+// at ERROR level (not WARN) and run continues without halt.
+func TestRunner_StartupDistill_BudgetExhausted_LogsError(t *testing.T) {
+	tmpDir := t.TempDir()
+	// LEARNINGS.md must be over budget so startup distill triggers.
+	writeLearningsFile(t, tmpDir, 250)
+
+	// 3-step mock-Claude scenario:
+	//   step 1: distill attempt 1 — minimal valid output, fails Criterion 1
+	//           because LearningsBudget=0 (anything > 0 lines exceeds).
+	//   step 2: distill attempt 2 — same output, same failure → return
+	//           ErrDistillBudgetExhausted.
+	//   step 3: the single execute task after startup recovery.
+	scenario := testutil.Scenario{
+		Name: "startup-distill-budget-exhausted",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "distill-1", OutputText: "BEGIN_DISTILLED_OUTPUT\n## CATEGORY: testing\n## testing: foo [r, runner.go:1] [freq:1] [stage:review]\nEND_DISTILLED_OUTPUT"},
+			{Type: "execute", ExitCode: 0, SessionID: "distill-2", OutputText: "BEGIN_DISTILLED_OUTPUT\n## CATEGORY: testing\n## testing: foo [r, runner.go:1] [freq:1] [stage:review]\nEND_DISTILLED_OUTPUT"},
+			{Type: "execute", ExitCode: 0, SessionID: "exec-1"},
+		},
+	}
+
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs([2]string{"aaa", "bbb"}),
+	}
+
+	r, _ := setupRunnerIntegration(t, tmpDir, nonGateOpenTask, scenario, mock)
+	r.Cfg.MaxIterations = 1
+	r.Cfg.DistillCooldown = 0 // ensure startup distill checks pass
+	r.Cfg.LearningsBudget = 0 // force Criterion 1 fail on every attempt
+	r.Cfg.DistillTimeout = 30
+	r.DistillFn = func(_ context.Context, _ *runner.DistillState) error { return nil } // gate only — caller block wraps real AutoDistill
+
+	logr, logErr := runner.OpenRunLogger(tmpDir, "logs", "startup-distill-budget-exhausted")
+	if logErr != nil {
+		t.Fatalf("OpenRunLogger: %v", logErr)
+	}
+	defer logr.Close() //nolint:errcheck
+	r.Logger = logr
+
+	if _, err := r.Execute(context.Background()); err != nil {
+		t.Fatalf("Execute: want nil (run continues after distill failure), got %v", err)
+	}
+	if err := logr.Close(); err != nil {
+		t.Fatalf("logr.Close: %v", err)
+	}
+
+	// Read the log file and assert the ERROR line is present (not WARN).
+	logPath := filepath.Join(tmpDir, "logs", "ralph-"+time.Now().Format("2006-01-02")+".log")
+	data, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("ReadFile log: %v", readErr)
+	}
+	content := string(data)
+	if !strings.Contains(content, "ERROR") {
+		t.Errorf("log missing ERROR-level line:\n%s", content)
+	}
+	if !strings.Contains(content, "auto-distill at run start failed: budget exhausted after retries") {
+		t.Errorf("log missing budget-exhausted ERROR text:\n%s", content)
+	}
+	if !strings.Contains(content, "retry_target_pct=80") {
+		t.Errorf("log missing retry_target_pct=80 field:\n%s", content)
+	}
+	if !strings.Contains(content, "distill backups restored") {
+		t.Errorf("log missing 'distill backups restored' INFO line:\n%s", content)
+	}
+}
+
 // TestRunner_Execute_DistillationTrigger verifies distillation is called when budget
 // exceeds soft threshold and cooldown is met. (AC: Scenario 2)
 func TestRunner_Execute_DistillationTrigger(t *testing.T) {

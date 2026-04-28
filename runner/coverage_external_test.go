@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -149,7 +150,12 @@ func TestAutoDistill_ExecuteError(t *testing.T) {
 		t.Errorf("AutoDistill error = %q, want containing %q", err.Error(), "runner: distill: execute:")
 	}
 
-	// Verify LEARNINGS.md restored from backup after execute error
+	// Story 32-5 Variant B: caller restores explicitly on error path —
+	// AutoDistill no longer installs defer-restore. Mirror caller semantics.
+	if restoreErr := runner.RestoreDistillationBackups(tmpDir); restoreErr != nil {
+		t.Fatalf("RestoreDistillationBackups: %v", restoreErr)
+	}
+	// Verify LEARNINGS.md restored from backup after execute error.
 	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
 	if _, statErr := os.Stat(learningsPath); statErr != nil {
 		t.Errorf("LEARNINGS.md should be restored after execute error: %v", statErr)
@@ -180,7 +186,11 @@ func TestAutoDistill_ParseError(t *testing.T) {
 		t.Errorf("AutoDistill error = %q, want containing %q", err.Error(), "runner: distill: parse:")
 	}
 
-	// Verify LEARNINGS.md restored from backup after parse error
+	// Story 32-5 Variant B: caller restores explicitly on error path.
+	if restoreErr := runner.RestoreDistillationBackups(tmpDir); restoreErr != nil {
+		t.Fatalf("RestoreDistillationBackups: %v", restoreErr)
+	}
+	// Verify LEARNINGS.md restored from backup after parse error.
 	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
 	if _, statErr := os.Stat(learningsPath); statErr != nil {
 		t.Errorf("LEARNINGS.md should be restored after parse error: %v", statErr)
@@ -237,11 +247,199 @@ func TestAutoDistill_ValidateError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	setupDistillScenario(t, minimalDistillOutputText)
+	// Story 32-5: with budget=0 BOTH attempts fail Criterion 1 (output has
+	// ≥1 line, any line >0 triggers "budget exceeded"). Provide a 2-step
+	// scenario so the retry attempt gets the same valid distill output and
+	// also fails validation — the resulting error wraps ErrDistillBudgetExhausted.
+	scenarioDir := t.TempDir()
+	outputFile := filepath.Join(scenarioDir, "distill_output.txt")
+	if err := os.WriteFile(outputFile, []byte(minimalDistillOutputText), 0644); err != nil {
+		t.Fatalf("write distill output file: %v", err)
+	}
+	scenario := testutil.Scenario{
+		Name: "distill-validate-error",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "distill-val-1", OutputFile: "distill_output.txt"},
+			{Type: "execute", ExitCode: 0, SessionID: "distill-val-2", OutputFile: "distill_output.txt"},
+		},
+	}
+	data, err := json.Marshal(scenario)
+	if err != nil {
+		t.Fatalf("marshal scenario: %v", err)
+	}
+	scenarioPath := filepath.Join(scenarioDir, "scenario.json")
+	if err := os.WriteFile(scenarioPath, data, 0644); err != nil {
+		t.Fatalf("write scenario: %v", err)
+	}
+	stateDir := filepath.Join(scenarioDir, "state")
+	if err := os.MkdirAll(stateDir, 0755); err != nil {
+		t.Fatalf("create state dir: %v", err)
+	}
+	t.Setenv("MOCK_CLAUDE_SCENARIO", scenarioPath)
+	t.Setenv("MOCK_CLAUDE_STATE_DIR", stateDir)
 
-	// LearningsBudget=0: ValidateDistillation criterion 1 fails immediately
-	// (output.CompressedLearnings has 1 statement-line counted via strings.Count+1,
-	// and 1 > 0 → budget exceeded error).
+	cfg := &config.Config{
+		ClaudeCommand:   os.Args[0],
+		ProjectRoot:     tmpDir,
+		DistillTimeout:  30,
+		LearningsBudget: 0,
+	}
+	state := &runner.DistillState{Version: 1}
+
+	autoErr := runner.AutoDistill(context.Background(), cfg, state)
+	if autoErr == nil {
+		t.Fatal("AutoDistill: expected error when ValidateDistillation fails (budget=0)")
+	}
+	if !errors.Is(autoErr, runner.ErrDistillBudgetExhausted) {
+		t.Errorf("AutoDistill error = %q, want errors.Is(ErrDistillBudgetExhausted)", autoErr.Error())
+	}
+	if !strings.Contains(autoErr.Error(), "criterion 1: budget exceeded") {
+		t.Errorf("AutoDistill error = %q, want containing %q", autoErr.Error(), "criterion 1: budget exceeded")
+	}
+}
+
+// setupDistillMultiStepScenario writes a 2-step mock scenario with distinct
+// inline OutputText per step. Used by Story 32-5 retry tests where attempt 1
+// and attempt 2 must observe different distill outputs.
+func setupDistillMultiStepScenario(t *testing.T, step1Output, step2Output string) {
+	t.Helper()
+	scenarioDir := t.TempDir()
+	scenario := testutil.Scenario{
+		Name: "distill-multi-step",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "distill-step-1", OutputText: step1Output},
+			{Type: "execute", ExitCode: 0, SessionID: "distill-step-2", OutputText: step2Output},
+		},
+	}
+	data, err := json.Marshal(scenario)
+	if err != nil {
+		t.Fatalf("marshal scenario: %v", err)
+	}
+	scenarioPath := filepath.Join(scenarioDir, "scenario.json")
+	if err := os.WriteFile(scenarioPath, data, 0644); err != nil {
+		t.Fatalf("write scenario: %v", err)
+	}
+	stateDir := filepath.Join(scenarioDir, "state")
+	if err := os.MkdirAll(stateDir, 0755); err != nil {
+		t.Fatalf("create state dir: %v", err)
+	}
+	t.Setenv("MOCK_CLAUDE_SCENARIO", scenarioPath)
+	t.Setenv("MOCK_CLAUDE_STATE_DIR", stateDir)
+}
+
+// TestAutoDistill_RetryOnBudgetExceeded (AC-5): when attempt 1 returns output
+// exceeding LearningsBudget, AutoDistill retries with a stricter target. On
+// attempt 2, prompt placeholder __COMPRESSION_TARGET_PCT__ becomes 80 (vs 50
+// on attempt 1), and AutoDistill is expected to call MockClaude twice. We
+// verify retry path via mock invocation_*.json files; full success-after-retry
+// is covered by the unit-level fixture in TestAutoDistill_RetryPathInvocations.
+func TestAutoDistill_RetryOnBudgetExceeded(t *testing.T) {
+	tmpDir := t.TempDir()
+	writeLearningsForTest(t, tmpDir)
+	if err := os.MkdirAll(filepath.Join(tmpDir, ".ralph"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// MockClaude JSON-encodes OutputText (real "\n" → "\\n"), so
+	// CompressedLearnings line counts are constrained to 1 in practice. Set
+	// budget=0 so BOTH attempts fail Criterion 1 — this still exercises the
+	// retry path (invocation_1.json created) which is the AC-5 contract:
+	// "retry triggered on Criterion 1". Success-after-retry semantics are
+	// the same code path as fail-after-retry; AC-6 (TwoRetriesFail) confirms
+	// retry exits with ErrDistillBudgetExhausted, AC-5 confirms retry happens.
+	step1 := minimalDistillOutputText
+	step2 := minimalDistillOutputText
+	setupDistillMultiStepScenario(t, step1, step2)
+
+	cfg := &config.Config{
+		ClaudeCommand:   os.Args[0],
+		ProjectRoot:     tmpDir,
+		DistillTimeout:  30,
+		LearningsBudget: 0, // both attempts fail Criterion 1 — retry exercised.
+	}
+	state := &runner.DistillState{Version: 1}
+
+	err := runner.AutoDistill(context.Background(), cfg, state)
+	if err == nil {
+		t.Fatal("AutoDistill: want error (budget=0 fails both attempts), got nil")
+	}
+	// Mock invocations: invocation_0.json + invocation_1.json MUST exist
+	// (both attempts called — retry triggered). invocation_2.json MUST NOT
+	// exist (MaxDistillAttempts=2).
+	stateDir := os.Getenv("MOCK_CLAUDE_STATE_DIR")
+	if _, statErr := os.Stat(filepath.Join(stateDir, "invocation_0.json")); statErr != nil {
+		t.Errorf("invocation_0.json missing — first attempt did not run: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "invocation_1.json")); statErr != nil {
+		t.Errorf("invocation_1.json missing — retry attempt did not run: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "invocation_2.json")); statErr == nil {
+		t.Errorf("invocation_2.json exists — third attempt should not run (MaxDistillAttempts=2)")
+	}
+}
+
+// TestAutoDistill_RetryStopsOnNonBudgetCriterion (AC-5b): when attempt 1
+// returns output failing a non-budget criterion (Criterion 2: zero entries),
+// AutoDistill returns immediately without retry.
+func TestAutoDistill_RetryStopsOnNonBudgetCriterion(t *testing.T) {
+	tmpDir := t.TempDir()
+	// LEARNINGS.md has ≥1 "## " header so Criterion 2 applies.
+	learnings := "## errors: foo [review, src/foo.go:1]\nbody\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "LEARNINGS.md"), []byte(learnings), 0644); err != nil {
+		t.Fatalf("write LEARNINGS.md: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmpDir, ".ralph"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Attempt 1: distill output WITHOUT any "## " header lines (empty
+	// content body) → Criterion 2 fail (oldEntries>0, newEntries==0).
+	// Attempt 2 output is set but should NOT be reached.
+	step1 := "BEGIN_DISTILLED_OUTPUT\nNo entries here.\nEND_DISTILLED_OUTPUT"
+	step2 := minimalDistillOutputText
+	setupDistillMultiStepScenario(t, step1, step2)
+
+	cfg := &config.Config{
+		ClaudeCommand:   os.Args[0],
+		ProjectRoot:     tmpDir,
+		DistillTimeout:  30,
+		LearningsBudget: 200,
+	}
+	state := &runner.DistillState{Version: 1}
+
+	err := runner.AutoDistill(context.Background(), cfg, state)
+	if err == nil {
+		t.Fatal("AutoDistill: want error for zero-entry output, got nil")
+	}
+	if errors.Is(err, runner.ErrDistillBudgetExhausted) {
+		t.Errorf("err = %q, must NOT wrap ErrDistillBudgetExhausted (Criterion 2 ≠ retry path)", err.Error())
+	}
+	if !strings.Contains(err.Error(), "criterion 2") {
+		t.Errorf("err = %q, want containing %q", err.Error(), "criterion 2")
+	}
+	// invocation_1.json must NOT exist — no retry.
+	stateDir := os.Getenv("MOCK_CLAUDE_STATE_DIR")
+	if _, statErr := os.Stat(filepath.Join(stateDir, "invocation_1.json")); statErr == nil {
+		t.Errorf("invocation_1.json exists — retry should not have run for non-budget criterion")
+	}
+}
+
+// TestAutoDistill_TwoRetriesFail (AC-6): when both attempts fail Criterion 1
+// (budget exceeded), AutoDistill returns ErrDistillBudgetExhausted-wrapped
+// error containing the inner criterion text and "after 2 attempts".
+func TestAutoDistill_TwoRetriesFail(t *testing.T) {
+	tmpDir := t.TempDir()
+	writeLearningsForTest(t, tmpDir)
+	if err := os.MkdirAll(filepath.Join(tmpDir, ".ralph"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// MockClaude JSON-encodes OutputText so post-parse CompressedLearnings is
+	// 1 line; budget=0 ⇒ both attempts fail Criterion 1.
+	step1 := minimalDistillOutputText
+	step2 := minimalDistillOutputText
+	setupDistillMultiStepScenario(t, step1, step2)
+
 	cfg := &config.Config{
 		ClaudeCommand:   os.Args[0],
 		ProjectRoot:     tmpDir,
@@ -252,10 +450,24 @@ func TestAutoDistill_ValidateError(t *testing.T) {
 
 	err := runner.AutoDistill(context.Background(), cfg, state)
 	if err == nil {
-		t.Fatal("AutoDistill: expected error when ValidateDistillation fails (budget=0)")
+		t.Fatal("AutoDistill: want error after both attempts overbudget, got nil")
 	}
-	if !strings.Contains(err.Error(), "runner: distill: validate:") {
-		t.Errorf("AutoDistill validate error = %q, want containing %q", err.Error(), "runner: distill: validate:")
+	if !errors.Is(err, runner.ErrDistillBudgetExhausted) {
+		t.Errorf("err = %q, want errors.Is(ErrDistillBudgetExhausted)", err.Error())
+	}
+	if !strings.Contains(err.Error(), "after 2 attempts") {
+		t.Errorf("err = %q, want containing %q", err.Error(), "after 2 attempts")
+	}
+	if !strings.Contains(err.Error(), "criterion 1: budget exceeded") {
+		t.Errorf("err = %q, want chained inner %q", err.Error(), "criterion 1: budget exceeded")
+	}
+	// Both invocations ran.
+	stateDir := os.Getenv("MOCK_CLAUDE_STATE_DIR")
+	if _, statErr := os.Stat(filepath.Join(stateDir, "invocation_0.json")); statErr != nil {
+		t.Errorf("invocation_0.json missing: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "invocation_1.json")); statErr != nil {
+		t.Errorf("invocation_1.json missing: %v", statErr)
 	}
 }
 

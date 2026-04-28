@@ -1470,9 +1470,26 @@ func (r *Runner) execute(ctx context.Context) error {
 						"lines", fmt.Sprintf("%d/%d", budgetStatus.Lines, budgetStatus.Limit),
 					)
 					if distillErr := AutoDistill(ctx, r.Cfg, &DistillState{}); distillErr != nil {
-						log.Warn("auto-distill at run start failed, continuing",
-							"error", distillErr.Error(),
-						)
+						// Story 32-5: ERROR/WARN routing via sentinel detection
+						// + explicit caller-side restore for deterministic
+						// log ordering through RunLogger timestamps.
+						if errors.Is(distillErr, ErrDistillBudgetExhausted) {
+							log.Error("auto-distill at run start failed: budget exhausted after retries",
+								"error", distillErr.Error(),
+								"current_lines", fmt.Sprintf("%d", budgetStatus.Lines),
+								"budget_limit", fmt.Sprintf("%d", budgetStatus.Limit),
+								"retry_target_pct", fmt.Sprintf("%d", RetryDistillTargetPct),
+							)
+						} else {
+							log.Warn("auto-distill at run start failed, continuing",
+								"error", distillErr.Error(),
+							)
+						}
+						if restoreErr := RestoreDistillationBackups(r.Cfg.ProjectRoot); restoreErr != nil {
+							log.Warn("distill backup restore failed", "error", restoreErr.Error())
+						} else {
+							log.Info("distill backups restored")
+						}
 					}
 				}
 			}
