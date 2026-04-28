@@ -226,11 +226,18 @@ _, _, err := FindTaskByMarker(tasksFile, "e9a3f2")
 //
 // Mock chain:
 //   1. InsertTaskBefore(file, "Implement JWT validation", fixTask) → "task not found in file"
-//   2. FindTaskByMarker(file, TaskHash("Implement JWT validation")) → succeeds, returns
-//      (4, "- [ ] Add JWT token validation [task:e9a3f2]", nil)
-//   3. InsertTaskBefore(file, "Add JWT token validation [task:e9a3f2]", fixTask) → succeeds
-// (Note: между шагами 2 и 3 currentTaskText стрипает "- [ ] " префикс перед передачей
-// в InsertTaskBefore — verifier'у проверить deal-breaker. См. Dev Notes idempotency.)
+//   2. FindTaskByMarker(file, TaskHash("Implement JWT validation")) → succeeds.
+//      Per AC-1 contract, helper возвращает taskText БЕЗ "- [ ] " префикса:
+//      returns (4, "Add JWT token validation [task:e9a3f2]", nil).
+//   3. InsertTaskBefore сам добавляет "- [ ] " префикс при поиске
+//      (см. runner/scan.go:190 `searchOpen := "- [ ] " + beforeTask`), поэтому
+//      caller (envRecovery) передаёт currentTaskText от FindTaskByMarker как есть:
+//      InsertTaskBefore(file, "Add JWT token validation [task:e9a3f2]", fixTask) → succeeds.
+//
+// Critical contract: FindTaskByMarker НЕ возвращает префикс; InsertTaskBefore
+// САМ добавляет префикс. Передача с двойным префиксом ("- [ ] - [ ] ...") —
+// баг (приведёт к task-not-found в файле). См. Dev Notes «envRecovery
+// taskText стрипает marker перед InsertTaskBefore retry».
 //
 // Assertions:
 //   - envRecovery returns true (success)
@@ -436,9 +443,11 @@ Story 32-2b = ОДИН commit. Без AC-1b (marker injection в epic_regen) AC-
 ### Regression / sanity gates
 
 - `go test ./runner/... -run TestInsertTaskBefore -count=1` — existing test'ы PASS (`runner/scan_test.go:408` `wantErrContains: "task not found in file"` — sanity, error message сохраняется).
-- `go test ./runner/... -run TestEnvRecovery -count=1` — existing envRecovery test'ы (`escalation_test.go:1416` `replaceErr: errors.New("task not found in file")`) PASS — старая семантика (без marker'а) всё ещё работает (помощь пробует fallback, тоже fails, AC-3 wrap, return false — тест проверяет именно return false).
+- `go test ./runner/... -run TestRunner_envRecovery -count=1` — existing envRecovery test'ы (`runner/escalation_test.go:4797+`, 5 функций: `TestRunner_envRecovery_DangerousCommand` :4797, `TestRunner_envRecovery_GenFailure` :4833, `TestRunner_envRecovery_RetryOnFailure` :4866, `TestRunner_checkEnvRecovery_AuditTrail` :4910, `TestRunner_envRecovery_RetryOnFirstFailure` :4956) PASS — старая семантика (без marker'а в файле) всё ещё работает: текущие fixtures не содержат `[task:HASH]` markers → FindTaskByMarker возвращает `ErrTaskMarkerNotFound` → AC-3 wrap → return false. Семантика return false для случая отсутствия marker'а сохраняется.
 
-  **Adapt notice:** `escalation_test.go:1416` тест может потребовать adapt'а — после Story 32-2b его error path стал «two-step fail» (InsertTaskBefore fail → FindTaskByMarker fail → return false). Если existing тест проверяет конкретное число вызовов InsertTaskBefore (==1) — нужно либо обновить ожидание (==1, потому что fallback не retry'ит при FindTaskByMarker fail), либо ослабить assertion. Drafter рекомендует verifier'у проверить прямо.
+  **Adapt notice:** Если any envRecovery тест setup'ит mock InsertTaskBefore returning `"task not found in file"` И ожидает ровно 1 invocation — после Story 32-2b path расширен fallback'ом, который **не** делает повторного InsertTaskBefore при FindTaskByMarker not-found (см. AC-2 retry logic). Поэтому invocation-count assertion ==1 сохраняется. Если же тест проверяет конкретное error message в return — потребуется adapt на новое сообщение `(task likely removed by epic_regen)` обёртку из AC-3.
+
+  **Cross-reference (важно — out-of-scope для Story 32-2b):** rewrite-path test `runner/escalation_test.go:1416` (`{name: "replace task fails", replaceErr: errors.New("task not found in file"), wantAction: escalationEpicRegen}`) тестирует **handleRewrite → escalationEpicRegen** verdict, а **НЕ** envRecovery. AC-2/AC-3 затрагивают **только** envRecovery callsite (`runner/escalation.go:2344`); rewrite-path callsite (`replace task fails` test:1416) **не затрагивается** и должен PASS без изменений. Validator подтвердит это grep'ом по `wantAction == escalationEpicRegen` в test fixture.
 
 - `go test ./runner/... -run TestHandleEpicRegen -count=1` — existing handleEpicRegen test'ы (`escalation_test.go:454+`) PASS. Они тестируют **prompt template** не output mutation — наша injection после regenFn возврата, не трогает template.
 
