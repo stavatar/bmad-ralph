@@ -449,7 +449,12 @@ content := replacements["__LEARNINGS_CONTENT__"]
   - `runner/knowledge_read.go` (25 строк) — wrapper.
   - `runner/knowledge_write.go:14-55` — header regex и константы.
   - `runner/runner.go:3629-3641` — `getLearningsContent`.
-  - `runner/runner.go` callsites `buildKnowledgeReplacements(` (минимум :1446, :1727, :3374, :3546 — verifier перепроверит точные lines после изменения сигнатуры).
+  - `runner/runner.go` callsite'ы `buildKnowledgeReplacements(` — **4 production места** (verified grep'ом по HEAD):
+    - **`:204`** — review knowledge build path (Story 6.2 / 30-1: `__LEARNINGS_CONTENT__` overridden to "" для review).
+    - **`:1442`** — main execute knowledge fetch.
+    - **`:1721`** — fresh re-fetch (resume / re-evaluation path).
+    - **`:3370`** — once-knowledge load (single-shot path).
+  - `runner/knowledge_read_test.go` — **9 test callsite'ов** wrapper'а `buildKnowledgeReplacements`: lines **160, 199, 229, 258, 321, 333, 361, 387, 410**. Все 9 функций требуют миграции под расширенную сигнатуру (см. Adapt Notice ниже).
   - `runner/serena.go:134` — другой consumer `__LEARNINGS_CONTENT__` (через `opts.Learnings` — НЕ через `BuildKnowledgeReplacements`; не затрагивается напрямую AC-3, но **проверить нет ли двойного источника**).
   - `runner/escalation.go:937, 1088, 1161, 1539, 1997, 2080` — callsite'ы `getLearningsContent` (НЕ через placeholder; не затрагиваются прямым AC-3, но **отметить в Dev Notes** что Story 32-3 фильтрует ТОЛЬКО placeholder path; escalation handlers видят raw LEARNINGS).
   - `config/config.go:36-38, 110, 155-176, 241-244, 494-510` — patterns для добавления Config field + Default + applyDefaults + Validate.
@@ -475,9 +480,23 @@ content := replacements["__LEARNINGS_CONTENT__"]
   ```
   Сигнатура: `BuildKnowledgeReplacements(projectRoot string, cfg *config.Config, log Logger) (map[string]string, *string, error)`. Caller передаёт `r.logger()` (компилятор verify'нет satisfaction).
 
-- [ ] **T4 (мигрировать wrapper и callsite'ы):** `runner/knowledge_read.go:18 buildKnowledgeReplacements` принимает `(projectRoot string, cfg *config.Config, log *RunLogger)`, проксирует. Все callsite'ы wrapper'а в `runner/` обновлены передавать `r.Cfg` и `r.logger()` (либо `rc.Cfg` / `rc.Logger`).
+- [ ] **T4 (мигрировать wrapper и callsite'ы):** `runner/knowledge_read.go:18 buildKnowledgeReplacements` принимает `(projectRoot string, cfg *config.Config, log *RunLogger)`, проксирует в `knowledge.BuildKnowledgeReplacements` (callsite line `runner/knowledge_read.go:19`).
 
-  Подтверждённые callsite'ы (через grep): минимум 4 в `runner/runner.go` (см. T1) — точное число и lines verifier подтвердит.
+  **Точная enumeration scope миграции (15 callsite'ов total — verified grep'ом по HEAD):**
+
+  | # | File | Line | Тип |
+  |---|---|---|---|
+  | 1 | `runner/knowledge_read.go` | 18 | Wrapper declaration (signature update) |
+  | 2 | `runner/knowledge_read.go` | 19 | `knowledge.BuildKnowledgeReplacements(...)` proxy call |
+  | 3 | `runner/runner.go` | 204 | Production: review knowledge path (Story 30-1) |
+  | 4 | `runner/runner.go` | 1442 | Production: main execute knowledge fetch |
+  | 5 | `runner/runner.go` | 1721 | Production: fresh re-fetch |
+  | 6 | `runner/runner.go` | 3370 | Production: once-knowledge load |
+  | 7-15 | `runner/knowledge_read_test.go` | 160, 199, 229, 258, 321, 333, 361, 387, 410 | 9 test invocations |
+
+  **Production callsite'ы (#3-#6)** передают `r.Cfg` и `r.logger()` (либо `rc.Cfg` / `rc.Logger` в зависимости от scope доступа).
+
+  **Test callsite'ы (#7-#15)** передают `&config.Config{LearningSelfReferentialTags: nil}` (или предметный slice если test-сценарий требует filter behavior) и `nil` для `log` параметра.
 
 - [ ] **T5 (config field + defaults):**
   - В `config/config.go` объявить `LearningSelfReferentialTags []string` поле, `DefaultLearningSelfReferentialTags` exported var, `applyDefaults` defensive-copy, `Validate` 3 проверки (empty, duplicate, separator).
@@ -631,6 +650,24 @@ Story 32-3 = ОДИН commit. Включает:
 Существующие тесты, конструирующие `config.Config{}` вручную **без** `applyDefaults`, могут пропасть Validate после Story 32-3 если:
 - Validate теперь требует `LearningSelfReferentialTags` non-empty? **Decision:** **НЕТ** — Validate проверяет только что **non-empty entries** не имеют bad chars; пустой slice разрешён (filter с empty tags просто не filtter'ит configurable branch).
 - `BuildKnowledgeReplacements` теперь требует `cfg`? **ДА** — все callsite'ы должны передавать. Тесты в `runner/` могут потребовать adapt: передать `&config.Config{LearningSelfReferentialTags: nil}` для legacy-test поведения (filter inactive — только path-prefix branch работает, что для domain-only test fixtures уместно).
+
+**Точная enumeration test callsite'ов wrapper'а** (verified grep'ом по HEAD `runner/knowledge_read_test.go`):
+
+| # | File:line | Test function (примерно) | Adapt действие |
+|---|---|---|---|
+| 1 | `runner/knowledge_read_test.go:160` | первая test-функция использующая wrapper | + `&config.Config{}, nil` |
+| 2 | `runner/knowledge_read_test.go:199` | следующая | + `&config.Config{}, nil` |
+| 3 | `runner/knowledge_read_test.go:229` | следующая | + `&config.Config{}, nil` |
+| 4 | `runner/knowledge_read_test.go:258` | следующая | + `&config.Config{}, nil` |
+| 5 | `runner/knowledge_read_test.go:321` | следующая | + `&config.Config{}, nil` |
+| 6 | `runner/knowledge_read_test.go:333` | следующая | + `&config.Config{}, nil` |
+| 7 | `runner/knowledge_read_test.go:361` | следующая | + `&config.Config{}, nil` |
+| 8 | `runner/knowledge_read_test.go:387` | следующая | + `&config.Config{}, nil` |
+| 9 | `runner/knowledge_read_test.go:410` | последняя | + `&config.Config{}, nil` |
+
+Для test'а нацеленного на **filter behavior** (например, AC-6j integration test `TestBuildKnowledgeReplacements_FiltersSelfReferential`) — передать `&config.Config{LearningSelfReferentialTags: DefaultLearningSelfReferentialTags}` для активации filter'а; для legacy domain-only fixtures — пустой slice (filter inactive).
+
+**Total migration scope:** 15 callsite'ов = 1 wrapper declaration + 1 wrapper proxy call + 4 production + 9 tests.
 
 ### Production code claim verification (per Story D.5 + Epic 29+30 retro)
 
