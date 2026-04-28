@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -133,18 +134,16 @@ func TestNumberFindings_NoHeaders(t *testing.T) {
 	}
 }
 
-func TestNumberFindings_FileNotFound(t *testing.T) {
+// TestNumberFindings_AbsentFile_NoError (Story 32-7 AC-4): an absent
+// review-findings.md is a no-op success — Story 32-7 changed the contract
+// from `wantErr` (legacy) to `wantNil` so callers can invoke NumberFindings
+// unconditionally without pre-stat'ing the file.
+func TestNumberFindings_AbsentFile_NoError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nonexistent.md")
 
 	err := NumberFindings(path)
-	if err == nil {
-		t.Fatal("expected error for non-existent file, got nil")
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("expected os.ErrNotExist, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "runner: number findings:") {
-		t.Errorf("expected 'runner: number findings:' prefix in error, got: %v", err)
+	if err != nil {
+		t.Errorf("expected nil for absent file (Story 32-7 idempotent contract), got %v", err)
 	}
 }
 
@@ -259,21 +258,18 @@ func TestRemoveFindings_AllRemoved(t *testing.T) {
 	}
 }
 
-func TestRemoveFindings_FileNotFound(t *testing.T) {
+// TestRemoveFindings_AbsentFile_NoError (Story 32-7 AC-4): an absent
+// review-findings.md is a no-op success returning (nil, nil). Symmetric with
+// TestNumberFindings_AbsentFile_NoError — same contract update.
+func TestRemoveFindings_AbsentFile_NoError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nonexistent.md")
 
 	result, err := RemoveFindings(path, []int{1})
-	if err == nil {
-		t.Fatal("expected error for non-existent file, got nil")
+	if err != nil {
+		t.Errorf("expected nil for absent file (Story 32-7 idempotent contract), got %v", err)
 	}
 	if result != nil {
-		t.Errorf("expected nil result on error, got: %v", result)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("expected os.ErrNotExist, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "runner: remove findings:") {
-		t.Errorf("expected 'runner: remove findings:' prefix in error, got: %v", err)
+		t.Errorf("expected nil result for absent file, got: %v", result)
 	}
 }
 
@@ -376,5 +372,135 @@ func TestFindingsInvalidRe_RejectsMalformed(t *testing.T) {
 	m := findingsInvalidRe.FindStringSubmatch(input)
 	if m != nil {
 		t.Errorf("findingsInvalidRe should not match malformed marker, got: %v", m)
+	}
+}
+
+// --- Story 32-7: idempotent findings file lifecycle tests ---
+
+// TestRemoveFindings_PresentFile_Removes (AC-5): existing file with numbered
+// findings still works correctly after the absent-file guard — the present
+// path is unchanged.
+func TestRemoveFindings_PresentFile_Removes(t *testing.T) {
+	path := findingsTestFile(t, threeNumberedFindings)
+	remaining, err := RemoveFindings(path, []int{2})
+	if err != nil {
+		t.Fatalf("RemoveFindings: unexpected error: %v", err)
+	}
+	if len(remaining) != 2 {
+		t.Errorf("len(remaining) = %d, want 2", len(remaining))
+	}
+	data, _ := os.ReadFile(path)
+	if strings.Contains(string(data), "<!-- finding:2 -->") {
+		t.Errorf("removed finding:2 still present in file:\n%s", data)
+	}
+}
+
+// TestNumberFindings_PresentFile_Numbers (AC-5): existing file without
+// finding-comments gets them assigned — present path unaffected by
+// Story 32-7 absent-file guard.
+func TestNumberFindings_PresentFile_Numbers(t *testing.T) {
+	content := "### [HIGH] First\nbody\n\n### [LOW] Second\nbody\n"
+	path := findingsTestFile(t, content)
+	if err := NumberFindings(path); err != nil {
+		t.Fatalf("NumberFindings: unexpected error: %v", err)
+	}
+	data, _ := os.ReadFile(path)
+	got := string(data)
+	if !strings.Contains(got, "<!-- finding:1 -->") {
+		t.Errorf("missing <!-- finding:1 --> after numbering:\n%s", got)
+	}
+	if !strings.Contains(got, "<!-- finding:2 -->") {
+		t.Errorf("missing <!-- finding:2 --> after numbering:\n%s", got)
+	}
+}
+
+// TestRemoveFindings_PermissionDenied_WrapsError (AC-6): real I/O failure
+// (read on chmod 0000 file) still wraps with "runner: remove findings:" prefix
+// — Story 32-7 absent-file guard does NOT swallow non-NotExist errors.
+//
+// Skipped on Windows where chmod 0 doesn't deny read for the owner.
+func TestRemoveFindings_PermissionDenied_WrapsError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skipf("chmod 0 does not deny read on Windows (NTFS ACLs ignore Unix mode bits)")
+	}
+	path := findingsTestFile(t, threeNumberedFindings)
+	if err := os.Chmod(path, 0000); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0644) }) // restore so t.TempDir cleanup works
+
+	_, err := RemoveFindings(path, []int{1})
+	if err == nil {
+		t.Fatal("RemoveFindings: want permission error, got nil")
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err must NOT be os.ErrNotExist (this is permission denied): %v", err)
+	}
+	if !strings.Contains(err.Error(), "runner: remove findings:") {
+		t.Errorf("error missing 'runner: remove findings:' prefix: %v", err)
+	}
+}
+
+// TestNumberFindings_PermissionDenied_WrapsError (AC-6): symmetric.
+func TestNumberFindings_PermissionDenied_WrapsError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skipf("chmod 0 does not deny read on Windows (NTFS ACLs ignore Unix mode bits)")
+	}
+	path := findingsTestFile(t, "### [HIGH] First\nbody\n")
+	if err := os.Chmod(path, 0000); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0644) })
+
+	err := NumberFindings(path)
+	if err == nil {
+		t.Fatal("NumberFindings: want permission error, got nil")
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err must NOT be os.ErrNotExist (this is permission denied): %v", err)
+	}
+	if !strings.Contains(err.Error(), "runner: number findings:") {
+		t.Errorf("error missing 'runner: number findings:' prefix: %v", err)
+	}
+}
+
+// TestRemoveFindings_FileIsDirectory_WrapsError (AC-6b): when findingsPath
+// is a directory rather than a regular file, os.ReadFile returns a non-
+// NotExist error which must surface with the "runner: remove findings:"
+// wrap. Portable cross-platform (no chmod tricks needed).
+func TestRemoveFindings_FileIsDirectory_WrapsError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "review-findings.md")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	_, err := RemoveFindings(dir, []int{1})
+	if err == nil {
+		t.Fatal("RemoveFindings: want error for file-is-directory, got nil")
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err must NOT be os.ErrNotExist (path exists, just wrong type): %v", err)
+	}
+	if !strings.Contains(err.Error(), "runner: remove findings:") {
+		t.Errorf("error missing 'runner: remove findings:' prefix: %v", err)
+	}
+}
+
+// TestNumberFindings_FileIsDirectory_WrapsError (AC-6b): symmetric.
+func TestNumberFindings_FileIsDirectory_WrapsError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "review-findings.md")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	err := NumberFindings(dir)
+	if err == nil {
+		t.Fatal("NumberFindings: want error for file-is-directory, got nil")
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		t.Errorf("err must NOT be os.ErrNotExist (path exists, just wrong type): %v", err)
+	}
+	if !strings.Contains(err.Error(), "runner: number findings:") {
+		t.Errorf("error missing 'runner: number findings:' prefix: %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -21,10 +22,17 @@ var findingNumberExtractRe = regexp.MustCompile(`<!--\s*finding:(\d+)\s*-->`)
 //
 // Idempotent: calling twice produces the same result as calling once.
 // Returns nil (no write) when the file has no ### [SEVERITY] headers.
-// Returns a wrapped error (errors.Is(err, os.ErrNotExist) == true) when the file is absent.
+//
+// Story 32-7: an absent file is also a no-op success — the lifecycle treats
+// "no findings file" as semantically equivalent to "no findings to number".
+// Real I/O failures (permission denied, file-as-directory, etc.) still wrap
+// the error as before.
 func NumberFindings(findingsPath string) error {
 	data, err := os.ReadFile(findingsPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // Story 32-7: absent file → no-op success
+		}
 		return fmt.Errorf("runner: number findings: %w", err)
 	}
 
@@ -67,10 +75,16 @@ func NumberFindings(findingsPath string) error {
 // Returns the []ReviewFinding parsed from the remaining (non-removed) sections.
 // If ids contains a value not present in the file, the file is left unchanged.
 // If all ids match all sections, the file is written empty and nil/empty slice is returned.
-// Returns nil, error (wrapped, errors.Is(err, os.ErrNotExist) == true) when file absent.
+//
+// Story 32-7: an absent file is a no-op success returning (nil, nil) — there
+// are no findings to remove from a non-existent file. Real I/O failures
+// (permission denied, file-as-directory, etc.) still wrap the error as before.
 func RemoveFindings(findingsPath string, ids []int) ([]ReviewFinding, error) {
 	data, err := os.ReadFile(findingsPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil // Story 32-7: absent file → no-op success
+		}
 		return nil, fmt.Errorf("runner: remove findings: %w", err)
 	}
 
