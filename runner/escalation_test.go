@@ -5924,3 +5924,222 @@ func TestRunDiagnostic_EscalationLogged(t *testing.T) {
 		t.Errorf("captured log = %q, want containing model %q", logged, story314Tier1ModelSentinel)
 	}
 }
+
+// --- Story 32-2b: injectTaskMarker / handleEpicRegen / envRecovery fallback tests ---
+
+// TestInjectTaskMarker_IdempotentOnExisting (AC-1c): when an open-task line
+// already contains "[task:" — preserved unchanged. First marker wins.
+func TestInjectTaskMarker_IdempotentOnExisting(t *testing.T) {
+	input := "- [ ] Add JWT validation [task:abc123]\n- [ ] Update tests\n"
+	got := injectTaskMarker(input, "e9a3f2")
+
+	// First line: existing marker preserved, no second marker appended.
+	if !strings.Contains(got, "[task:abc123]") {
+		t.Errorf("existing [task:abc123] removed:\n%s", got)
+	}
+	if strings.Contains(got, "[task:abc123] [task:e9a3f2]") {
+		t.Errorf("idempotency broken: second marker appended to already-marked line:\n%s", got)
+	}
+	// Second line: gets new marker.
+	if !strings.Contains(got, "- [ ] Update tests [task:e9a3f2]") {
+		t.Errorf("unmarked line did not receive new marker:\n%s", got)
+	}
+	// Exactly one [task:e9a3f2] (only on the second line).
+	if c := strings.Count(got, "[task:e9a3f2]"); c != 1 {
+		t.Errorf("[task:e9a3f2] count = %d, want 1 (idempotency: only the unmarked line gets it)", c)
+	}
+}
+
+// TestInjectTaskMarker_SkipsNonOpenTaskLines (AC-1b coverage): headers, blank
+// lines, prose, and completed "- [x]" lines are NOT mutated.
+func TestInjectTaskMarker_SkipsNonOpenTaskLines(t *testing.T) {
+	input := "## Epic 1\n\nSome prose.\n- [x] Done already\n- [ ] Open task\n"
+	got := injectTaskMarker(input, "e9a3f2")
+
+	// Header preserved as-is, no marker appended.
+	if !strings.Contains(got, "## Epic 1\n") {
+		t.Errorf("header mutated:\n%s", got)
+	}
+	if strings.Contains(got, "## Epic 1 [task:e9a3f2]") {
+		t.Errorf("header got a marker:\n%s", got)
+	}
+	// Prose preserved.
+	if strings.Contains(got, "Some prose. [task:e9a3f2]") {
+		t.Errorf("prose got a marker:\n%s", got)
+	}
+	// Completed task preserved.
+	if !strings.Contains(got, "- [x] Done already\n") {
+		t.Errorf("completed task mutated:\n%s", got)
+	}
+	if strings.Contains(got, "- [x] Done already [task:e9a3f2]") {
+		t.Errorf("completed task got a marker:\n%s", got)
+	}
+	// Open task got the marker.
+	if !strings.Contains(got, "- [ ] Open task [task:e9a3f2]") {
+		t.Errorf("open task did not get marker:\n%s", got)
+	}
+	// Exactly one marker added overall.
+	if c := strings.Count(got, "[task:e9a3f2]"); c != 1 {
+		t.Errorf("[task:e9a3f2] count = %d, want 1 (only the open task line)", c)
+	}
+}
+
+// TestEnvRecovery_FallbackToMarkerLookup (AC-6): when InsertTaskBefore fails
+// because epic_regen rewrote the task text, envRecovery falls back to
+// FindTaskByMarker, retries with the up-to-date taskText, succeeds, and
+// records the EscalationHistory action as "fix-task-after-marker-fallback".
+func TestEnvRecovery_FallbackToMarkerLookup(t *testing.T) {
+	tmpDir := t.TempDir()
+	originalTaskText := "Implement JWT validation"
+	originalHash := TaskHash(originalTaskText)
+
+	// File state simulates AFTER epic_regen: original text gone, replaced by
+	// regenerated text that carries [task:<originalHash>] marker (per AC-1b).
+	tasksContent := "## Epic 1\n\n- [x] Setup project\n- [ ] Add JWT token validation [task:" + originalHash + "]\n- [ ] Update tests\n"
+	tasksPath := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksPath, []byte(tasksContent), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksPath,
+		SleepFn:   nopSleep,
+		GenerateEnvFixFn: func(_ context.Context, _ *config.Config, _ EnvIssue, _ string) (string, error) {
+			return "Install pnpm [skip-review]", nil
+		},
+	}
+
+	issue := EnvIssue{Category: "missing_tool", Detail: "pnpm missing", FixCmd: "npm install -g pnpm", Count: 1}
+	taskEsc := TaskEscalation{}
+	log := NopLogger()
+
+	handled := r.envRecovery(context.Background(), issue, &taskEsc, originalTaskText, log)
+
+	if !handled {
+		t.Fatal("envRecovery: want true after marker-fallback retry, got false")
+	}
+	if taskEsc.EnvFixCount != 1 {
+		t.Errorf("EnvFixCount = %d, want 1", taskEsc.EnvFixCount)
+	}
+	if len(taskEsc.EscalationHistory) != 1 {
+		t.Fatalf("EscalationHistory length = %d, want 1", len(taskEsc.EscalationHistory))
+	}
+	step := taskEsc.EscalationHistory[0]
+	if step.StepName != "ENV_RECOVERY" {
+		t.Errorf("step.StepName = %q, want %q", step.StepName, "ENV_RECOVERY")
+	}
+	if step.Action != "fix-task-after-marker-fallback" {
+		t.Errorf("step.Action = %q, want %q (telemetry signal of fallback)", step.Action, "fix-task-after-marker-fallback")
+	}
+	// File should now contain the fix-task inserted before the regenerated task.
+	data, _ := os.ReadFile(tasksPath)
+	got := string(data)
+	if !strings.Contains(got, "- [ ] Install pnpm [skip-review]") {
+		t.Errorf("fix-task not inserted into file:\n%s", got)
+	}
+	fixIdx := strings.Index(got, "Install pnpm")
+	regenIdx := strings.Index(got, "Add JWT token validation")
+	if fixIdx == -1 || regenIdx == -1 || fixIdx >= regenIdx {
+		t.Errorf("fix-task (idx=%d) must precede regenerated task (idx=%d):\n%s", fixIdx, regenIdx, got)
+	}
+}
+
+// TestHandleEpicRegen_InjectsMarker (AC-6b): handleEpicRegen postprocesses
+// regenFn output by appending [task:<oldHash>] to every open-task line that
+// doesn't already carry a marker. The hash is derived from
+// taskEsc.CurrentTaskText (the text BEFORE regen).
+func TestHandleEpicRegen_InjectsMarker(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	originalTask := "Implement JWT validation"
+	originalHash := TaskHash(originalTask)
+	// Single-epic ("default") fixture so handleEpicRegen takes the simpler path.
+	content := "- [ ] " + originalTask + "\n"
+	if err := os.WriteFile(tasksFile, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+			// LLM returned text WITHOUT markers — postprocess must inject them.
+			return "- [ ] Add JWT token validation\n- [ ] Update tests", nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: originalTask}
+	action, err := r.handleEpicRegen(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleEpicRegen error: %v", err)
+	}
+	if action != escalationEpicRegen {
+		t.Errorf("action = %d, want %d (escalationEpicRegen)", action, escalationEpicRegen)
+	}
+
+	data, _ := os.ReadFile(tasksFile)
+	got := string(data)
+	marker := "[task:" + originalHash + "]"
+	if c := strings.Count(got, marker); c < 2 {
+		t.Errorf("marker %q count = %d, want >= 2 (each regenerated open task gets marker):\n%s", marker, c, got)
+	}
+	// Verify FindTaskByMarker locates one of them.
+	lineNum, taskText, findErr := FindTaskByMarker(tasksFile, originalHash)
+	if findErr != nil {
+		t.Fatalf("FindTaskByMarker: %v", findErr)
+	}
+	if lineNum < 1 {
+		t.Errorf("lineNum = %d, want >= 1", lineNum)
+	}
+	if !strings.Contains(taskText, marker) {
+		t.Errorf("FindTaskByMarker.taskText = %q, want containing %q", taskText, marker)
+	}
+}
+
+// TestHandleEpicRegen_PreservesExistingMarker (AC-6c): if regenFn output
+// already contains a [task:<x>] marker (LLM copy-pasted one), the existing
+// marker is NOT overwritten. Lines without markers still get the new one.
+func TestHandleEpicRegen_PreservesExistingMarker(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	originalTask := "Implement JWT validation"
+	originalHash := TaskHash(originalTask)
+	content := "- [ ] " + originalTask + "\n"
+	if err := os.WriteFile(tasksFile, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		TasksFile: tasksFile,
+		RegenEpicFn: func(_ context.Context, _ *config.Config, _ RegenEpicParams) (string, error) {
+			// First task already has a marker; second does not.
+			return "- [ ] Add JWT validation [task:abc123]\n- [ ] Update tests", nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: originalTask}
+	if _, err := r.handleEpicRegen(context.Background(), te); err != nil {
+		t.Fatalf("handleEpicRegen error: %v", err)
+	}
+
+	data, _ := os.ReadFile(tasksFile)
+	got := string(data)
+
+	// Existing marker preserved, no double-marker on first line.
+	if !strings.Contains(got, "[task:abc123]") {
+		t.Errorf("existing [task:abc123] removed:\n%s", got)
+	}
+	if strings.Contains(got, "[task:abc123] [task:"+originalHash+"]") {
+		t.Errorf("idempotency broken: new marker appended after existing one:\n%s", got)
+	}
+	// Line without marker got the new one.
+	if !strings.Contains(got, "- [ ] Update tests [task:"+originalHash+"]") {
+		t.Errorf("unmarked line did not receive new marker:\n%s", got)
+	}
+	// Exactly one [task:<originalHash>] in the file (only on the second line).
+	if c := strings.Count(got, "[task:"+originalHash+"]"); c != 1 {
+		t.Errorf("[task:%s] count = %d, want 1 (idempotency)", originalHash, c)
+	}
+}

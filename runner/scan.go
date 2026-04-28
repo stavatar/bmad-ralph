@@ -35,6 +35,12 @@ var ErrInsertNotOpenTask = errors.New("line is not an open task")
 // empty subtasks slice. Use errors.Is for detection.
 var ErrInsertEmptySubtasks = errors.New("subtasks slice is empty")
 
+// ErrTaskMarkerNotFound is returned by FindTaskByMarker when no line in
+// tasksFile contains the [task:<hash>] marker. Callers can detect via
+// errors.Is(err, ErrTaskMarkerNotFound) to distinguish "task absent" from
+// I/O failures (e.g., file unreadable). Story 32-2b.
+var ErrTaskMarkerNotFound = errors.New("runner: task marker not found in file")
+
 // decomposedMarkerRE matches the "[DECOMPOSED from <hash> depth=<N>]" marker in a task
 // text. The hash is 12 hex characters (sha256 prefix). Depth is a non-negative integer.
 // Captures: [1] = hash, [2] = depth.
@@ -217,6 +223,55 @@ func InsertTaskBefore(tasksFile, beforeTask, newTask string) error {
 	}
 
 	return nil
+}
+
+// FindTaskByMarker scans tasksFile and returns the first line whose text
+// contains the substring "[task:<taskHash>]". Story 32-2b: used by envRecovery
+// as a fallback when InsertTaskBefore text-match fails because handleEpicRegen
+// rewrote the task text between attempts. The marker is stable across regen
+// because handleEpicRegen injects [task:OriginalHash] into every regenerated
+// task body (see injectTaskMarker in escalation.go).
+//
+// Returns:
+//   - lineNumber: 1-based line number in the file where the marker is found
+//   - taskText:   matched line content WITHOUT "- [ ] " / "- [x] " prefix and
+//     stripped of surrounding whitespace — suitable for re-passing into
+//     InsertTaskBefore which adds the prefix internally (see scan.go:190-191).
+//     Passing the raw line back into InsertTaskBefore would produce a doubled
+//     "- [ ] - [ ] ..." search string and miss.
+//   - err: ErrTaskMarkerNotFound (sentinel, wrappable via errors.Is) when no
+//     line matches OR when taskHash is empty (defensive guard); other errors
+//     wrap os.ReadFile failures.
+//
+// Search semantics: substring match via strings.Contains; first hit wins. When
+// handleEpicRegen has injected the same marker into multiple regenerated lines
+// (1→N split), the first occurrence is sufficient for envRecovery's
+// "insert-before-any-task-in-this-group" use case.
+func FindTaskByMarker(tasksFile, taskHash string) (int, string, error) {
+	if taskHash == "" {
+		return 0, "", fmt.Errorf("runner: find task by marker: empty hash: %w", ErrTaskMarkerNotFound)
+	}
+
+	content, err := os.ReadFile(tasksFile)
+	if err != nil {
+		return 0, "", fmt.Errorf("runner: find task by marker: read: %w", err)
+	}
+
+	marker := "[task:" + taskHash + "]"
+	lines := strings.Split(string(content), "\n")
+	for i, line := range lines {
+		if !strings.Contains(line, marker) {
+			continue
+		}
+		// Strip indent + "- [ ] " / "- [x] " prefix so callers can pass the
+		// returned text into InsertTaskBefore which adds its own prefix.
+		stripped := strings.TrimLeft(line, " \t")
+		stripped = strings.TrimPrefix(stripped, "- [ ] ")
+		stripped = strings.TrimPrefix(stripped, "- [x] ")
+		return i + 1, strings.TrimRight(stripped, "\r"), nil
+	}
+
+	return 0, "", fmt.Errorf("runner: find task by marker: %s: %w", marker, ErrTaskMarkerNotFound)
 }
 
 // ReplaceTask replaces an open task line in tasksFile with a rewritten version.

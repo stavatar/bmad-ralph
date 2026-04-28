@@ -1905,6 +1905,55 @@ func replaceEpicOpenTasksBMAD(content, epicID, newTasks string) string {
 // (AC-D3.3) so even a degenerate diagnostic eventually shrinks scope.
 //
 // On RegenEpic error, returns escalationHalt (cannot recover).
+// injectTaskMarkerOpenRE matches an open-task line "- [ ] <body>" possibly
+// indented with spaces or tabs. Captures: [1]=indent, [2]=body. Story 32-2b.
+var injectTaskMarkerOpenRE = regexp.MustCompile(`^([ \t]*)- \[ \] (.+)$`)
+
+// injectTaskMarker postprocesses regen output (Story 32-2b): for every line
+// matching "^[ \t]*- \[ \] (.+)$" (open-task pattern), appends " [task:<hash>]"
+// UNLESS the line already contains "[task:" (idempotency — LLM may have copy-
+// pasted a marker, OR retry-attempts may re-process already-marked text).
+//
+// Existing markers are NOT replaced — first marker wins (an LLM-injected
+// marker may reference an unrelated original-hash; we don't second-guess).
+// envRecovery only needs ANY marker to find the task, and an orphan marker
+// degrades only one observability metric (override-rate).
+//
+// Lines not matching the open-task pattern (blank, headers, prose, completed
+// "- [x] ...") pass through unchanged. Trailing whitespace on open-task lines
+// is trimmed before the marker is appended so we don't get
+// "- [ ] foo  [task:abc]" with stray spaces.
+func injectTaskMarker(rawText, hash string) string {
+	if hash == "" {
+		return rawText
+	}
+	marker := " [task:" + hash + "]"
+	lines := strings.Split(rawText, "\n")
+	for i, line := range lines {
+		// Preserve any \r in CRLF inputs by stripping it before regex match
+		// and re-adding after the marker append.
+		hasCR := strings.HasSuffix(line, "\r")
+		probe := strings.TrimSuffix(line, "\r")
+		m := injectTaskMarkerOpenRE.FindStringSubmatch(probe)
+		if m == nil {
+			continue
+		}
+		body := m[2]
+		if strings.Contains(body, "[task:") {
+			continue // idempotency: existing marker preserved
+		}
+		// Trim trailing whitespace from the body before appending the marker
+		// so we don't end up with double spaces.
+		body = strings.TrimRight(body, " \t")
+		updated := m[1] + "- [ ] " + body + marker
+		if hasCR {
+			updated += "\r"
+		}
+		lines[i] = updated
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (r *Runner) handleEpicRegen(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
 	log := r.logger()
 
@@ -1975,6 +2024,13 @@ func (r *Runner) handleEpicRegen(ctx context.Context, taskEsc *TaskEscalation) (
 		log.Warn("[escalation] epic regen returned empty tasks", "epic", epicID)
 		return escalationHalt, nil
 	}
+
+	// Story 32-2b: inject [task:OldHash] marker into every regenerated open-task
+	// line so envRecovery's FindTaskByMarker fallback can locate the task across
+	// regen iterations even when the human-readable text changed. Idempotent —
+	// lines that already contain "[task:" are preserved.
+	oldHash := TaskHash(taskEsc.CurrentTaskText)
+	newTasksText = injectTaskMarker(newTasksText, oldHash)
 
 	// Replace open tasks in the epic section.
 	if epicID == "default" {
@@ -2342,6 +2398,32 @@ func (r *Runner) envRecovery(ctx context.Context, issue EnvIssue, taskEsc *TaskE
 	}
 
 	if insertErr := InsertTaskBefore(r.TasksFile, taskText, fixTaskText); insertErr != nil {
+		// Story 32-2b: handleEpicRegen may have rewritten taskText between
+		// attempts. Fall back to locating the task by stable [task:HASH] marker.
+		if strings.Contains(insertErr.Error(), "task not found in file") {
+			taskHash := TaskHash(taskText)
+			_, currentTaskText, findErr := FindTaskByMarker(r.TasksFile, taskHash)
+			if findErr == nil {
+				if retryErr := InsertTaskBefore(r.TasksFile, currentTaskText, fixTaskText); retryErr == nil {
+					log.Info("env recovery: insert succeeded after marker fallback",
+						"task_hash", taskHash,
+						"original_text_len", fmt.Sprintf("%d", len(taskText)),
+						"current_text_len", fmt.Sprintf("%d", len(currentTaskText)),
+					)
+					taskEsc.EnvFixCount++
+					taskEsc.EscalationHistory = append(taskEsc.EscalationHistory, EscalationStep{
+						StepName: "ENV_RECOVERY", Action: "fix-task-after-marker-fallback", Result: issue.Category,
+					})
+					r.persistEscalation(TaskHash(taskText), taskEsc)
+					log.Info("env recovery", "category", issue.Category, "fix_task", fixTaskText)
+					return true
+				}
+			}
+			// AC-3: marker lookup also failed → wrap with hint for diagnostics.
+			log.Warn("env fix task insertion failed", "error",
+				fmt.Errorf("%w (task likely removed by epic_regen)", insertErr).Error())
+			return false
+		}
 		log.Warn("env fix task insertion failed", "error", insertErr.Error())
 		return false
 	}

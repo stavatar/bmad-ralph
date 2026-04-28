@@ -1186,6 +1186,105 @@ func TestHasSkipReview(t *testing.T) {
 // Note: InsertTaskBefore itself has no count limit — the env-fix limit (2) is enforced
 // in checkEnvRecovery (EnvFixCount >= 2). This test verifies that three file-level inserts
 // succeed and produce correct ordering.
+// --- Story 32-2b: FindTaskByMarker tests ---
+
+// TestFindTaskByMarker_FindsAfterRegeneration (AC-4): helper locates an open
+// task line by its [task:HASH] marker substring after handleEpicRegen has
+// rewritten the human-readable text. Returned taskText is stripped of the
+// "- [ ] " prefix so the caller can pass it directly back into
+// InsertTaskBefore (which adds its own prefix).
+func TestFindTaskByMarker_FindsAfterRegeneration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sprint-tasks.md")
+	content := "## Epic 1\n\n- [x] Setup project\n- [ ] Add JWT token validation [task:e9a3f2]\n- [ ] Update tests\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	lineNum, taskText, err := FindTaskByMarker(path, "e9a3f2")
+	if err != nil {
+		t.Fatalf("FindTaskByMarker: unexpected error: %v", err)
+	}
+	if lineNum != 4 {
+		t.Errorf("lineNum = %d, want 4 (1-based)", lineNum)
+	}
+	want := "Add JWT token validation [task:e9a3f2]"
+	if taskText != want {
+		t.Errorf("taskText = %q, want %q (must be stripped of '- [ ] ' prefix)", taskText, want)
+	}
+	if strings.HasPrefix(taskText, "- [ ] ") {
+		t.Errorf("taskText still has '- [ ] ' prefix: %q", taskText)
+	}
+}
+
+// TestFindTaskByMarker_NotFound (AC-5): when no line contains the marker,
+// helper returns ErrTaskMarkerNotFound (sentinel detectable via errors.Is)
+// AND a message containing "task marker not found".
+func TestFindTaskByMarker_NotFound(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sprint-tasks.md")
+	content := "## Epic 1\n\n- [ ] Some task without marker\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	_, _, err := FindTaskByMarker(path, "e9a3f2")
+	if err == nil {
+		t.Fatal("FindTaskByMarker: want error for missing marker, got nil")
+	}
+	if !errors.Is(err, ErrTaskMarkerNotFound) {
+		t.Errorf("errors.Is(err, ErrTaskMarkerNotFound): want true, got false; err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "task marker not found") {
+		t.Errorf("error message = %q, want containing %q", err.Error(), "task marker not found")
+	}
+}
+
+// TestFindTaskByMarker_EmptyHash (AC-5b): defensive guard against accidental
+// empty-hash lookup — returns ErrTaskMarkerNotFound without reading the file.
+func TestFindTaskByMarker_EmptyHash(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sprint-tasks.md")
+	if err := os.WriteFile(path, []byte("- [ ] task [task:abc123]\n"), 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	_, _, err := FindTaskByMarker(path, "")
+	if err == nil {
+		t.Fatal("FindTaskByMarker(\"\"): want error, got nil")
+	}
+	if !errors.Is(err, ErrTaskMarkerNotFound) {
+		t.Errorf("errors.Is(err, ErrTaskMarkerNotFound): want true, got false; err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "empty hash") {
+		t.Errorf("error message = %q, want containing %q", err.Error(), "empty hash")
+	}
+}
+
+// TestFindTaskByMarker_FileNotReadable (AC-5c): I/O failure on os.ReadFile is
+// distinct from absence — error wraps the read error and is NOT
+// ErrTaskMarkerNotFound, so callers can tell the two apart.
+func TestFindTaskByMarker_FileNotReadable(t *testing.T) {
+	// Use a path inside a regular file (not a directory) so os.ReadFile fails.
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "blocker.txt")
+	if err := os.WriteFile(blocker, []byte("x"), 0644); err != nil {
+		t.Fatalf("WriteFile blocker: %v", err)
+	}
+	bogus := filepath.Join(blocker, "tasks.md") // path under a regular file
+
+	_, _, err := FindTaskByMarker(bogus, "abc123")
+	if err == nil {
+		t.Fatal("FindTaskByMarker on unreadable path: want error, got nil")
+	}
+	if errors.Is(err, ErrTaskMarkerNotFound) {
+		t.Errorf("errors.Is(err, ErrTaskMarkerNotFound): want false (I/O is distinct from absence), got true")
+	}
+	if !strings.Contains(err.Error(), "read:") {
+		t.Errorf("error message = %q, want containing %q", err.Error(), "read:")
+	}
+}
+
 func TestInsertTaskBefore_ThirdInsertError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "tasks.md")
