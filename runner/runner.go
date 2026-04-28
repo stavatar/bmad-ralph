@@ -1490,6 +1490,16 @@ func (r *Runner) execute(ctx context.Context) error {
 						} else {
 							log.Info("distill backups restored")
 						}
+					} else {
+						// Story 32-6: AutoDistill rewrote LEARNINGS.md → previously
+						// WARN'd entries no longer exist; reset dedup map so fresh
+						// near-duplicates after distill emit WARN again. Type
+						// assertion isolates feature to FileKnowledgeWriter — NoOp
+						// / mock implementations skip naturally (they don't emit
+						// WARN'ы to begin with).
+						if fkw, ok := r.Knowledge.(*FileKnowledgeWriter); ok {
+							fkw.ResetDedup()
+						}
 					}
 				}
 			}
@@ -3520,7 +3530,7 @@ func Run(ctx context.Context, cfg *config.Config) (*RunMetrics, error) {
 		ReviewFn:         RealReview,
 		SleepFn:          time.Sleep,
 		HeadCheckRetries: headCheckRetries,
-		Knowledge:        &FileKnowledgeWriter{projectRoot: cfg.ProjectRoot},
+		Knowledge:        NewFileKnowledgeWriter(cfg.ProjectRoot),
 		CodeIndexer:      indexer,
 		Logger:           runLog,
 		Metrics:          mc,

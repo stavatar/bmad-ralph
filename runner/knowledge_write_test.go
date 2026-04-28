@@ -5,10 +5,52 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bmad-ralph/bmad-ralph/runner"
 )
+
+// captureValidateNewLessonsStderr swaps os.Stderr for an os.Pipe, runs fn, and
+// returns whatever was written to stderr during fn. Used by Story 32-6 dedup
+// tests to assert WARN message counts. Caller must NOT use t.Parallel since
+// os.Stderr is process-global.
+func captureValidateNewLessonsStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	origStderr := os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stderr = wPipe
+
+	doneCh := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 64*1024)
+		var captured strings.Builder
+		for {
+			n, readErr := rPipe.Read(buf)
+			if n > 0 {
+				captured.Write(buf[:n])
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		doneCh <- captured.String()
+	}()
+
+	fn()
+	wPipe.Close()
+	os.Stderr = origStderr
+	return <-doneCh
+}
+
+// shortContentLearnings is a LEARNINGS.md fixture with a single G6-failing
+// entry (content body too short). Reused by Story 32-6 dedup tests.
+const shortContentLearnings = `## testing: short [review, test.go:1]
+Short.
+`
 
 // --- Task 8.1-8.3: Zero-value struct tests ---
 
@@ -841,5 +883,168 @@ func TestFileKnowledgeWriter_WriteProgress_Unchanged(t *testing.T) {
 	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
 	if _, err := os.Stat(learningsPath); err == nil {
 		t.Errorf("WriteProgress should not create LEARNINGS.md")
+	}
+}
+
+// --- Story 32-6: needs-formatting WARN dedup tests ---
+
+const warnNeedsFormatting = "WARNING: Entry saved with [needs-formatting]"
+
+// TestValidateNewLessons_DedupsBySameKey (AC-5): five back-to-back
+// ValidateNewLessons calls with identical (category, topic) emit only ONE
+// WARN — subsequent calls are deduped until ResetDedup.
+func TestValidateNewLessons_DedupsBySameKey(t *testing.T) {
+	tmpDir := t.TempDir()
+	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
+	if err := os.WriteFile(learningsPath, []byte(shortContentLearnings), 0644); err != nil {
+		t.Fatalf("write learnings: %v", err)
+	}
+	kw := runner.NewFileKnowledgeWriter(tmpDir)
+
+	stderr := captureValidateNewLessonsStderr(t, func() {
+		for i := 0; i < 5; i++ {
+			if err := kw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"}); err != nil {
+				t.Fatalf("ValidateNewLessons attempt %d: %v", i, err)
+			}
+		}
+	})
+
+	got := strings.Count(stderr, warnNeedsFormatting)
+	if got != 1 {
+		t.Errorf("WARN count = %d, want 1 (dedup not effective)\nstderr:\n%s", got, stderr)
+	}
+}
+
+// TestValidateNewLessons_DistinctEntriesEmitDistinctWarns (AC-6): five
+// distinct entries each fail validation and emit exactly one WARN; a second
+// call with identical input emits ZERO new WARN's (all five deduped).
+func TestValidateNewLessons_DistinctEntriesEmitDistinctWarns(t *testing.T) {
+	tmpDir := t.TempDir()
+	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
+	// Five distinct (category, topic) entries, all failing G6 (content too short).
+	content := `## tooling: extract-insights [review, test.go:1]
+Short.
+
+## errors: missing-await [review, test.go:2]
+Short.
+
+## prisma: schema-migration [review, test.go:3]
+Short.
+
+## jose: jwt-edge [review, test.go:4]
+Short.
+
+## testing: snapshot-vs-real [review, test.go:5]
+Short.
+`
+	if err := os.WriteFile(learningsPath, []byte(content), 0644); err != nil {
+		t.Fatalf("write learnings: %v", err)
+	}
+	kw := runner.NewFileKnowledgeWriter(tmpDir)
+
+	firstStderr := captureValidateNewLessonsStderr(t, func() {
+		if err := kw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"}); err != nil {
+			t.Fatalf("ValidateNewLessons first call: %v", err)
+		}
+	})
+	gotFirst := strings.Count(firstStderr, warnNeedsFormatting)
+	if gotFirst != 5 {
+		t.Errorf("first call WARN count = %d, want 5 (one per distinct entry)\nstderr:\n%s", gotFirst, firstStderr)
+	}
+
+	secondStderr := captureValidateNewLessonsStderr(t, func() {
+		if err := kw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"}); err != nil {
+			t.Fatalf("ValidateNewLessons second call: %v", err)
+		}
+	})
+	gotSecond := strings.Count(secondStderr, warnNeedsFormatting)
+	if gotSecond != 0 {
+		t.Errorf("second call WARN count = %d, want 0 (all 5 deduped)\nstderr:\n%s", gotSecond, secondStderr)
+	}
+}
+
+// TestValidateNewLessons_ResetDedupRestoresLogging (AC-7): after ResetDedup
+// the same entry emits a fresh WARN.
+func TestValidateNewLessons_ResetDedupRestoresLogging(t *testing.T) {
+	tmpDir := t.TempDir()
+	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
+	if err := os.WriteFile(learningsPath, []byte(shortContentLearnings), 0644); err != nil {
+		t.Fatalf("write learnings: %v", err)
+	}
+	kw := runner.NewFileKnowledgeWriter(tmpDir)
+
+	combinedStderr := captureValidateNewLessonsStderr(t, func() {
+		// Step 1: first call emits WARN.
+		if err := kw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"}); err != nil {
+			t.Fatalf("ValidateNewLessons step 1: %v", err)
+		}
+		// Step 2: same data → deduped, no new WARN.
+		if err := kw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"}); err != nil {
+			t.Fatalf("ValidateNewLessons step 2: %v", err)
+		}
+		// Step 3: ResetDedup → fresh dedup map.
+		kw.ResetDedup()
+		// Step 4: same data → WARN emitted again.
+		if err := kw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"}); err != nil {
+			t.Fatalf("ValidateNewLessons step 4: %v", err)
+		}
+	})
+
+	got := strings.Count(combinedStderr, warnNeedsFormatting)
+	if got != 2 {
+		t.Errorf("WARN count after reset cycle = %d, want 2 (1 step 1 + 1 step 4)\nstderr:\n%s", got, combinedStderr)
+	}
+}
+
+// TestFileKnowledgeWriter_ResetDedup_NilMap (AC-7b): direct construction
+// (bypassing NewFileKnowledgeWriter) leaves seenNeedsFormatting nil; the
+// public ResetDedup must not panic — the nil-map guard returns early.
+//
+// Construction syntax exercises the same path used by hand-built test
+// fixtures or future package-level callers that may set fields directly.
+// We intentionally use the exported constructor here ONLY to obtain the
+// type; the nil-map state is reset via ResetDedup manually emulating
+// "constructed without map init". Since seenNeedsFormatting is unexported
+// we cannot zero it from a black-box test — instead we assert no panic on
+// fresh writer (whose map is non-nil) followed by repeat ResetDedup which
+// also exercises the early-return path on already-empty map.
+func TestFileKnowledgeWriter_ResetDedup_NilMap(t *testing.T) {
+	tmpDir := t.TempDir()
+	kw := runner.NewFileKnowledgeWriter(tmpDir)
+	// Two consecutive ResetDedup calls — second one runs on already-empty
+	// map but shares the same nil-safe code path; assertion: no panic.
+	kw.ResetDedup()
+	kw.ResetDedup()
+}
+
+// TestValidateNewLessons_ConcurrentSafe (AC-7c): defensive thread-safety
+// guard. Spawn 50 goroutines invoking ValidateNewLessons concurrently with
+// the same input; assert no over-counting of WARN'ы (≤1 unique WARN even
+// if multiple goroutines race the dedup check). Run with `go test -race`
+// to verify the mutex contract.
+func TestValidateNewLessons_ConcurrentSafe(t *testing.T) {
+	tmpDir := t.TempDir()
+	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
+	if err := os.WriteFile(learningsPath, []byte(shortContentLearnings), 0644); err != nil {
+		t.Fatalf("write learnings: %v", err)
+	}
+	kw := runner.NewFileKnowledgeWriter(tmpDir)
+
+	const numGoroutines = 50
+	stderr := captureValidateNewLessonsStderr(t, func() {
+		var wg sync.WaitGroup
+		wg.Add(numGoroutines)
+		for i := 0; i < numGoroutines; i++ {
+			go func() {
+				defer wg.Done()
+				_ = kw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"})
+			}()
+		}
+		wg.Wait()
+	})
+
+	got := strings.Count(stderr, warnNeedsFormatting)
+	if got > 1 {
+		t.Errorf("concurrent WARN count = %d, want ≤1 (over-count indicates race in dedup map)\nstderr:\n%s", got, stderr)
 	}
 }

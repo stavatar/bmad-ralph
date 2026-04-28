@@ -5583,6 +5583,94 @@ func TestRunner_StartupDistill_BudgetExhausted_LogsError(t *testing.T) {
 	}
 }
 
+// TestRunner_StartupDistill_Success_ResetsDedup (Story 32-6 AC-7d): when
+// startup AutoDistill succeeds, caller invokes ResetDedup on the
+// FileKnowledgeWriter to clear stale dedup state. We verify behavior by
+// pre-populating the dedup map (one ValidateNewLessons call → one WARN, then
+// a second identical call → no WARN), running Execute (which triggers a
+// successful startup distill), then verifying a third identical
+// ValidateNewLessons call DOES emit WARN again (proves the map was reset).
+func TestRunner_StartupDistill_Success_ResetsDedup(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// LEARNINGS.md: over budget so startup AutoDistill triggers, but with NO
+	// "## " headers so oldEntries==0 → ValidateDistillation Criterion 2 (zero
+	// entries) does not fire on output. Plain text body fills lines so
+	// budgetStatus.OverBudget = true.
+	learningsPath := filepath.Join(tmpDir, "LEARNINGS.md")
+	var lb strings.Builder
+	for i := 0; i < 250; i++ {
+		lb.WriteString("plain content line for budget overflow\n")
+	}
+	if err := os.WriteFile(learningsPath, []byte(lb.String()), 0644); err != nil {
+		t.Fatalf("write learnings: %v", err)
+	}
+
+	// Mock-Claude scenario: 2 distill attempts then 1 execute task. Distill
+	// output has minimal "## " entry so Criterion 2 passes; budget=200 keeps
+	// post-parse line count of 1 well under, so Criterion 1 passes too.
+	scenario := testutil.Scenario{
+		Name: "startup-distill-success",
+		Steps: []testutil.ScenarioStep{
+			{Type: "execute", ExitCode: 0, SessionID: "distill-1", OutputText: "BEGIN_DISTILLED_OUTPUT\n## CATEGORY: testing\n## testing: foo [r, runner.go:1] [freq:1] [stage:review]\nEND_DISTILLED_OUTPUT"},
+			{Type: "execute", ExitCode: 0, SessionID: "exec-1"},
+		},
+	}
+	mock := &testutil.MockGitClient{
+		HeadCommits: headCommitPairs([2]string{"aaa", "bbb"}),
+	}
+
+	// setupRunnerIntegration constructs Runner with NoOpKnowledgeWriter; we
+	// override with the real FileKnowledgeWriter so ResetDedup is exercised.
+	r, _ := setupRunnerIntegration(t, tmpDir, nonGateOpenTask, scenario, mock)
+	fkw := runner.NewFileKnowledgeWriter(tmpDir)
+	r.Knowledge = fkw
+	r.Cfg.MaxIterations = 1
+	r.Cfg.DistillCooldown = 0
+	r.Cfg.LearningsBudget = 200
+	r.Cfg.DistillTimeout = 30
+	r.DistillFn = func(_ context.Context, _ *runner.DistillState) error { return nil } // gate only
+
+	// Pre-populate dedup map: write a G6-failing entry to LEARNINGS.md, run
+	// ValidateNewLessons twice → WARN count = 1 (second call deduped).
+	preLearnings := "## testing: short [review, test.go:1]\nShort.\n"
+	if err := os.WriteFile(learningsPath, []byte(preLearnings), 0644); err != nil {
+		t.Fatalf("rewrite learnings for pre-pop: %v", err)
+	}
+	preStderr := captureValidateNewLessonsStderr(t, func() {
+		_ = fkw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"})
+		_ = fkw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"})
+	})
+	prePopCount := strings.Count(preStderr, warnNeedsFormatting)
+	if prePopCount != 1 {
+		t.Fatalf("pre-populate: WARN count = %d, want 1 (dedup pre-condition)\nstderr:\n%s", prePopCount, preStderr)
+	}
+
+	// Restore over-budget LEARNINGS so startup distill triggers.
+	if err := os.WriteFile(learningsPath, []byte(lb.String()), 0644); err != nil {
+		t.Fatalf("restore over-budget learnings: %v", err)
+	}
+
+	if _, err := r.Execute(context.Background()); err != nil {
+		t.Fatalf("Execute: unexpected error: %v", err)
+	}
+
+	// After successful AutoDistill the caller must have called fkw.ResetDedup.
+	// Restore the G6-failing learnings (Execute may have rewritten the file
+	// via distill), then call ValidateNewLessons once more — if the dedup
+	// map was reset, the WARN re-emits.
+	if err := os.WriteFile(learningsPath, []byte(preLearnings), 0644); err != nil {
+		t.Fatalf("rewrite learnings post-Execute: %v", err)
+	}
+	postStderr := captureValidateNewLessonsStderr(t, func() {
+		_ = fkw.ValidateNewLessons(context.Background(), runner.LessonsData{Source: "test"})
+	})
+	postCount := strings.Count(postStderr, warnNeedsFormatting)
+	if postCount != 1 {
+		t.Errorf("post-distill WARN count = %d, want 1 (ResetDedup hook did not fire)\nstderr:\n%s", postCount, postStderr)
+	}
+}
+
 // TestRunner_Execute_DistillationTrigger verifies distillation is called when budget
 // exceeds soft threshold and cooldown is met. (AC: Scenario 2)
 func TestRunner_Execute_DistillationTrigger(t *testing.T) {

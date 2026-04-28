@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // Named constants (L1) for lesson validation thresholds.
@@ -55,14 +56,51 @@ var citationRegex = regexp.MustCompile(`\[.*,\s*\S+:\d+\]`)
 const needsFormattingTag = "[needs-formatting]"
 
 // FileKnowledgeWriter validates LEARNINGS.md entries written by Claude.
-// Sequential architecture — no concurrent access (L2).
+// Sequential architecture — no concurrent access in normal use (L2).
+//
+// Story 32-6: per-instance dedup state for [needs-formatting] WARN messages.
+// Same (category, topic) key emits WARN only once between distill events;
+// ResetDedup() is called by orchestrator after successful AutoDistill (which
+// rewrites LEARNINGS.md, invalidating the dedup map). dedupMu is defensive
+// — current architecture is sequential but KnowledgeWriter is a shared
+// interface and future async use (e.g., parallel worktree workers) would
+// otherwise race.
 type FileKnowledgeWriter struct {
 	projectRoot string
+
+	// dedupMu guards seenNeedsFormatting against concurrent
+	// ValidateNewLessons / ResetDedup calls.
+	dedupMu sync.Mutex
+	// seenNeedsFormatting maps "category:topic" → struct{} for entries
+	// already emitted [needs-formatting] WARN since last ResetDedup. nil
+	// means dedup disabled (test fixtures may construct the struct
+	// directly without going through NewFileKnowledgeWriter — see AC-2b).
+	seenNeedsFormatting map[string]struct{}
 }
 
 // NewFileKnowledgeWriter creates a FileKnowledgeWriter for the given project root.
+// Story 32-6: initializes dedup map to non-nil so WARN dedup is active by default.
 func NewFileKnowledgeWriter(projectRoot string) *FileKnowledgeWriter {
-	return &FileKnowledgeWriter{projectRoot: projectRoot}
+	return &FileKnowledgeWriter{
+		projectRoot:         projectRoot,
+		seenNeedsFormatting: make(map[string]struct{}),
+	}
+}
+
+// ResetDedup clears the [needs-formatting] WARN dedup map. Called by
+// orchestrator (runner/runner.go) after successful AutoDistill rewrites
+// LEARNINGS.md — old entries no longer exist, so dedup state is stale.
+//
+// Safe to call when dedup map is nil (no-op). Story 32-6.
+func (f *FileKnowledgeWriter) ResetDedup() {
+	f.dedupMu.Lock()
+	defer f.dedupMu.Unlock()
+	if f.seenNeedsFormatting == nil {
+		return
+	}
+	// Allocate fresh map instead of clearing — Go runtime's map clear is
+	// O(n) and we want predictable single-allocation reset.
+	f.seenNeedsFormatting = make(map[string]struct{})
 }
 
 // WriteProgress writes execution progress. Same behavior as NoOpKnowledgeWriter —
@@ -147,7 +185,24 @@ func (f *FileKnowledgeWriter) ValidateNewLessons(_ context.Context, data Lessons
 		if len(issues) > 0 {
 			tagEntryInContent(&lines, entry, issues)
 			modified = true
-			fmt.Fprintf(os.Stderr, "WARNING: Entry saved with [needs-formatting] — will be fixed at distillation (entry: %s: %s)\n", entry.Category, entry.Topic)
+
+			// Story 32-6: dedup WARN by (category, topic) until next
+			// ResetDedup. Tagging above is idempotent (re-applied marker
+			// is a no-op), so only the WARN fmt.Fprintf is suppressed.
+			key := entry.Category + ":" + entry.Topic
+			f.dedupMu.Lock()
+			alreadyWarned := false
+			if f.seenNeedsFormatting != nil {
+				if _, ok := f.seenNeedsFormatting[key]; ok {
+					alreadyWarned = true
+				} else {
+					f.seenNeedsFormatting[key] = struct{}{}
+				}
+			}
+			f.dedupMu.Unlock()
+			if !alreadyWarned {
+				fmt.Fprintf(os.Stderr, "WARNING: Entry saved with [needs-formatting] — will be fixed at distillation (entry: %s: %s)\n", entry.Category, entry.Topic)
+			}
 		}
 	}
 
