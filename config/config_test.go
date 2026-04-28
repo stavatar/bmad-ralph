@@ -2830,3 +2830,106 @@ func TestConfig_Load_VerifyCommandEmpty(t *testing.T) {
 		t.Errorf("VerifyCommand = %q, want empty string (no default)", cfg.VerifyCommand)
 	}
 }
+
+// --- Story 32-3: LearningSelfReferentialTags validation tests ---
+
+// TestConfig_Validate_LearningSelfReferentialTags_Empty (AC-6g part 1):
+// blank/whitespace tag inside the slice is rejected with a positional error.
+func TestConfig_Validate_LearningSelfReferentialTags_Empty(t *testing.T) {
+	cfg := defaultConfig()
+	applyPlanDefaults(cfg)
+	applyEscalationDefaults(cfg)
+	cfg.LearningSelfReferentialTags = []string{"orchestrator", "  ", "extract-insights"}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate: want error for empty tag entry, got nil")
+	}
+	if !strings.Contains(err.Error(), "learning_self_referential_tags[1] is empty") {
+		t.Errorf("error = %q, want containing 'learning_self_referential_tags[1] is empty'", err.Error())
+	}
+}
+
+// TestConfig_Validate_LearningSelfReferentialTags_Duplicate (AC-6g): duplicate
+// entries (case-insensitive) are rejected.
+func TestConfig_Validate_LearningSelfReferentialTags_Duplicate(t *testing.T) {
+	cfg := defaultConfig()
+	applyPlanDefaults(cfg)
+	applyEscalationDefaults(cfg)
+	cfg.LearningSelfReferentialTags = []string{"orchestrator", "ORCHESTRATOR"}
+	err := cfg.Validate()
+	if err == nil {
+		t.Fatal("Validate: want error for duplicate (case-insensitive), got nil")
+	}
+	if !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("error = %q, want containing 'duplicate'", err.Error())
+	}
+	if !strings.Contains(err.Error(), "ORCHESTRATOR") {
+		t.Errorf("error = %q, want containing the offending tag %q", err.Error(), "ORCHESTRATOR")
+	}
+}
+
+// TestConfig_Validate_LearningSelfReferentialTags_Separator (AC-6h): tags
+// containing ':' or '/' are rejected (those go through hardcoded path-prefix
+// list, not the configurable category branch).
+func TestConfig_Validate_LearningSelfReferentialTags_Separator(t *testing.T) {
+	tests := []struct {
+		name string
+		tag  string
+	}{
+		{"slash-prefix", "runner/dirty-state"},
+		{"colon-suffix", "orchestrator:"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			applyPlanDefaults(cfg)
+			applyEscalationDefaults(cfg)
+			cfg.LearningSelfReferentialTags = []string{tc.tag}
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("Validate: want error for tag %q, got nil", tc.tag)
+			}
+			if !strings.Contains(err.Error(), "must not contain ':' or '/'") {
+				t.Errorf("error = %q, want containing \"must not contain ':' or '/'\"", err.Error())
+			}
+		})
+	}
+}
+
+// TestConfig_Defaults_LearningSelfReferentialTags (AC-6i): Load() applies
+// DefaultLearningSelfReferentialTags when config does not specify the field.
+func TestConfig_Defaults_LearningSelfReferentialTags(t *testing.T) {
+	dir := t.TempDir()
+	writeConfigYAML(t, dir, "# no learning_self_referential_tags set\n")
+	t.Chdir(dir)
+
+	cfg, err := Load(CLIFlags{})
+	if err != nil {
+		t.Fatalf("Load: unexpected error: %v", err)
+	}
+	got := cfg.LearningSelfReferentialTags
+	if len(got) != len(DefaultLearningSelfReferentialTags) {
+		t.Errorf("len(LearningSelfReferentialTags) = %d, want %d (default)", len(got), len(DefaultLearningSelfReferentialTags))
+	}
+	want := map[string]bool{}
+	for _, tag := range DefaultLearningSelfReferentialTags {
+		want[tag] = true
+	}
+	for _, tag := range got {
+		if !want[tag] {
+			t.Errorf("unexpected tag in defaults: %q", tag)
+		}
+	}
+	for tag := range want {
+		found := false
+		for _, g := range got {
+			if g == tag {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing default tag: %q", tag)
+		}
+	}
+}

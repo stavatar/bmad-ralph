@@ -14,6 +14,11 @@ review_min_severity: "LOW"
 always_extract: false
 serena_enabled: true
 learnings_budget: 200
+learning_self_referential_tags:
+  - orchestrator
+  - extract-insights
+  - chore-commit
+  - needs-formatting
 distill_cooldown: 5
 distill_timeout: 600
 stuck_threshold: 2

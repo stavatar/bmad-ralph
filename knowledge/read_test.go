@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bmad-ralph/bmad-ralph/config"
 )
 
 // TestValidateLearnings_ValidEntries verifies valid citations produce non-empty valid output.
@@ -197,7 +199,7 @@ func TestBuildKnowledgeReplacements_AllFiles(t *testing.T) {
 		t.Fatalf("write ralph-misc.md: %v", err)
 	}
 
-	replacements, appendSys, err := BuildKnowledgeReplacements(tmpDir)
+	replacements, appendSys, err := BuildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("BuildKnowledgeReplacements error: %v", err)
 	}
@@ -235,7 +237,7 @@ func TestBuildKnowledgeReplacements_MissingFiles(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()
 
-	replacements, appendSys, err := BuildKnowledgeReplacements(tmpDir)
+	replacements, appendSys, err := BuildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("BuildKnowledgeReplacements error: %v", err)
 	}
@@ -264,7 +266,7 @@ func TestBuildKnowledgeReplacements_CriticalChannel(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	_, appendSys, err := BuildKnowledgeReplacements(tmpDir)
+	_, appendSys, err := BuildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -292,7 +294,7 @@ func TestBuildKnowledgeReplacements_ExcludesIndex(t *testing.T) {
 		t.Fatalf("write ralph-testing.md: %v", err)
 	}
 
-	replacements, appendSys, err := BuildKnowledgeReplacements(tmpDir)
+	replacements, appendSys, err := BuildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -325,7 +327,7 @@ func TestBuildKnowledgeReplacements_TemplateSyntaxSafe(t *testing.T) {
 		t.Fatalf("write LEARNINGS.md: %v", err)
 	}
 
-	replacements, _, err := BuildKnowledgeReplacements(tmpDir)
+	replacements, _, err := BuildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("BuildKnowledgeReplacements error: %v", err)
 	}
@@ -349,7 +351,7 @@ func TestBuildKnowledgeReplacements_LearningsReadError(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 
-	_, _, err := BuildKnowledgeReplacements(tmpDir)
+	_, _, err := BuildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err == nil {
 		t.Fatal("expected error when LEARNINGS.md is a directory, got nil")
 	}
@@ -372,7 +374,7 @@ func TestBuildKnowledgeReplacements_RuleReadError(t *testing.T) {
 		t.Fatalf("mkdir broken: %v", err)
 	}
 
-	_, _, err := BuildKnowledgeReplacements(tmpDir)
+	_, _, err := BuildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err == nil {
 		t.Fatal("expected error when ralph-broken.md is a directory, got nil")
 	}
@@ -398,7 +400,7 @@ func TestBuildKnowledgeReplacements_HasLearnings(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	replacements, _, err := BuildKnowledgeReplacements(tmpDir)
+	replacements, _, err := BuildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -410,12 +412,266 @@ func TestBuildKnowledgeReplacements_HasLearnings(t *testing.T) {
 
 	// Without LEARNINGS.md
 	emptyDir := t.TempDir()
-	emptyReplacements, _, err := BuildKnowledgeReplacements(emptyDir)
+	emptyReplacements, _, err := BuildKnowledgeReplacements(emptyDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
 	hasLearningsEmpty := emptyReplacements["__LEARNINGS_CONTENT__"] != ""
 	if hasLearningsEmpty {
 		t.Error("HasLearnings should be false when no LEARNINGS.md")
+	}
+}
+
+// --- Story 32-3: FilterSelfReferentialLearnings tests ---
+
+// TestFilterSelfReferentialLearnings_ExcludesOrchestrator (AC-5): entries with
+// category in configurableTags are dropped; domain entries pass through.
+func TestFilterSelfReferentialLearnings_ExcludesOrchestrator(t *testing.T) {
+	content := `## extract-insights: misdispatched on task:02fefe [review, foo.go:1]
+body 1
+
+## errors: Missing await in async function [review, src/auth.ts:120]
+body 2
+
+## extract-insights: orchestrator gate not wired [review, foo.go:2]
+body 3
+
+## prisma: schema migration safety [review, prisma/schema.prisma:5]
+body 4
+
+## chore-commit: empty fixation pattern [review, runner/runner.go:3]
+body 5
+`
+	filtered, dropped := FilterSelfReferentialLearnings(content, []string{"extract-insights", "chore-commit", "needs-formatting", "orchestrator"})
+	if dropped != 3 {
+		t.Errorf("dropped = %d, want 3 (2 extract-insights + 1 chore-commit)", dropped)
+	}
+	if !strings.Contains(filtered, "errors: Missing await") {
+		t.Errorf("filtered missing 'errors: Missing await':\n%s", filtered)
+	}
+	if !strings.Contains(filtered, "prisma: schema migration safety") {
+		t.Errorf("filtered missing 'prisma: schema migration safety':\n%s", filtered)
+	}
+	if strings.Contains(filtered, "extract-insights") {
+		t.Errorf("filtered should not contain 'extract-insights':\n%s", filtered)
+	}
+	if strings.Contains(filtered, "chore-commit") {
+		t.Errorf("filtered should not contain 'chore-commit':\n%s", filtered)
+	}
+}
+
+// TestFilterSelfReferentialLearnings_PreservesDomainEntries (AC-6): when no
+// section matches either branch, output equals input modulo whitespace.
+func TestFilterSelfReferentialLearnings_PreservesDomainEntries(t *testing.T) {
+	content := `## errors: Missing await in async function [review, src/auth.ts:120]
+body 1
+
+## prisma: schema migration safety [review, prisma/schema.prisma:5]
+body 2
+
+## jose: JWT verification edge cases [review, src/jwt.ts:42]
+body 3
+
+## jwt: token expiry handling [review, src/jwt.ts:55]
+body 4
+
+## testing: snapshot-vs-real DB [review, tests/db.test.ts:1]
+body 5
+`
+	filtered, dropped := FilterSelfReferentialLearnings(content, []string{"orchestrator", "extract-insights", "chore-commit", "needs-formatting"})
+	if dropped != 0 {
+		t.Errorf("dropped = %d, want 0 (no domain entries should match)", dropped)
+	}
+	// Whitespace between sections is normalized by splitSections/joinSections;
+	// assert preserved by section count and presence rather than exact bytes.
+	wantHeaders := []string{
+		"## errors: Missing await",
+		"## prisma: schema migration safety",
+		"## jose: JWT verification",
+		"## jwt: token expiry",
+		"## testing: snapshot-vs-real DB",
+	}
+	for _, h := range wantHeaders {
+		if !strings.Contains(filtered, h) {
+			t.Errorf("filtered missing header %q:\n%s", h, filtered)
+		}
+	}
+	if c := strings.Count(filtered, "\n## "); c+1 != len(wantHeaders) {
+		t.Errorf("section count = %d, want %d", c+1, len(wantHeaders))
+	}
+}
+
+// TestFilterSelfReferentialLearnings_PathPrefixCatchesFutureTags (AC-6b):
+// path-prefix branch catches "ralph/", "runner/", "ralph-internal/",
+// "ralph-tooling/" without configurable list. Tested with empty configurable
+// list to isolate the path-prefix branch.
+func TestFilterSelfReferentialLearnings_PathPrefixCatchesFutureTags(t *testing.T) {
+	content := `## runner/dirty-state-recovery: ralph dirty restore behavior [review, runner/runner.go:300]
+body 1
+
+## ralph/plan-mode: bmad mode primacy ordering [review, plan/plan.go:42]
+body 2
+
+## ralph-internal/sprint-rotate: epic_regen between iterations [review, runner/escalation.go:1908]
+body 3
+
+## errors: Missing await in async function [review, src/auth.ts:120]
+body 4
+`
+	filtered, dropped := FilterSelfReferentialLearnings(content, []string{})
+	if dropped != 3 {
+		t.Errorf("dropped = %d, want 3 (3 path-prefix matches)", dropped)
+	}
+	if strings.Contains(filtered, "runner/dirty-state-recovery") {
+		t.Errorf("filtered should not contain 'runner/dirty-state-recovery':\n%s", filtered)
+	}
+	if strings.Contains(filtered, "ralph/plan-mode") {
+		t.Errorf("filtered should not contain 'ralph/plan-mode':\n%s", filtered)
+	}
+	if strings.Contains(filtered, "ralph-internal/sprint-rotate") {
+		t.Errorf("filtered should not contain 'ralph-internal/sprint-rotate':\n%s", filtered)
+	}
+	if !strings.Contains(filtered, "errors: Missing await") {
+		t.Errorf("filtered missing 'errors: Missing await':\n%s", filtered)
+	}
+}
+
+// TestFilterSelfReferentialLearnings_ConfigurableListExtension (AC-6c): custom
+// tag (not in default) is filtered; default tags don't apply when not passed.
+func TestFilterSelfReferentialLearnings_ConfigurableListExtension(t *testing.T) {
+	content := `## future-internal-tag: foo [review, runner/runner.go:42]
+body 1
+
+## errors: bar [review, src/foo.ts:10]
+body 2
+`
+	filtered, dropped := FilterSelfReferentialLearnings(content, []string{"future-internal-tag"})
+	if dropped != 1 {
+		t.Errorf("dropped = %d, want 1 (custom tag matched)", dropped)
+	}
+	if !strings.Contains(filtered, "errors: bar") {
+		t.Errorf("filtered missing 'errors: bar':\n%s", filtered)
+	}
+	if strings.Contains(filtered, "future-internal-tag") {
+		t.Errorf("filtered should not contain 'future-internal-tag':\n%s", filtered)
+	}
+}
+
+// TestFilterSelfReferentialLearnings_EmptyContent (AC-6d): empty string is a
+// no-op — return ("", 0) without panic.
+func TestFilterSelfReferentialLearnings_EmptyContent(t *testing.T) {
+	filtered, dropped := FilterSelfReferentialLearnings("", []string{"orchestrator"})
+	if filtered != "" {
+		t.Errorf("filtered = %q, want empty", filtered)
+	}
+	if dropped != 0 {
+		t.Errorf("dropped = %d, want 0", dropped)
+	}
+}
+
+// TestFilterSelfReferentialLearnings_OrphanFirstParagraph (AC-6e): the orphan
+// first paragraph (text before any "## " header) and section-less content
+// pass through unchanged — guard against over-aggressive filtering.
+func TestFilterSelfReferentialLearnings_OrphanFirstParagraph(t *testing.T) {
+	content := `# LEARNINGS
+
+This is a top-of-file paragraph without ## header.
+
+## errors: Missing await [review, src/auth.ts:120]
+body
+`
+	filtered, dropped := FilterSelfReferentialLearnings(content, []string{"orchestrator", "extract-insights", "chore-commit", "needs-formatting"})
+	if dropped != 0 {
+		t.Errorf("dropped = %d, want 0 (only domain header should remain)", dropped)
+	}
+	if !strings.Contains(filtered, "# LEARNINGS") {
+		t.Errorf("filtered missing '# LEARNINGS' (orphan paragraph dropped):\n%s", filtered)
+	}
+	if !strings.Contains(filtered, "top-of-file paragraph") {
+		t.Errorf("filtered missing 'top-of-file paragraph':\n%s", filtered)
+	}
+	if !strings.Contains(filtered, "errors: Missing await") {
+		t.Errorf("filtered missing 'errors: Missing await':\n%s", filtered)
+	}
+}
+
+// TestFilterSelfReferentialLearnings_CaseInsensitive (AC-6f): both branches
+// match case-insensitively — config tag via EqualFold, path prefix via
+// ToLower(headerLine).
+func TestFilterSelfReferentialLearnings_CaseInsensitive(t *testing.T) {
+	content := `## EXTRACT-INSIGHTS: misdispatched [review, foo.go:1]
+body 1
+
+## Ralph/PLAN-MODE: foo [review, plan/plan.go:42]
+body 2
+`
+	filtered, dropped := FilterSelfReferentialLearnings(content, []string{"extract-insights"})
+	if dropped != 2 {
+		t.Errorf("dropped = %d, want 2 (uppercase config tag + uppercase path prefix)", dropped)
+	}
+	if strings.TrimSpace(filtered) != "" {
+		t.Errorf("filtered should be empty after both sections dropped, got:\n%s", filtered)
+	}
+}
+
+// TestBuildKnowledgeReplacements_FiltersSelfReferential (AC-6j integration):
+// end-to-end verification that BuildKnowledgeReplacements applies the filter
+// when cfg.LearningSelfReferentialTags is populated.
+func TestBuildKnowledgeReplacements_FiltersSelfReferential(t *testing.T) {
+	tmpDir := t.TempDir()
+	learnings := `## extract-insights: misdispatched [review, foo.go:1]
+body 1
+
+## errors: Missing await [review, ` + "src/auth.ts:120]" + `
+body 2
+
+## chore-commit: empty fixation [review, runner/runner.go:3]
+body 3
+
+## ralph/plan-mode: foo [review, plan/plan.go:42]
+body 4
+
+## prisma: migration [review, prisma/schema.prisma:5]
+body 5
+`
+	// Create the citation files so ValidateLearnings does not flag any as stale.
+	mustWrite := func(rel, body string) {
+		full := filepath.Join(tmpDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0644); err != nil {
+			t.Fatalf("WriteFile %s: %v", rel, err)
+		}
+	}
+	mustWrite("foo.go", "package foo\n")
+	mustWrite("src/auth.ts", "// auth\n")
+	mustWrite("runner/runner.go", "package runner\n")
+	mustWrite("plan/plan.go", "package plan\n")
+	mustWrite("prisma/schema.prisma", "// schema\n")
+	mustWrite("LEARNINGS.md", learnings)
+
+	cfg := &config.Config{
+		LearningSelfReferentialTags: append([]string{}, config.DefaultLearningSelfReferentialTags...),
+	}
+	replacements, _, err := BuildKnowledgeReplacements(tmpDir, cfg, nil)
+	if err != nil {
+		t.Fatalf("BuildKnowledgeReplacements error: %v", err)
+	}
+	got := replacements["__LEARNINGS_CONTENT__"]
+	if !strings.Contains(got, "errors: Missing await") {
+		t.Errorf("placeholder missing 'errors: Missing await':\n%s", got)
+	}
+	if !strings.Contains(got, "prisma: migration") {
+		t.Errorf("placeholder missing 'prisma: migration':\n%s", got)
+	}
+	if strings.Contains(got, "extract-insights") {
+		t.Errorf("placeholder still contains 'extract-insights':\n%s", got)
+	}
+	if strings.Contains(got, "chore-commit") {
+		t.Errorf("placeholder still contains 'chore-commit':\n%s", got)
+	}
+	if strings.Contains(got, "ralph/plan-mode") {
+		t.Errorf("placeholder still contains 'ralph/plan-mode':\n%s", got)
 	}
 }

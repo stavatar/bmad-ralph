@@ -201,7 +201,7 @@ func RealReview(ctx context.Context, rc RunConfig) (ReviewResult, error) {
 
 	// Story 6.2: build knowledge for review — override __LEARNINGS_CONTENT__ to empty
 	// (self-review loop prevention: review must not see LEARNINGS.md it writes to)
-	reviewKnowledge, reviewAppendSys, reviewKnowledgeErr := buildKnowledgeReplacements(rc.Cfg.ProjectRoot)
+	reviewKnowledge, reviewAppendSys, reviewKnowledgeErr := buildKnowledgeReplacements(rc.Cfg.ProjectRoot, rc.Cfg, rc.Logger)
 	if reviewKnowledgeErr != nil {
 		return ReviewResult{}, fmt.Errorf("runner: review: build knowledge: %w", reviewKnowledgeErr)
 	}
@@ -1439,7 +1439,7 @@ func (r *Runner) execute(ctx context.Context) error {
 	}
 
 	// Story 6.2: build knowledge replacements for prompt injection
-	knowledgeReplacements, appendSysPrompt, knowledgeErr := buildKnowledgeReplacements(r.Cfg.ProjectRoot)
+	knowledgeReplacements, appendSysPrompt, knowledgeErr := buildKnowledgeReplacements(r.Cfg.ProjectRoot, r.Cfg, r.logger())
 	if knowledgeErr != nil {
 		return fmt.Errorf("runner: startup: %w", knowledgeErr)
 	}
@@ -1718,7 +1718,7 @@ func (r *Runner) execute(ctx context.Context) error {
 
 				// Re-read LEARNINGS before each task so executor-written
 				// entries from earlier tasks are visible to later ones.
-				freshKnowledge, freshAppend, freshErr := buildKnowledgeReplacements(r.Cfg.ProjectRoot)
+				freshKnowledge, freshAppend, freshErr := buildKnowledgeReplacements(r.Cfg.ProjectRoot, r.Cfg, r.logger())
 				if freshErr != nil {
 					log.Warn("runner: refresh knowledge: using startup cache", "error", freshErr.Error())
 					freshKnowledge = knowledgeReplacements
@@ -3367,7 +3367,7 @@ func RunOnce(ctx context.Context, rc RunConfig) error {
 	}
 
 	// Story 6.2: knowledge injection for walking skeleton
-	onceKnowledge, onceAppendSys, onceKnowledgeErr := buildKnowledgeReplacements(rc.Cfg.ProjectRoot)
+	onceKnowledge, onceAppendSys, onceKnowledgeErr := buildKnowledgeReplacements(rc.Cfg.ProjectRoot, rc.Cfg, rc.Logger)
 	if onceKnowledgeErr != nil {
 		return fmt.Errorf("runner: build knowledge: %w", onceKnowledgeErr)
 	}

@@ -26,66 +26,73 @@ type PlanInputConfig struct {
 // Parsed once at startup, passed by pointer, NEVER mutated at runtime.
 // Exception: RunID is set once by cmd/ralph before entering the runner (pre-run initialization).
 type Config struct {
-	ClaudeCommand              string             `yaml:"claude_command"`
-	MaxTurns                   int                `yaml:"max_turns"`
-	MaxIterations              int                `yaml:"max_iterations"`
-	MaxReviewIterations        int                `yaml:"max_review_iterations"`
-	GatesEnabled               bool               `yaml:"gates_enabled"`
-	GatesCheckpoint            int                `yaml:"gates_checkpoint"`
-	ReviewEvery                int                `yaml:"review_every"`
-	ModelExecute               string             `yaml:"model_execute"`
-	ModelReview                string             `yaml:"model_review"`
-	ModelReviewLight           string             `yaml:"model_review_light"`
-	ReviewLightMaxFiles        int                `yaml:"review_light_max_files"`
-	ReviewLightMaxLines        int                `yaml:"review_light_max_lines"`
-	ReviewMinSeverity          string             `yaml:"review_min_severity"`
-	AlwaysExtract              bool               `yaml:"always_extract"`
-	SerenaEnabled              bool               `yaml:"serena_enabled"`
-	SerenaSyncEnabled          bool               `yaml:"serena_sync_enabled"`
-	SerenaSyncMaxTurns         int                `yaml:"serena_sync_max_turns"`
-	SerenaSyncTrigger          string             `yaml:"serena_sync_trigger"`
-	LearningsBudget            int                `yaml:"learnings_budget"`
-	DistillCooldown            int                `yaml:"distill_cooldown"`
-	DistillTimeout             int                `yaml:"distill_timeout"`
-	StuckThreshold             int                `yaml:"stuck_threshold"`
-	SimilarityWindow           int                `yaml:"similarity_window"`
-	SimilarityWarn             float64            `yaml:"similarity_warn"`
-	SimilarityHard             float64            `yaml:"similarity_hard"`
-	BudgetMaxUSD               float64            `yaml:"budget_max_usd"`
-	BudgetWarnPct              int                `yaml:"budget_warn_pct"`
-	TaskBudgetMaxUSD           float64            `yaml:"task_budget_max_usd"`
-	ContextWarnPct             int                `yaml:"context_warn_pct"`
-	ContextCriticalPct         int                `yaml:"context_critical_pct"`
-	ModelPricing               map[string]Pricing `yaml:"model_pricing"`
-	PlanInputs                 []PlanInputConfig  `yaml:"plan_inputs"`
-	PlanOutputPath             string             `yaml:"plan_output_path"`
-	PlanMaxRetries             int                `yaml:"plan_max_retries"`
-	PlanMerge                  bool               `yaml:"plan_merge"`
-	PlanMode                   string             `yaml:"plan_mode"`
-	PlanStack                  string             `yaml:"plan_stack"`
-	PlanValidationEnabled      bool               `yaml:"plan_validation_enabled"`
-	PlanReasoningGenerate      string             `yaml:"plan_reasoning_generate"`
-	PlanReasoningReview        string             `yaml:"plan_reasoning_review"`
-	PlanInterleaved            bool               `yaml:"plan_interleaved"`
-	PlanContextBudget          int                `yaml:"plan_context_budget"`
-	PlanMetricsOutput          string             `yaml:"plan_metrics_output"`
-	PlanKnowledgeBridgeEnabled bool               `yaml:"plan_knowledge_bridge_enabled"`
-	PlanNoInteractive          bool               `yaml:"plan_no_interactive"`
-	PlanMaxWaves               int                `yaml:"plan_max_waves"`
-	VerifyCommand              string             `yaml:"verify_command"`
-	MinProgressTurns           int                `yaml:"min_progress_turns"`
-	DiagnosticModel            string             `yaml:"diagnostic_model"`
+	ClaudeCommand       string `yaml:"claude_command"`
+	MaxTurns            int    `yaml:"max_turns"`
+	MaxIterations       int    `yaml:"max_iterations"`
+	MaxReviewIterations int    `yaml:"max_review_iterations"`
+	GatesEnabled        bool   `yaml:"gates_enabled"`
+	GatesCheckpoint     int    `yaml:"gates_checkpoint"`
+	ReviewEvery         int    `yaml:"review_every"`
+	ModelExecute        string `yaml:"model_execute"`
+	ModelReview         string `yaml:"model_review"`
+	ModelReviewLight    string `yaml:"model_review_light"`
+	ReviewLightMaxFiles int    `yaml:"review_light_max_files"`
+	ReviewLightMaxLines int    `yaml:"review_light_max_lines"`
+	ReviewMinSeverity   string `yaml:"review_min_severity"`
+	AlwaysExtract       bool   `yaml:"always_extract"`
+	SerenaEnabled       bool   `yaml:"serena_enabled"`
+	SerenaSyncEnabled   bool   `yaml:"serena_sync_enabled"`
+	SerenaSyncMaxTurns  int    `yaml:"serena_sync_max_turns"`
+	SerenaSyncTrigger   string `yaml:"serena_sync_trigger"`
+	LearningsBudget     int    `yaml:"learnings_budget"`
+	// Story 32-3 (Bug H-3): tags whose category exact-matches one of these is
+	// excluded from __LEARNINGS_CONTENT__ injection — closes self-referential
+	// primacy-zone loop where executor sees its own ralph-internal entries
+	// and writes more of them. Path-prefix variants (ralph/, runner/, etc.)
+	// are hardcoded in knowledge/read.go and not configurable. Default via
+	// DefaultLearningSelfReferentialTags.
+	LearningSelfReferentialTags []string           `yaml:"learning_self_referential_tags"`
+	DistillCooldown             int                `yaml:"distill_cooldown"`
+	DistillTimeout              int                `yaml:"distill_timeout"`
+	StuckThreshold              int                `yaml:"stuck_threshold"`
+	SimilarityWindow            int                `yaml:"similarity_window"`
+	SimilarityWarn              float64            `yaml:"similarity_warn"`
+	SimilarityHard              float64            `yaml:"similarity_hard"`
+	BudgetMaxUSD                float64            `yaml:"budget_max_usd"`
+	BudgetWarnPct               int                `yaml:"budget_warn_pct"`
+	TaskBudgetMaxUSD            float64            `yaml:"task_budget_max_usd"`
+	ContextWarnPct              int                `yaml:"context_warn_pct"`
+	ContextCriticalPct          int                `yaml:"context_critical_pct"`
+	ModelPricing                map[string]Pricing `yaml:"model_pricing"`
+	PlanInputs                  []PlanInputConfig  `yaml:"plan_inputs"`
+	PlanOutputPath              string             `yaml:"plan_output_path"`
+	PlanMaxRetries              int                `yaml:"plan_max_retries"`
+	PlanMerge                   bool               `yaml:"plan_merge"`
+	PlanMode                    string             `yaml:"plan_mode"`
+	PlanStack                   string             `yaml:"plan_stack"`
+	PlanValidationEnabled       bool               `yaml:"plan_validation_enabled"`
+	PlanReasoningGenerate       string             `yaml:"plan_reasoning_generate"`
+	PlanReasoningReview         string             `yaml:"plan_reasoning_review"`
+	PlanInterleaved             bool               `yaml:"plan_interleaved"`
+	PlanContextBudget           int                `yaml:"plan_context_budget"`
+	PlanMetricsOutput           string             `yaml:"plan_metrics_output"`
+	PlanKnowledgeBridgeEnabled  bool               `yaml:"plan_knowledge_bridge_enabled"`
+	PlanNoInteractive           bool               `yaml:"plan_no_interactive"`
+	PlanMaxWaves                int                `yaml:"plan_max_waves"`
+	VerifyCommand               string             `yaml:"verify_command"`
+	MinProgressTurns            int                `yaml:"min_progress_turns"`
+	DiagnosticModel             string             `yaml:"diagnostic_model"`
 	// Story 31-4 (Epic 31): progressive model escalation along the recovery
 	// loop. Empty array → escalation disabled (DiagnosticModelForAttempt always
 	// returns DiagnosticModel — backward compat). When non-empty, escalation[i]
 	// is used for recovery attempt i+1 (i.e. attempt 1 → escalation[0],
 	// attempt 2 → escalation[1], ...). Validate enforces
 	// len(escalation) <= MaxRecoveryAttempts and rejects empty entries.
-	DiagnosticModelEscalation  []string           `yaml:"diagnostic_model_escalation"`
-	RewriteModel               string             `yaml:"rewrite_model"`
-	RegenModel                 string             `yaml:"regen_model"`
-	TailReplanMax              int                `yaml:"tail_replan_max"`
-	EscalationBudgetUSD        float64            `yaml:"escalation_budget_usd"`
+	DiagnosticModelEscalation []string `yaml:"diagnostic_model_escalation"`
+	RewriteModel              string   `yaml:"rewrite_model"`
+	RegenModel                string   `yaml:"regen_model"`
+	TailReplanMax             int      `yaml:"tail_replan_max"`
+	EscalationBudgetUSD       float64  `yaml:"escalation_budget_usd"`
 	// C-2 review-capitulation fix limits (Story 28.7). Semantics: =0 means
 	// "do not perform this operation at all" (halt on first failure of the
 	// corresponding kind). Negative values are rejected by Validate.
@@ -116,11 +123,11 @@ type Config struct {
 	// escalationRewrite/escalationEpicRegen returned by handle*-functions.
 	// At RecoveryAttempts >= MaxRecoveryAttempts handleExhausted halts without
 	// invoking RunDiagnostic — convergence guarantee independent of verdict choice.
-	MaxRecoveryAttempts int `yaml:"max_recovery_attempts"` // default 3; range [1, 10]
-	LogDir                string  `yaml:"log_dir"`
-	StoriesDir            string  `yaml:"stories_dir"`
-	ProjectRoot           string  `yaml:"-"`
-	RunID                 string  `yaml:"-"` // Runtime-only: UUID v4 set by cmd/ralph, not from config file
+	MaxRecoveryAttempts int    `yaml:"max_recovery_attempts"` // default 3; range [1, 10]
+	LogDir              string `yaml:"log_dir"`
+	StoriesDir          string `yaml:"stories_dir"`
+	ProjectRoot         string `yaml:"-"`
+	RunID               string `yaml:"-"` // Runtime-only: UUID v4 set by cmd/ralph, not from config file
 }
 
 // CLIFlags holds command-line flag values for the three-level cascade:
@@ -167,6 +174,18 @@ const (
 	// per task. After 3 actions handleExhausted halts independent of verdict choice.
 	DefaultMaxRecoveryAttempts = 3
 )
+
+// DefaultLearningSelfReferentialTags lists categories considered
+// self-referential by default (Story 32-3 Bug H-3). Operators may extend or
+// override via cfg.LearningSelfReferentialTags in config file. Tags must NOT
+// contain ':' or '/' (those are reserved for path-prefix detection in
+// knowledge/read.go:selfReferentialPathPrefixes — different mechanism).
+var DefaultLearningSelfReferentialTags = []string{
+	"orchestrator",
+	"extract-insights",
+	"chore-commit",
+	"needs-formatting",
+}
 
 // DefaultDiagnosticModelEscalation is the default progressive model chain for
 // the recovery loop (Story 31-4 / Epic 31): Haiku → Sonnet → Opus. It is a
@@ -268,6 +287,12 @@ func applyEscalationDefaults(cfg *Config) {
 	}
 	if cfg.MaxRecoveryAttempts == 0 {
 		cfg.MaxRecoveryAttempts = DefaultMaxRecoveryAttempts
+	}
+	// Story 32-3 (Bug H-3): defensive copy of DefaultLearningSelfReferentialTags
+	// when config field is empty/nil — protects the package-level Default slice
+	// from mutation by callers that modify cfg.LearningSelfReferentialTags.
+	if len(cfg.LearningSelfReferentialTags) == 0 {
+		cfg.LearningSelfReferentialTags = append([]string{}, DefaultLearningSelfReferentialTags...)
 	}
 }
 
@@ -407,6 +432,25 @@ func (c *Config) Validate() error {
 	}
 	if c.LearningsBudget <= 0 {
 		return fmt.Errorf("config: validate: learnings_budget must be > 0, got %d", c.LearningsBudget)
+	}
+	// Story 32-3 (Bug H-3): tag list validation. Empty list is allowed
+	// (filter falls back to path-prefix branch only), but non-empty entries
+	// must be non-blank, unique (case-insensitive), and contain neither
+	// ':' nor '/' (those go through hardcoded path-prefix detection).
+	seenTags := make(map[string]struct{}, len(c.LearningSelfReferentialTags))
+	for i, tag := range c.LearningSelfReferentialTags {
+		trimmed := strings.TrimSpace(tag)
+		if trimmed == "" {
+			return fmt.Errorf("config: validate: learning_self_referential_tags[%d] is empty", i)
+		}
+		if strings.ContainsAny(trimmed, ":/") {
+			return fmt.Errorf("config: validate: learning_self_referential_tags[%d] = %q must not contain ':' or '/' (use hardcoded path-prefix list for those)", i, tag)
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seenTags[key]; dup {
+			return fmt.Errorf("config: validate: learning_self_referential_tags has duplicate entry: %q", tag)
+		}
+		seenTags[key] = struct{}{}
 	}
 	if c.BudgetMaxUSD < 0 {
 		return fmt.Errorf("config: validate: budget_max_usd must be >= 0, got %.2f", c.BudgetMaxUSD)

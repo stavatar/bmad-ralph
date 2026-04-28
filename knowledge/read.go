@@ -5,8 +5,142 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+
+	"github.com/bmad-ralph/bmad-ralph/config"
 )
+
+// Logger is the minimum interface BuildKnowledgeReplacements needs from its
+// caller for AC-4 WARN telemetry. runner.RunLogger satisfies this interface
+// (its Warn method has signature `Warn(msg string, kvs ...string)`); tests
+// may pass nil. Defined locally here to avoid a runner→knowledge cycle.
+//
+// Story 32-3: only Warn is needed; if more methods are required later add
+// them here, but keep the surface minimal so tests don't have to mock unused
+// methods.
+type Logger interface {
+	Warn(msg string, kvs ...string)
+}
+
+// selfReferentialPathPrefixes are evergreen markers identifying ralph-internal
+// LEARNINGS entries via heading prefix. Lowercased for case-insensitive match.
+// Prefixes are compared against the heading line (after "## " strip), so a
+// section "## ralph/plan-mode: foo [...]" lowercased becomes
+// "ralph/plan-mode: foo" and matches "ralph/". The trailing "/" distinguishes
+// path-style ralph-internal tags from canonical categories like "runner:" or
+// "ralph:" (a colon, not slash, means it's a domain category) — Story 32-3
+// Bug H-3.
+var selfReferentialPathPrefixes = []string{
+	"ralph/",
+	"runner/",
+	"ralph-internal/",
+	"ralph-tooling/",
+}
+
+// learningHeaderRegex mirrors runner/knowledge_write.go:headerRegex — extracts
+// category (first capture group) from "## category: topic [citation]". Kept as
+// a local copy to avoid a knowledge→runner import cycle. If the canonical
+// regex in runner/knowledge_write.go changes, update this mirror.
+var learningHeaderRegex = regexp.MustCompile(`^##\s+(\w[\w-]*):\s+(.+?)\s+\[(.+)\]$`)
+
+// MaxSelfReferentialDropsBeforeWarn is the threshold above which
+// FilterSelfReferentialLearnings (called from BuildKnowledgeReplacements)
+// emits a WARN log line — signal that the LEARNINGS petля is growing,
+// prompting human review or distill cycle adjustment (Story 32-3 + 32-5
+// interaction).
+const MaxSelfReferentialDropsBeforeWarn = 5
+
+// FilterSelfReferentialLearnings excludes self-referential ralph-internal
+// LEARNINGS entries from injection content. An entry is "self-referential"
+// when ANY of:
+//
+//	(a) Path-prefix evergreen: section's first heading line (lowercased,
+//	    after "## " strip) starts with one of selfReferentialPathPrefixes
+//	    (["ralph/", "runner/", "ralph-internal/", "ralph-tooling/"]).
+//	    Catches ALL future ralph-internal tags without code change.
+//	(b) Configurable list: section's category (per learningHeaderRegex first
+//	    capture group) lowercase-equals one of configurableTags via
+//	    strings.EqualFold (case-insensitive equality, NOT substring).
+//	    Default tags via DefaultLearningSelfReferentialTags. Tag
+//	    "orchestrator" matches category "Orchestrator" but does NOT match
+//	    category "orchestration-helper".
+//
+// Behavior:
+//   - Empty input → ("", 0).
+//   - Sections that don't parse as headers (orphan first paragraph,
+//     malformed entries) pass through unchanged — filter is conservative.
+//   - Returns (filteredContent, droppedCount).
+//   - Section order is preserved relative to input (filter only removes,
+//     never reorders).
+//
+// Story 32-3 (Bug H-3): closes the self-reinforcing primacy-zone loop where
+// LLM observes its own ralph-internal entries and writes more of them.
+func FilterSelfReferentialLearnings(content string, configurableTags []string) (string, int) {
+	if content == "" {
+		return "", 0
+	}
+	sections := splitSections(content)
+	if len(sections) == 0 {
+		return "", 0
+	}
+
+	dropped := 0
+	kept := make([]string, 0, len(sections))
+	for _, sec := range sections {
+		if isSelfReferentialSection(sec, configurableTags) {
+			dropped++
+			continue
+		}
+		kept = append(kept, sec)
+	}
+	return joinSections(kept), dropped
+}
+
+// isSelfReferentialSection returns true when a LEARNINGS section matches
+// either branch (a) path-prefix or (b) configurable category list. Sections
+// without a recognizable "## " header pass through (return false) so orphan
+// first-paragraphs and malformed entries are preserved.
+func isSelfReferentialSection(section string, configurableTags []string) bool {
+	// Find the first "## " heading line in the section. splitSections
+	// produces sections that begin with "## " for entries (non-first), or
+	// arbitrary text for the orphan first paragraph.
+	headerLine := ""
+	for _, line := range strings.Split(section, "\n") {
+		if strings.HasPrefix(line, "## ") {
+			headerLine = line
+			break
+		}
+	}
+	if headerLine == "" {
+		return false // orphan / malformed — preserve
+	}
+
+	// Branch (a): path-prefix on the heading line after "## " strip.
+	headerBody := strings.ToLower(strings.TrimPrefix(headerLine, "## "))
+	for _, prefix := range selfReferentialPathPrefixes {
+		if strings.HasPrefix(headerBody, prefix) {
+			return true
+		}
+	}
+
+	// Branch (b): configurable category list. Parse category via mirror
+	// regex; if section header doesn't match, no category to compare.
+	if len(configurableTags) == 0 {
+		return false
+	}
+	m := learningHeaderRegex.FindStringSubmatch(headerLine)
+	if m == nil {
+		return false
+	}
+	category := m[1]
+	for _, tag := range configurableTags {
+		if strings.EqualFold(category, tag) {
+			return true
+		}
+	}
+	return false
+}
 
 // ValidateLearnings performs JIT citation validation on LEARNINGS.md content.
 // Entries with citations referencing non-existent files are classified as stale.
@@ -59,14 +193,18 @@ func ValidateLearnings(projectRoot, content string) (valid string, stale string)
 //   - error on unexpected file read failures
 //
 // Missing files result in empty strings (no error).
-// 0 files written to .claude/ directory.
-func BuildKnowledgeReplacements(projectRoot string) (map[string]string, *string, error) {
+//
+// Story 32-3: __LEARNINGS_CONTENT__ is filtered through
+// FilterSelfReferentialLearnings using cfg.LearningSelfReferentialTags. When
+// more than MaxSelfReferentialDropsBeforeWarn entries are dropped, log.Warn
+// is emitted (log may be nil — graceful skip).
+func BuildKnowledgeReplacements(projectRoot string, cfg *config.Config, log Logger) (map[string]string, *string, error) {
 	replacements := map[string]string{
 		"__LEARNINGS_CONTENT__": "",
 		"__RALPH_KNOWLEDGE__":   "",
 	}
 
-	// Read LEARNINGS.md → ValidateLearnings → inject validated content
+	// Read LEARNINGS.md → ValidateLearnings → FilterSelfReferentialLearnings → inject.
 	learningsPath := filepath.Join(projectRoot, "LEARNINGS.md")
 	learningsData, err := os.ReadFile(learningsPath)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -74,7 +212,18 @@ func BuildKnowledgeReplacements(projectRoot string) (map[string]string, *string,
 	}
 	if err == nil {
 		valid, _ := ValidateLearnings(projectRoot, string(learningsData))
-		replacements["__LEARNINGS_CONTENT__"] = valid
+		var configurableTags []string
+		if cfg != nil {
+			configurableTags = cfg.LearningSelfReferentialTags
+		}
+		filtered, dropped := FilterSelfReferentialLearnings(valid, configurableTags)
+		if dropped > MaxSelfReferentialDropsBeforeWarn && log != nil {
+			log.Warn("filtered self-referential learnings",
+				"dropped_count", fmt.Sprintf("%d", dropped),
+				"kept_section_count", fmt.Sprintf("%d", strings.Count(filtered, "\n## ")),
+			)
+		}
+		replacements["__LEARNINGS_CONTENT__"] = filtered
 	}
 
 	// Read .ralph/rules/ralph-*.md files

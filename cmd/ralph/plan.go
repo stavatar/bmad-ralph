@@ -1167,7 +1167,7 @@ func mergeWaveContent(results map[string]string) string {
 // buildKnowledgeSummary reads knowledge files and returns a summary string
 // for injection into GenerateEpicTasksPrompt via KnowledgeSummary.
 func buildKnowledgeSummary(cfg *config.Config) string {
-	replacements, _, err := knowledge.BuildKnowledgeReplacements(cfg.ProjectRoot)
+	replacements, _, err := knowledge.BuildKnowledgeReplacements(cfg.ProjectRoot, cfg, nil)
 	if err != nil {
 		return ""
 	}

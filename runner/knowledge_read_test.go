@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bmad-ralph/bmad-ralph/config"
 )
 
 // --- Task 9.1: ValidateLearnings valid entries ---
@@ -157,7 +159,7 @@ func TestBuildKnowledgeReplacements_AllFiles(t *testing.T) {
 		t.Fatalf("write ralph-misc.md: %v", err)
 	}
 
-	replacements, appendSys, err := buildKnowledgeReplacements(tmpDir)
+	replacements, appendSys, err := buildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("buildKnowledgeReplacements error: %v", err)
 	}
@@ -196,7 +198,7 @@ func TestBuildKnowledgeReplacements_MissingFiles(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()
 
-	replacements, appendSys, err := buildKnowledgeReplacements(tmpDir)
+	replacements, appendSys, err := buildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("buildKnowledgeReplacements error: %v", err)
 	}
@@ -226,7 +228,7 @@ func TestBuildKnowledgeReplacements_CriticalChannel(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	_, appendSys, err := buildKnowledgeReplacements(tmpDir)
+	_, appendSys, err := buildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -255,7 +257,7 @@ func TestBuildKnowledgeReplacements_ExcludesIndex(t *testing.T) {
 		t.Fatalf("write ralph-testing.md: %v", err)
 	}
 
-	replacements, appendSys, err := buildKnowledgeReplacements(tmpDir)
+	replacements, appendSys, err := buildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -318,7 +320,7 @@ func TestTemplateData_HasLearnings(t *testing.T) {
 		t.Fatalf("write: %v", err)
 	}
 
-	replacements, _, err := buildKnowledgeReplacements(tmpDir)
+	replacements, _, err := buildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -330,7 +332,7 @@ func TestTemplateData_HasLearnings(t *testing.T) {
 
 	// Without LEARNINGS.md
 	emptyDir := t.TempDir()
-	emptyReplacements, _, err := buildKnowledgeReplacements(emptyDir)
+	emptyReplacements, _, err := buildKnowledgeReplacements(emptyDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -358,7 +360,7 @@ func TestBuildKnowledgeReplacements_TemplateSyntaxSafe(t *testing.T) {
 		t.Fatalf("write LEARNINGS.md: %v", err)
 	}
 
-	replacements, _, err := buildKnowledgeReplacements(tmpDir)
+	replacements, _, err := buildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err != nil {
 		t.Fatalf("buildKnowledgeReplacements error: %v", err)
 	}
@@ -384,7 +386,7 @@ func TestBuildKnowledgeReplacements_LearningsReadError(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 
-	_, _, err := buildKnowledgeReplacements(tmpDir)
+	_, _, err := buildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err == nil {
 		t.Fatal("expected error when LEARNINGS.md is a directory, got nil")
 	}
@@ -407,7 +409,7 @@ func TestBuildKnowledgeReplacements_RuleReadError(t *testing.T) {
 		t.Fatalf("mkdir broken: %v", err)
 	}
 
-	_, _, err := buildKnowledgeReplacements(tmpDir)
+	_, _, err := buildKnowledgeReplacements(tmpDir, &config.Config{}, nil)
 	if err == nil {
 		t.Fatal("expected error when ralph-broken.md is a directory, got nil")
 	}
