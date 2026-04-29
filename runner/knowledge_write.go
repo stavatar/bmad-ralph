@@ -49,6 +49,17 @@ type BudgetStatus struct {
 // headerRegex matches lesson entry headers: ## category: topic [citation]
 var headerRegex = regexp.MustCompile(`^##\s+(\w[\w-]*):\s+(.+?)\s+\[(.+)\]$`)
 
+// sectionHeaderRegex matches markdown section headers without `:` separator —
+// pure section markers like "## Tooling", "### Errors", "# Title".
+// Used by parseEntries to skip these and avoid generating pseudo-entries
+// (Story 32-8 / Bug M-3). Distill output groups entries by category section,
+// emitting these headers; skipping them prevents bogus WARN cascades.
+//
+// Pattern: 1-3 hash chars + whitespace + word characters + optional trailing
+// whitespace. Lessons require `: topic [citation]` structure (headerRegex)
+// — markdown section headers lack both `:` and citation brackets.
+var sectionHeaderRegex = regexp.MustCompile(`^#{1,3}\s+\w[\w-]*\s*$`)
+
 // citationRegex validates citation format: [source, file:line]
 var citationRegex = regexp.MustCompile(`\[.*,\s*\S+:\d+\]`)
 
@@ -243,6 +254,19 @@ func parseEntries(content string) []parsedEntry {
 	var current *parsedEntry
 
 	for i, line := range lines {
+		// Story 32-8 (Bug M-3): skip markdown section headers at any level
+		// (# H1, ## H2, ### H3) before the lesson entry check. A line is a
+		// section header (NOT a lesson entry) when it matches sectionHeaderRegex
+		// but does NOT match headerRegex (no "category: topic [citation]").
+		if !headerRegex.MatchString(line) && sectionHeaderRegex.MatchString(line) {
+			if current != nil {
+				current.endLine = i
+				entries = append(entries, *current)
+				current = nil
+			}
+			continue
+		}
+
 		if strings.HasPrefix(line, "## ") {
 			if current != nil {
 				current.endLine = i
