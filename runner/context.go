@@ -236,6 +236,9 @@ func LogContextWarnings(log *RunLogger, fillPct float64, compactions int, maxTur
 //   - "model_corrected"        — exact lookup-table override
 //   - "model_corrected_regex"  — regex \[1m\]/\[200k\] suffix override
 //
+// Story 32-10 (L-2): skip log entirely when metrics is nil, metrics.NumTurns is 0,
+// or fillPct is 0.0 — prevents "fill_pct=0.0% source=default" noise in review sessions.
+//
 // modelID identifies which Cfg.Model* field was used for this session so
 // NormalizeContextWindow hits the right key. Pass "" only when modelID is
 // genuinely unknown (legacy callsites should pass actual model from Cfg).
@@ -245,10 +248,12 @@ func logContextFill(log *RunLogger, metrics *session.SessionMetrics, fillPct flo
 	if log == nil {
 		return
 	}
-	reportedCW := 0
-	if metrics != nil {
-		reportedCW = metrics.ContextWindow
+	// Story 32-10 (L-2): skip log when metrics is nil, has zero turns, or fill is 0.0%.
+	// Prevents noise like "fill_pct=0.0% source=default" in review sessions.
+	if metrics == nil || metrics.NumTurns == 0 || fillPct == 0.0 {
+		return
 	}
+	reportedCW := metrics.ContextWindow
 	cw, src := NormalizeContextWindow(modelID, reportedCW)
 	log.Info("context fill",
 		"session", sessionType,

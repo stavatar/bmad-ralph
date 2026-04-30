@@ -690,7 +690,7 @@ func TestLogContextFill_SourceDefault(t *testing.T) {
 	}
 }
 
-func TestLogContextFill_NilMetrics(t *testing.T) {
+func TestLogContextFill_NilMetrics_SkipsLog(t *testing.T) {
 	dir := t.TempDir()
 	log, err := OpenRunLogger(dir, "logs", "")
 	if err != nil {
@@ -698,6 +698,7 @@ func TestLogContextFill_NilMetrics(t *testing.T) {
 	}
 	defer log.Close() //nolint:errcheck
 
+	// Story 32-10 (L-2): nil metrics should skip log entirely.
 	logContextFill(log, nil, 0.0, "execute", "")
 
 	logPath := filepath.Join(dir, "logs", "ralph-"+time.Now().Format("2006-01-02")+".log")
@@ -706,8 +707,9 @@ func TestLogContextFill_NilMetrics(t *testing.T) {
 		t.Fatalf("ReadFile: %v", readErr)
 	}
 	content := string(data)
-	if !strings.Contains(content, "source=default") {
-		t.Errorf("nil metrics should use source=default: %s", content)
+	// Log should be empty (no "context fill" entry) — nil metrics skip.
+	if strings.Contains(content, "context fill") {
+		t.Errorf("nil metrics should skip log, got: %s", content)
 	}
 }
 
@@ -864,5 +866,19 @@ func TestEstimateMaxContextFill_BaseModel_BehaviorPreserved(t *testing.T) {
 	want := 30.0
 	if math.Abs(got-want) > 0.001 {
 		t.Errorf("fillPct = %.3f, want %.3f (base model behavior changed)", got, want)
+	}
+}
+
+// TestDocSync_ContextWindowDefault (Story 32-10 AC-4): verifies that
+// docs/architecture/context-window-observability.md contains the correct
+// DefaultContextWindow value, preventing doc drift (Bug L-1).
+func TestDocSync_ContextWindowDefault(t *testing.T) {
+	docPath := filepath.Join("..", "docs", "architecture", "context-window-observability.md")
+	content, err := os.ReadFile(docPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", docPath, err)
+	}
+	if !strings.Contains(string(content), "DefaultContextWindow = 1000000") {
+		t.Errorf("doc missing DefaultContextWindow = 1000000 (Bug L-1: doc drift)")
 	}
 }

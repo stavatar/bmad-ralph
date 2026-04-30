@@ -2164,12 +2164,22 @@ func (r *Runner) execute(ctx context.Context) error {
 							if diffErr != nil {
 								log.Warn("diff stats failed", "error", diffErr.Error())
 							} else if diffStats != nil {
-								log.Info("commit stats",
-									"files", fmt.Sprintf("%d", diffStats.FilesChanged),
-									"insertions", fmt.Sprintf("%d", diffStats.Insertions),
-									"deletions", fmt.Sprintf("%d", diffStats.Deletions),
-									"packages", strings.Join(diffStats.Packages, ","),
-								)
+								// Story 32-10 (L-3): empty commits log at WARN with reason.
+								if diffStats.FilesChanged == 0 && diffStats.Insertions == 0 && diffStats.Deletions == 0 {
+									log.Warn("commit stats",
+										"files", fmt.Sprintf("%d", diffStats.FilesChanged),
+										"insertions", fmt.Sprintf("%d", diffStats.Insertions),
+										"deletions", fmt.Sprintf("%d", diffStats.Deletions),
+										"reason", "empty commit detected",
+									)
+								} else {
+									log.Info("commit stats",
+										"files", fmt.Sprintf("%d", diffStats.FilesChanged),
+										"insertions", fmt.Sprintf("%d", diffStats.Insertions),
+										"deletions", fmt.Sprintf("%d", diffStats.Deletions),
+										"packages", strings.Join(diffStats.Packages, ","),
+									)
+								}
 								lastDiffStats = diffStats // DESIGN-4: save for review model selection
 								if r.Metrics != nil {
 									r.Metrics.RecordGitDiff(*diffStats)

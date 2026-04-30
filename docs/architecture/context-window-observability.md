@@ -76,8 +76,10 @@ func EstimateMaxContextFill(metrics *session.SessionMetrics, fallbackContextWind
 ```
 
 ```go
-// DefaultContextWindow is the fallback context window size (Claude Code default: 200k tokens).
-const DefaultContextWindow = 200000
+// DefaultContextWindow is the fallback context window size (tokens) when
+// the actual value is not available from Claude Code's modelUsage.
+// Set to 1M to match claude-opus-4-6[1m] / claude-sonnet-4-6[1m] context window.
+const DefaultContextWindow = 1000000
 ```
 
 **Обоснование отдельного файла:** context.go группирует 3 функции + 1 константу единой подсистемы. Не раздувает metrics.go (уже ~300 LOC). Аналогично similarity.go.
@@ -255,9 +257,21 @@ fill_pct = estimated_max / context_window × 100
 
 При `numTurns == 1`: весь cumulative total — один запрос, нет "роста". Формула `2 × total / 1 = 2 × total` — двойной переcчёт. Guard `max(numTurns, 2)` устраняет артефакт.
 
-### Числовой пример (реальные данные)
+### Числовой пример (opus-4-7[1m] с 1M context_window)
 
-Сессия #4 mentorlearnplatform:
+Реальная сессия с claude-opus-4-7[1m] (1M context window):
+```
+cache_read = 1,456,521    cache_creation = 57,388    input = 2,700
+num_turns = 25            context_window = 1,000,000
+
+total = 1,516,609
+estimated_max = 2 × 1,516,609 / 25 = 121,329
+fill_pct = 121,329 / 1,000,000 × 100 = 12.1%
+```
+
+### Числовой пример (historic — base model с 200K context_window)
+
+Сессия #4 mentorlearnplatform (исторические данные, claude-opus-4-7 без [1m]):
 ```
 cache_read = 1,456,521    cache_creation = 57,388    input = 2,700
 num_turns = 25            context_window = 200,000
@@ -277,7 +291,16 @@ Compaction ломает линейную модель — после сжати�
 func EstimateMaxContextFill(metrics *session.SessionMetrics, fallbackContextWindow int) float64
 ```
 
-Принимает `*session.SessionMetrics` целиком (не 5 отдельных int'ов) — расширяемо, DRY. `contextWindow` теперь доступен как `metrics.ContextWindow` (из `modelUsage` в JSON). Функция внутренне применяет fallback: если `metrics.ContextWindow > 0` — использует его, иначе `fallbackContextWindow`. Caller передаёт `DefaultContextWindow` (200000) как fallback.
+Принимает `*session.SessionMetrics` целиком (не 5 отдельных int'ов) — расширяемо, DRY. `contextWindow` теперь доступен как `metrics.ContextWindow` (из `modelUsage` в JSON). Функция внутренне применяет fallback: если `metrics.ContextWindow > 0` — использует его, иначе `fallbackContextWindow`. Caller передаёт `DefaultContextWindow` (1000000) как fallback.
+
+### Model-context-window mapping table
+
+**Story 32-1** добавил `KnownModelContextWindows` в `runner/context.go` — lookup table для коррекции context window значений. Claude Code CLI может возвращать устаревшие значения (например, 200K для claude-opus-4-7[1m]), а lookup table содержит правильные значения:
+
+- Extended-context (1M) модели: `claude-opus-4-7[1m]`, `claude-sonnet-4-6[1m]`
+- Base-context (200K) модели: `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-4-6`, `claude-haiku-4-5`, `claude-haiku-4-5-20251001`
+
+См. `runner/context.go:KnownModelContextWindows` для полной таблицы и `NormalizeContextWindow` для логики lookup + regex fallback.
 
 ---
 
@@ -371,11 +394,11 @@ if len(msg.ModelUsage) > 0 {
 }
 ```
 
-При отсутствии `modelUsage` в JSON (старые версии Claude Code) — `ContextWindow == 0`, caller использует fallback 200000.
+При отсутствии `modelUsage` в JSON (старые версии Claude Code) — `ContextWindow == 0`, caller использует fallback 1000000.
 
 ### Обратная совместимость
 
-Zero value (0) — семантически "неизвестно". Все потребители проверяют `if contextWindow == 0 { contextWindow = 200000 }`. Существующие тесты не ломаются — `modelUsage` отсутствует в текущих golden files → парсится как nil map → ContextWindow = 0.
+Zero value (0) — семантически "неизвестно". Все потребители проверяют `if contextWindow == 0 { contextWindow = 1000000 }`. Существующие тесты не ломаются — `modelUsage` отсутствует в текущих golden files → парсится как nil map → ContextWindow = 0.
 
 ---
 
@@ -627,7 +650,7 @@ type SessionLogInfo struct {
 | RecordSession signature change ломает callers | 6 call sites в runner.go + 1 в serena.go. Обновить все одновременно. Return type `string` сохраняется |
 | max_turns:15 — breaking default | Документировать в CHANGELOG. CLI --max-turns override. Resume компенсирует |
 | Review сессия без counter | Решено: counter передаётся через `RunConfig.Env` → `session.Options.Env` |
-| ContextWindow absent в старых Claude Code | Graceful: modelUsage=nil → ContextWindow=0 → fallback 200000. Тест с JSON без modelUsage |
+| ContextWindow absent в старых Claude Code | Graceful: modelUsage=nil → ContextWindow=0 → fallback 1000000. Тест с JSON без modelUsage |
 | modelUsage camelCase vs usage snake_case | Отдельный struct `modelUsageEntry` с camelCase json tags |
 | Формула ±10-15% | Пороги 55/65 учитывают погрешность. PreCompact hook = точный backup |
 

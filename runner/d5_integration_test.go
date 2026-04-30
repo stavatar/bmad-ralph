@@ -319,6 +319,11 @@ func TestInsertSubtasks_AtomicWrite_CrashSafety(t *testing.T) {
 // now records both verdicts (AC-D4.4 frozen the name).
 func TestHandleSmokeTest_AgreeAppendsSmokeTestLog(t *testing.T) {
 	tmpDir := t.TempDir()
+	// Story 32-9: seed review-findings.md so preflight guard doesn't trigger.
+	findings := "### [MEDIUM] Inconsistent naming\n\nVariable names mix snake_case and camelCase.\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
 	tasksFile := filepath.Join(tmpDir, "tasks.md")
 	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
 		t.Fatalf("seed: %v", err)
