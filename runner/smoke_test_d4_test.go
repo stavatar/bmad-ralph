@@ -307,6 +307,11 @@ func TestAppendDisagreementLog_AppendsExisting(t *testing.T) {
 // an entry to .ralph/reviewer-disagreements.md.
 func TestHandleSmokeTest_DisagreeAcceptsTask(t *testing.T) {
 	tmpDir := t.TempDir()
+	// Story 32-9: seed review-findings.md so preflight guard doesn't trigger.
+	findings := "### [HIGH] Missing error assertion\n\nThe test checks `err != nil` but never verifies message content.\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
 
 	var (
 		smokeCalls     int
@@ -370,6 +375,11 @@ func TestHandleSmokeTest_DisagreeAcceptsTask(t *testing.T) {
 // are confirmed as real).
 func TestHandleSmokeTest_AgreeFallsBackToDecompose(t *testing.T) {
 	tmpDir := t.TempDir()
+	// Story 32-9: seed review-findings.md so preflight guard doesn't trigger.
+	findings := "### [MEDIUM] Stale doc comment\n\nDoc comment says \"returns nil\" but function returns ErrNoRecovery.\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
 	tasksFile := filepath.Join(tmpDir, "tasks.md")
 	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -422,6 +432,11 @@ func TestHandleSmokeTest_AgreeFallsBackToDecompose(t *testing.T) {
 // path and RunDiagnostic unparseable branch — AC-D3.3 symmetry).
 func TestHandleSmokeTest_ErrorFallsBackToDecompose(t *testing.T) {
 	tmpDir := t.TempDir()
+	// Story 32-9: seed review-findings.md so preflight guard doesn't trigger.
+	findings := "### [LOW] Unused test fixture\n\ntestdata/old-fixture.golden is never referenced.\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
 	tasksFile := filepath.Join(tmpDir, "tasks.md")
 	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -471,6 +486,11 @@ func TestHandleSmokeTest_ErrorFallsBackToDecompose(t *testing.T) {
 // back to handleDecompose rather than silently accepting the task.
 func TestHandleSmokeTest_UnparseableSmokeDefaultsToAgree(t *testing.T) {
 	tmpDir := t.TempDir()
+	// Story 32-9: seed review-findings.md so preflight guard doesn't trigger.
+	findings := "### [CRITICAL] SQL injection\n\nUser input passed directly to query without escaping.\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
 	tasksFile := filepath.Join(tmpDir, "tasks.md")
 	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -516,6 +536,11 @@ func TestHandleSmokeTest_UnparseableSmokeDefaultsToAgree(t *testing.T) {
 // The guard must return escalationHalt instead, and must NOT invoke DecomposeTaskFn.
 func TestHandleSmokeTest_AgreeAtDepthLimitHalts(t *testing.T) {
 	tmpDir := t.TempDir()
+	// Story 32-9: seed review-findings.md so preflight guard doesn't trigger.
+	findings := "### [MEDIUM] DRY violation\n\nSame closure copied 3 times across test functions.\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
 	tasksFile := filepath.Join(tmpDir, "tasks.md")
 	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -570,6 +595,11 @@ func TestHandleSmokeTest_AgreeAtDepthLimitHalts(t *testing.T) {
 // escalationHalt instead.
 func TestHandleSmokeTest_ErrorAtDepthLimitHalts(t *testing.T) {
 	tmpDir := t.TempDir()
+	// Story 32-9: seed review-findings.md so preflight guard doesn't trigger.
+	findings := "### [HIGH] Missing import\n\nRequired package not imported.\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+		t.Fatalf("seed findings: %v", err)
+	}
 	tasksFile := filepath.Join(tmpDir, "tasks.md")
 	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -659,5 +689,76 @@ func TestAcceptAsClean_AppendsEscalationHistory(t *testing.T) {
 				t.Errorf("Result = %q, want %q", step.Result, "accepted")
 			}
 		})
+	}
+}
+
+// TestHandleSmokeTest_EmptyFindings_AcceptsAsClean verifies AC-3: when
+// parseFindingsForSmokeTest returns nil/empty (no review-findings.md or
+// empty file), handleSmokeTest calls acceptAsClean and returns
+// escalationSkipFindings without invoking CrossModelSmokeTestFn.
+func TestHandleSmokeTest_EmptyFindings_AcceptsAsClean(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Story 32-9: do NOT create review-findings.md — preflight guard should fire.
+
+	var smokeCalls int
+	r := &Runner{
+		Cfg: &config.Config{
+			ProjectRoot:           tmpDir,
+			MaxDecomposeDepth:     3,
+			DecomposeBranchFactor: 4,
+		},
+		Git: nopGitClient{},
+		CrossModelSmokeTestFn: func(_ context.Context, _ *config.Config, _ SmokeTestParams) (*SmokeTestResult, error) {
+			smokeCalls++
+			return &SmokeTestResult{Verdict: "agree", Reason: "should not be called"}, nil
+		},
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "- [ ] some task", CurrentTaskLineNum: 1}
+	action, err := r.handleSmokeTest(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleSmokeTest: %v", err)
+	}
+	if action != escalationSkipFindings {
+		t.Errorf("action = %d, want escalationSkipFindings (%d)", action, escalationSkipFindings)
+	}
+	if smokeCalls != 0 {
+		t.Errorf("smokeCalls = %d, want 0 (preflight guard must skip smoke test)", smokeCalls)
+	}
+}
+
+// TestHandleSmokeTest_EmptyFindings_EscalationHistoryEntry verifies AC-4b: when
+// the preflight guard fires due to empty findings, acceptAsClean is called with
+// stepName="filter-to-zero-empty-findings" and the entry is recorded in
+// EscalationHistory.
+func TestHandleSmokeTest_EmptyFindings_EscalationHistoryEntry(t *testing.T) {
+	tmpDir := t.TempDir()
+	tasksFile := filepath.Join(tmpDir, "tasks.md")
+	if err := os.WriteFile(tasksFile, []byte("- [ ] some parent task\n"), 0644); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	// Story 32-9: do NOT create review-findings.md — preflight guard should fire.
+
+	r := &Runner{
+		Cfg:       &config.Config{ProjectRoot: tmpDir},
+		Git:       nopGitClient{},
+		TasksFile: tasksFile,
+	}
+
+	te := &TaskEscalation{CurrentTaskText: "- [ ] some task"}
+	action, err := r.handleSmokeTest(context.Background(), te)
+	if err != nil {
+		t.Fatalf("handleSmokeTest: %v", err)
+	}
+	if action != escalationSkipFindings {
+		t.Errorf("action = %d, want escalationSkipFindings (%d)", action, escalationSkipFindings)
+	}
+	if len(te.EscalationHistory) < 1 {
+		t.Fatalf("EscalationHistory len = %d, want >= 1", len(te.EscalationHistory))
+	}
+	lastIdx := len(te.EscalationHistory) - 1
+	if te.EscalationHistory[lastIdx].StepName != "filter-to-zero-empty-findings" {
+		t.Errorf("last EscalationHistory.StepName = %q, want %q",
+			te.EscalationHistory[lastIdx].StepName, "filter-to-zero-empty-findings")
 	}
 }

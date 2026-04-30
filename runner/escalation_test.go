@@ -1570,6 +1570,13 @@ func TestRunner_HandleSpinning_DiagnosticRouting(t *testing.T) {
 			if err := os.WriteFile(tasksFile, []byte("- [ ] some task\n"), 0644); err != nil {
 				t.Fatalf("write tasks file: %v", err)
 			}
+			// Story 32-9: seed review-findings.md for smoke_test case so preflight guard doesn't trigger.
+			if tc.verdict == "smoke_test" {
+				findings := "### [HIGH] Hallucinated finding\n\nThis finding does not exist in the codebase.\n"
+				if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+					t.Fatalf("seed findings: %v", err)
+				}
+			}
 
 			var (
 				decomposeCalls int
@@ -1826,6 +1833,11 @@ func TestRunner_HandleDecompose_DepthLimitFallsBackToSmokeTest(t *testing.T) {
 	tasksFile := filepath.Join(tmpDir, "tasks.md")
 	if err := os.WriteFile(tasksFile, []byte("- [ ] parent\n"), 0644); err != nil {
 		t.Fatalf("seed: %v", err)
+	}
+	// Story 32-9: seed review-findings.md so preflight guard doesn't trigger.
+	findings := "### [MEDIUM] Missing test\n\nTest coverage incomplete for edge case.\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "review-findings.md"), []byte(findings), 0644); err != nil {
+		t.Fatalf("seed findings: %v", err)
 	}
 
 	var (
@@ -4038,6 +4050,13 @@ func TestRunDiagnosticAndRoute_AllSixVerdicts(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := runnerForDiagnosticRouterTest(t)
+			// Story 32-9: seed review-findings.md for smoke_test case so preflight guard doesn't trigger.
+			if tc.verdict == "smoke_test" {
+				findings := "### [HIGH] Critical bug\n\nSecurity vulnerability in authentication flow.\n"
+				if err := os.WriteFile(filepath.Join(r.Cfg.ProjectRoot, "review-findings.md"), []byte(findings), 0644); err != nil {
+					t.Fatalf("seed findings: %v", err)
+				}
+			}
 			r.RunDiagnosticFn = func(_ context.Context, _ *config.Config, _ DiagnosticParams) (*DiagnosticResult, error) {
 				return &DiagnosticResult{Action: tc.verdict, Reason: "test"}, nil
 			}

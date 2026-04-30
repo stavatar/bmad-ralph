@@ -1396,6 +1396,11 @@ func formatDisagreementEntry(now time.Time, taskText, sha string, findings []Rev
 // smoke test (AC-D4.3). Uses r.CrossModelSmokeTestFn when set (test injection),
 // otherwise the real CrossModelSmokeTest.
 //
+// Preflight (Story 32-9 / Bug M-4): when parseFindingsForSmokeTest returns empty,
+// the task is accepted as clean via acceptAsClean with stepName
+// "filter-to-zero-empty-findings" — no point dispatching a smoke test with nothing
+// to validate.
+//
 // Routing:
 //   - "disagree": treat findings as hallucination — append an entry to
 //     .ralph/reviewer-disagreements.md (best effort) and return
@@ -1418,6 +1423,17 @@ func formatDisagreementEntry(now time.Time, taskText, sha string, findings []Rev
 func (r *Runner) handleSmokeTest(ctx context.Context, taskEsc *TaskEscalation) (escalationAction, error) {
 	log := r.logger()
 
+	// Story 32-9 (Bug M-4): preflight — if no findings to validate, accept task as
+	// clean via acceptAsClean. Without this guard, an empty findings-payload causes
+	// the smoke test to default to "agree" → handleDecompose, which is meaningless
+	// for an already-completed task.
+	findings := r.parseFindingsForSmokeTest()
+	if len(findings) == 0 {
+		log.Info("[escalation] smoke test skipped: no findings to validate, accepting as clean")
+		r.acceptAsClean(ctx, taskEsc.CurrentTaskText, "filter-to-zero-empty-findings", taskEsc, log)
+		return escalationSkipFindings, nil
+	}
+
 	sha, shaErr := r.Git.HeadCommit(ctx)
 	if shaErr != nil {
 		log.Warn("[escalation] smoke test: head commit failed", "error", shaErr.Error())
@@ -1429,8 +1445,6 @@ func (r *Runner) handleSmokeTest(ctx context.Context, taskEsc *TaskEscalation) (
 		log.Warn("[escalation] smoke test: git show failed", "error", diffErr.Error())
 		diff = ""
 	}
-
-	findings := r.parseFindingsForSmokeTest()
 
 	params := SmokeTestParams{
 		TaskText:   taskEsc.CurrentTaskText,
